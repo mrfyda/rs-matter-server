@@ -239,7 +239,11 @@ pub fn collect_attributes(
                 let path = format_path(data.path.endpoint.unwrap_or(0), cluster, attribute);
                 let value = tlv_json::attribute_to_json(cluster, attribute, &data.data)
                     .map_err(|e| im_error("attribute value", e))?;
-                let list_index = data.path.list_index.as_ref().map(|idx| idx.as_opt_ref().copied());
+                let list_index = data
+                    .path
+                    .list_index
+                    .as_ref()
+                    .map(|idx| idx.as_opt_ref().copied());
                 apply_attribute_entry(attributes, path, list_index, value);
             }
             AttrResp::Status(status) => {
@@ -252,6 +256,10 @@ pub fn collect_attributes(
 
 /// Apply one decoded `AttributeDataIB` entry, assembling chunked Matter lists
 /// when `list_index` is present (`Some(None)` = append, `Some(Some(i))` = index).
+///
+/// An index past the end of the assembled list means earlier entries never
+/// arrived; that entry is dropped rather than appended, so the list keeps the
+/// order the node reported instead of gaining entries it never sent.
 fn apply_attribute_entry(
     attributes: &mut AttributesData,
     path: String,
@@ -275,7 +283,10 @@ fn apply_attribute_entry(
                     items[idx] = value;
                 }
                 Some(Value::Array(items)) => {
-                    items.push(value);
+                    log::debug!(
+                        "Dropping list entry {idx} of {path}: only {} entries assembled",
+                        items.len()
+                    );
                 }
                 _ => {
                     attributes.insert(path, Value::Array(vec![value]));
@@ -608,10 +619,28 @@ mod tests {
     #[test]
     fn chunked_list_entries_assemble_in_order() {
         let mut attributes = AttributesData::new();
-        apply_attribute_entry(&mut attributes, "1/4/65531".into(), None, Value::Array(vec![]));
-        apply_attribute_entry(&mut attributes, "1/4/65531".into(), Some(None), Value::from(0));
-        apply_attribute_entry(&mut attributes, "1/4/65531".into(), Some(None), Value::from(65533));
-        assert_eq!(attributes.get("1/4/65531"), Some(&serde_json::json!([0, 65533])));
+        apply_attribute_entry(
+            &mut attributes,
+            "1/4/65531".into(),
+            None,
+            Value::Array(vec![]),
+        );
+        apply_attribute_entry(
+            &mut attributes,
+            "1/4/65531".into(),
+            Some(None),
+            Value::from(0),
+        );
+        apply_attribute_entry(
+            &mut attributes,
+            "1/4/65531".into(),
+            Some(None),
+            Value::from(65533),
+        );
+        assert_eq!(
+            attributes.get("1/4/65531"),
+            Some(&serde_json::json!([0, 65533]))
+        );
 
         apply_attribute_entry(
             &mut attributes,
@@ -619,10 +648,48 @@ mod tests {
             Some(Some(1)),
             Value::from(65532),
         );
-        assert_eq!(attributes.get("1/4/65531"), Some(&serde_json::json!([0, 65532])));
+        assert_eq!(
+            attributes.get("1/4/65531"),
+            Some(&serde_json::json!([0, 65532]))
+        );
 
         // Replacing the whole attribute with `list_index: None` resets the list.
-        apply_attribute_entry(&mut attributes, "1/4/65531".into(), None, serde_json::json!([1, 2]));
-        assert_eq!(attributes.get("1/4/65531"), Some(&serde_json::json!([1, 2])));
+        apply_attribute_entry(
+            &mut attributes,
+            "1/4/65531".into(),
+            None,
+            serde_json::json!([1, 2]),
+        );
+        assert_eq!(
+            attributes.get("1/4/65531"),
+            Some(&serde_json::json!([1, 2]))
+        );
+    }
+
+    #[test]
+    fn an_index_past_the_end_is_dropped() {
+        let mut attributes = AttributesData::new();
+        apply_attribute_entry(
+            &mut attributes,
+            "1/4/65531".into(),
+            None,
+            Value::Array(vec![]),
+        );
+        apply_attribute_entry(
+            &mut attributes,
+            "1/4/65531".into(),
+            Some(None),
+            Value::from(0),
+        );
+
+        // Index 5 is sparse: the entries before it never arrived, so the entry is
+        // dropped rather than appended (wrong position) or padded with nulls.
+        apply_attribute_entry(
+            &mut attributes,
+            "1/4/65531".into(),
+            Some(Some(5)),
+            Value::from(9),
+        );
+        assert_eq!(attributes.get("1/4/65531"), Some(&serde_json::json!([0])));
     }
 }
