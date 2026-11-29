@@ -74,7 +74,23 @@ jobs:
         # drift from the stack that sends them.
         run: |
           cargo build --manifest-path server/Cargo.toml --release
-          generated=$(ls -d server/target/release/build/rs-matter-*/out/clusters_generated | head -1)
+          # Where cargo puts a build script's OUT_DIR is cargo's to decide, and it
+          # has moved once already: `build/<crate>-<hash>/out` became
+          # `build/<crate>/<hash>/out`. Spelling the parent out here therefore
+          # found nothing on a runner whose cargo had moved on — and because the
+          # miss went through `head -1`, the empty string surfaced in Python as a
+          # missing root module instead of as nothing being generated. Search for
+          # the directory, and fail here, naming itself, when it is absent.
+          target_dir=${CARGO_TARGET_DIR:-server/target}
+          candidates=$(find "$target_dir/release/build" -type d -name clusters_generated 2>/dev/null | sort)
+          if [ -z "$candidates" ]; then
+            echo "::error::rs-matter's build script produced no clusters_generated directory under $target_dir/release/build"
+            exit 1
+          fi
+          # Several rs-matter build dirs can coexist, one per feature set; they
+          # hold the same code, since it is generated from the crate alone.
+          generated=$(printf '%s\n' "$candidates" | head -1)
+          echo "reading $generated"
           # The generator also reads rs-matter-codegen's IDL, for the one thing
           # the generated Rust can no longer say: whether an attribute is
           # `epoch_us` or `epoch_s`. Resolved rather than globbed inline so a

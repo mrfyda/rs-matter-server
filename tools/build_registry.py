@@ -11,10 +11,13 @@ means the two cannot drift apart.
 Usage:
 
     # rs-matter writes its generated clusters into the build directory, so the
-    # crate has to have been compiled at least once.
+    # crate has to have been compiled at least once. The directory sits in
+    # cargo's build-script output, whose parent path is cargo's to change, so it
+    # is searched for rather than spelled out: `build/rs-matter-<hash>/out`
+    # became `build/rs-matter/<hash>/out`.
     cargo build --manifest-path server/Cargo.toml --release
     python3 tools/build_registry.py \
-        "$(ls -d server/target/release/build/rs-matter-*/out/clusters_generated | head -1)" \
+        "$(find server/target/release/build -type d -name clusters_generated | head -1)" \
         server/src/matter/clusters.json \
         "$(ls -d ~/.cargo/registry/src/*/rs-matter-codegen-* | head -1)"
 
