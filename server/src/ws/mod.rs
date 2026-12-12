@@ -105,6 +105,13 @@ pub async fn run(
         thread::spawn(move || block_on(monitor::run(context, monitor_config)));
     }
 
+    // Time synchronization, when asked for, is driven by the event stream and
+    // reaches devices through the actor handle, like the monitor.
+    if context.runtime.time_sync_enabled {
+        let context = context.clone();
+        thread::spawn(move || block_on(crate::time_sync::run(context)));
+    }
+
     // The topology watcher only reads the node store and the event stream, so
     // it needs neither Matter nor a connection.
     {
@@ -310,7 +317,12 @@ fn prepare_mdns() -> Result<MdnsSetup> {
         "Using interface {} ({} / {}) for mDNS",
         interface.name,
         interface.ipv4,
-        interface.ipv6
+        interface
+            .ipv6
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
     );
 
     let socket = bind_mdns_socket(&interface).map_err(|error| {
@@ -332,7 +344,7 @@ async fn run_mdns<C: Crypto>(matter: &rs_matter::Matter<'_>, crypto: &C, setup: 
     let host = Host {
         hostname: &setup.hostname,
         ip: setup.interface.ipv4,
-        ipv6: std::slice::from_ref(&setup.interface.ipv6),
+        ipv6: &setup.interface.ipv6,
     };
     if let Err(error) = BuiltinMdns::new()
         .run(
@@ -356,7 +368,9 @@ struct MdnsInterface {
     name: String,
     index: u32,
     ipv4: std::net::Ipv4Addr,
-    ipv6: Ipv6Addr,
+    /// Every IPv6 address advertised in the host's AAAA records, routable
+    /// ones first. See [`advertised_ipv6`].
+    ipv6: Vec<Ipv6Addr>,
 }
 
 /// Pick the first interface that is up, not loopback, and has both an IPv4 and
@@ -365,9 +379,9 @@ struct MdnsInterface {
 ///
 /// `getifaddrs` reports one entry per address, so an interface with both
 /// families appears more than once. This walks the list once and groups the
-/// entries by interface, keeping the first address of each family — the order
-/// the OS gives them in. Interfaces are then considered in the order they were
-/// first seen.
+/// entries by interface, keeping the first IPv4 address and every IPv6 one.
+/// Interfaces are then considered in the order they were first seen, and the
+/// chosen one's IPv6 addresses are filtered and ordered by [`advertised_ipv6`].
 #[cfg(not(target_os = "macos"))]
 fn select_interface() -> anyhow::Result<MdnsInterface> {
     use nix::net::if_::InterfaceFlags;
@@ -377,10 +391,11 @@ fn select_interface() -> anyhow::Result<MdnsInterface> {
     struct Candidate {
         name: String,
         ipv4: Option<std::net::Ipv4Addr>,
-        ipv6: Option<Ipv6Addr>,
+        ipv6: Vec<Ipv6Addr>,
     }
 
     let mut candidates: Vec<Candidate> = Vec::new();
+    let flags = read_ipv6_flags();
 
     for entry in nix::ifaddrs::getifaddrs()? {
         if !entry.flags.contains(InterfaceFlags::IFF_UP)
@@ -406,7 +421,7 @@ fn select_interface() -> anyhow::Result<MdnsInterface> {
                 candidates.push(Candidate {
                     name: entry.interface_name.clone(),
                     ipv4: None,
-                    ipv6: None,
+                    ipv6: Vec::new(),
                 });
                 candidates.last_mut().expect("just pushed")
             }
@@ -415,7 +430,9 @@ fn select_interface() -> anyhow::Result<MdnsInterface> {
         if let Some(ipv4) = address.as_sockaddr_in() {
             candidate.ipv4.get_or_insert(ipv4.ip());
         } else if let Some(ipv6) = address.as_sockaddr_in6() {
-            candidate.ipv6.get_or_insert(ipv6.ip());
+            if !candidate.ipv6.contains(&ipv6.ip()) {
+                candidate.ipv6.push(ipv6.ip());
+            }
         }
     }
 
@@ -423,7 +440,12 @@ fn select_interface() -> anyhow::Result<MdnsInterface> {
         .into_iter()
         .find_map(|candidate| {
             let ipv4 = candidate.ipv4?;
-            let ipv6 = candidate.ipv6?;
+            let ipv6 = advertised_ipv6(candidate.ipv6, |address| {
+                flags.get(&(candidate.name.clone(), *address)).copied()
+            });
+            if ipv6.is_empty() {
+                return None;
+            }
             Some(MdnsInterface {
                 index: nix::net::if_::if_nametoindex(candidate.name.as_str()).unwrap_or(0),
                 name: candidate.name,
@@ -432,6 +454,85 @@ fn select_interface() -> anyhow::Result<MdnsInterface> {
             })
         })
         .ok_or_else(|| anyhow::anyhow!("no interface is up with both an IPv4 and an IPv6 address"))
+}
+
+/// The IPv6 addresses to advertise, in the order to advertise them.
+///
+/// All of them, as rs-matter asks: a peer on this link reaches the host by
+/// its link-local address, but one on the far side of a router — a Thread
+/// device fetching a firmware image or checking in, which reaches this host
+/// through its border router — can only use a routable one, and the first
+/// address the OS listed is as likely as not to be `fe80::`. The list also
+/// feeds rs-matter's own resolver, which prefers a peer address sharing a /64
+/// with one of these.
+///
+/// Routable addresses go first, unique local ahead of global: a Thread border
+/// router routes the whole of `fc00::/7` into its mesh whether or not the
+/// infrastructure link has a route to the internet, while a global address is
+/// reachable from the mesh only when it does. Within a tier the OS's order is
+/// kept.
+///
+/// Left out are addresses a device must not cache: temporary (privacy)
+/// addresses rotate, deprecated ones are on their way out, and one that
+/// failed duplicate address detection belongs to someone else. `flags` gives
+/// the kernel's `IFA_F_*` bits for an address where they are known.
+#[cfg(not(target_os = "macos"))]
+fn advertised_ipv6(
+    addresses: Vec<Ipv6Addr>,
+    flags: impl Fn(&Ipv6Addr) -> Option<u8>,
+) -> Vec<Ipv6Addr> {
+    const IFA_F_TEMPORARY: u8 = 0x01;
+    const IFA_F_DADFAILED: u8 = 0x08;
+    const IFA_F_DEPRECATED: u8 = 0x20;
+    const UNUSABLE: u8 = IFA_F_TEMPORARY | IFA_F_DADFAILED | IFA_F_DEPRECATED;
+
+    let mut ranked: Vec<(u8, Ipv6Addr)> = addresses
+        .into_iter()
+        .filter(|address| flags(address).is_none_or(|bits| bits & UNUSABLE == 0))
+        .filter_map(|address| {
+            let tier = if address.is_unique_local() {
+                0
+            } else if address.segments()[0] & 0xe000 == 0x2000 {
+                1
+            } else if address.is_unicast_link_local() {
+                2
+            } else {
+                return None;
+            };
+            Some((tier, address))
+        })
+        .collect();
+    ranked.sort_by_key(|(tier, _)| *tier);
+    ranked.into_iter().map(|(_, address)| address).collect()
+}
+
+/// The kernel's flags for every IPv6 address, keyed by interface and address.
+///
+/// `getifaddrs` does not carry them; Linux publishes them in
+/// `/proc/net/if_inet6`, one address per line: the address as 32 hex digits,
+/// then the interface index, prefix length, scope and flags in hex, then the
+/// interface name. Anywhere that file cannot be read, nothing is known and no
+/// address is filtered on its flags.
+#[cfg(not(target_os = "macos"))]
+fn read_ipv6_flags() -> std::collections::BTreeMap<(String, Ipv6Addr), u8> {
+    std::fs::read_to_string("/proc/net/if_inet6")
+        .map(|text| parse_ipv6_flags(&text))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parse_ipv6_flags(text: &str) -> std::collections::BTreeMap<(String, Ipv6Addr), u8> {
+    text.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [address, _index, _prefix, _scope, flags, name] = fields[..] else {
+                return None;
+            };
+            let address = u128::from_str_radix(address, 16).ok()?;
+            let flags = u8::from_str_radix(flags, 16).ok()?;
+            Some(((name.to_string(), Ipv6Addr::from(address)), flags))
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -577,5 +678,87 @@ pub async fn test_start_with(prepare: impl FnOnce(ServerContext) -> ServerContex
         context,
         shutdown,
         join: Some(join),
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    fn addr(text: &str) -> Ipv6Addr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn routable_addresses_are_advertised_ahead_of_link_local() {
+        let advertised = advertised_ipv6(
+            vec![
+                addr("fe80::1"),
+                addr("2001:db8::1"),
+                addr("fd00:1::1"),
+                addr("fd00:2::1"),
+            ],
+            |_| None,
+        );
+        assert_eq!(
+            advertised,
+            vec![
+                addr("fd00:1::1"),
+                addr("fd00:2::1"),
+                addr("2001:db8::1"),
+                addr("fe80::1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn addresses_a_device_must_not_cache_are_left_out() {
+        let flags = |address: &Ipv6Addr| match address.segments()[7] {
+            1 => Some(0x80), // permanent
+            2 => Some(0x01), // temporary
+            3 => Some(0x20), // deprecated
+            4 => Some(0x08), // failed DAD
+            5 => Some(0x40), // tentative: valid in a moment, so kept
+            _ => None,
+        };
+        let advertised = advertised_ipv6(
+            (1..=5).map(|n| addr(&format!("2001:db8::{n}"))).collect(),
+            flags,
+        );
+        assert_eq!(advertised, vec![addr("2001:db8::1"), addr("2001:db8::5")]);
+    }
+
+    #[test]
+    fn only_unicast_addresses_are_advertised() {
+        let advertised = advertised_ipv6(
+            vec![
+                addr("::"),
+                addr("::1"),
+                addr("ff02::fb"),
+                addr("::ffff:192.0.2.1"),
+            ],
+            |_| None,
+        );
+        assert!(advertised.is_empty());
+    }
+
+    #[test]
+    fn the_kernels_address_flags_are_read() {
+        let text = "\
+fdfada62b015058f079993dcab6c9951 09 58 00 80 zt0
+fe800000000000000022a9fffefff501 1277 40 20 80 veth0
+20010db8000000000000000000000002 02 40 00 01 eth0
+garbage
+";
+        let flags = parse_ipv6_flags(text);
+        assert_eq!(flags.len(), 3);
+        assert_eq!(
+            flags.get(&("eth0".to_string(), addr("2001:db8::2"))),
+            Some(&0x01)
+        );
+        assert_eq!(
+            flags.get(&("veth0".to_string(), addr("fe80::22:a9ff:feff:f501"))),
+            Some(&0x80)
+        );
     }
 }

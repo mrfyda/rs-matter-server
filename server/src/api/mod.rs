@@ -64,6 +64,9 @@ pub struct RuntimeInfo {
     pub ota_enabled: bool,
     /// Whether Thread diagnostics collection is enabled.
     pub thread_diagnostics_enabled: bool,
+    /// Whether devices are sent the time (`--enable-time-sync`). Off by
+    /// default, matching the reference.
+    pub time_sync_enabled: bool,
     /// A label pinned by `--default-fabric-label`, which
     /// `set_default_fabric_label` must not override.
     pub pinned_fabric_label: Option<String>,
@@ -80,6 +83,7 @@ impl Default for RuntimeInfo {
             ble_proxy_enabled: false,
             ota_enabled: true,
             thread_diagnostics_enabled: true,
+            time_sync_enabled: false,
             pinned_fabric_label: None,
             test_net_dcl: false,
         }
