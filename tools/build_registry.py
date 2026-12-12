@@ -175,7 +175,13 @@ def classify_type(rust_type: str, structs: set[str]) -> str:
         return "string"
     if t.startswith("bool"):
         return "bool"
-    if re.match(r"^[ui](8|16|32|64)$", t):
+    # Signedness is part of the TLV element type, and a strict reader holds a
+    # payload to it: connectedhomeip refuses an unsigned element for a signed
+    # field, answering the whole command with INVALID_COMMAND. JSON cannot say
+    # which a non-negative number is meant to be, so the schema has to.
+    if re.match(r"^i(8|16|32|64)$", t):
+        return "sint"
+    if re.match(r"^u(8|16|32|64)$", t):
         return "int"
     if re.match(r"^f(32|64)$", t):
         return "float"

@@ -111,6 +111,7 @@ Every option is a flag or an environment variable.
 | `--default-fabric-label` | `DEFAULT_FABRIC_LABEL` | — | Pin the fabric label, ignoring clients |
 | `--disable-ota` | `DISABLE_OTA` | off | Turn off update checks and the upload endpoint |
 | `--disable-thread-diagnostics` | `DISABLE_THREAD_DIAGNOSTICS` | off | Turn off Thread discovery |
+| `--enable-time-sync` | `ENABLE_TIME_SYNC` | off | Send UTC to devices with a Time Synchronization cluster — see [PARITY.md](PARITY.md#time-synchronization) |
 | `--disable-bluetooth` | `DISABLE_BLUETOOTH` | off | Turn off Bluetooth commissioning where an adapter exists |
 | `--enable-test-net-dcl` | `ENABLE_TEST_NET_DCL` | off | Also query the CSA test ledger |
 | `--health-check` | — | — | Probe a running server and exit; used by the container health check |

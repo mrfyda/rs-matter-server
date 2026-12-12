@@ -96,7 +96,11 @@ impl EpochUnit {
 pub enum FieldKind {
     Bytes,
     String,
+    /// An unsigned integer.
     Int,
+    /// A signed integer. JSON cannot tell `3600` the `i32` from `3600` the
+    /// `u32`, and TLV can: a strict reader refuses the other one.
+    SignedInt,
     Float,
     Bool,
     /// A list, carrying what its elements are.
@@ -132,6 +136,7 @@ impl FieldKind {
             "bytes" => Self::Bytes,
             "string" => Self::String,
             "int" => Self::Int,
+            "sint" => Self::SignedInt,
             "float" => Self::Float,
             "bool" => Self::Bool,
             _ => Self::Other,

@@ -188,7 +188,13 @@ pub fn from_json(value: &Value, kind: &FieldKind) -> Result<TlvNode, ApiError> {
         Value::Null => TlvNode::Null,
         Value::Bool(value) => TlvNode::Bool(*value),
         Value::Number(number) => {
-            if let Some(value) = number.as_u64() {
+            // A signed field takes a signed element whatever the sign of the
+            // value. `as_i64` is checked first so a number that fits is never
+            // sent unsigned; one past `i64::MAX` cannot be a signed field's
+            // value and falls through to be refused by the device instead.
+            if let (FieldKind::SignedInt, Some(value)) = (kind, number.as_i64()) {
+                TlvNode::I64(value)
+            } else if let Some(value) = number.as_u64() {
                 TlvNode::U64(value)
             } else if let Some(value) = number.as_i64() {
                 TlvNode::I64(value)
@@ -486,6 +492,59 @@ mod tests {
                     TlvNode::Struct(vec![(0, TlvNode::U64(2)), (1, TlvNode::Utf8("two".into()))]),
                 ])
             )])
+        );
+    }
+
+    /// `DSTOffsetStruct.Offset` is an `int32`. Sent as an unsigned element, a
+    /// connectedhomeip device fails to decode the payload and answers the whole
+    /// command with INVALID_COMMAND — the IKEA ALPSTUGA did. The epoch fields
+    /// beside it are unsigned and must stay so, `null` included.
+    #[test]
+    fn signed_fields_encode_signed_whatever_the_sign_of_the_value() {
+        let time_sync = crate::matter::clusters::cluster(56).unwrap();
+        let command = time_sync.command("setDstOffset").unwrap();
+        let payload = json!({
+            "dstOffset": [
+                { "offset": 3600, "validStarting": 0, "validUntil": 852_080_400_000_000u64 },
+                { "offset": 0, "validStarting": 852_080_400_000_000u64, "validUntil": null },
+            ]
+        });
+        let node = command_payload_from_json(command, &payload).unwrap();
+        assert_eq!(
+            node,
+            TlvNode::Struct(vec![(
+                0,
+                TlvNode::Array(vec![
+                    TlvNode::Struct(vec![
+                        (0, TlvNode::I64(3600)),
+                        (1, TlvNode::U64(0)),
+                        (2, TlvNode::U64(852_080_400_000_000)),
+                    ]),
+                    TlvNode::Struct(vec![
+                        (0, TlvNode::I64(0)),
+                        (1, TlvNode::U64(852_080_400_000_000)),
+                        (2, TlvNode::Null),
+                    ]),
+                ])
+            )])
+        );
+
+        let command = time_sync.command("setTimeZone").unwrap();
+        let payload =
+            json!({ "timeZone": [{ "offset": 3600, "validAt": 0, "name": "Europe/Prague" }] });
+        let TlvNode::Struct(fields) = command_payload_from_json(command, &payload).unwrap() else {
+            panic!("a payload is a struct");
+        };
+        let TlvNode::Array(zones) = &fields[0].1 else {
+            panic!("timeZone is a list");
+        };
+        assert_eq!(
+            zones[0],
+            TlvNode::Struct(vec![
+                (0, TlvNode::I64(3600)),
+                (1, TlvNode::U64(0)),
+                (2, TlvNode::Utf8("Europe/Prague".into())),
+            ])
         );
     }
 
