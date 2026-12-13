@@ -188,7 +188,18 @@ pub fn from_json(value: &Value, kind: &FieldKind) -> Result<TlvNode, ApiError> {
         Value::Null => TlvNode::Null,
         Value::Bool(value) => TlvNode::Bool(*value),
         Value::Number(number) => {
-            if let Some(value) = number.as_u64() {
+            if matches!(kind, FieldKind::Signed) {
+                // TLV carries the signedness in the control byte, so a signed
+                // field must not go out as an unsigned integer — strict
+                // devices reject the write. serde_json hands integral floats
+                // over as f64, and those are not integers: they are refused
+                // rather than truncated.
+                TlvNode::I64(
+                    number.as_i64().ok_or_else(|| {
+                        ApiError::invalid_args("Expected an integer value for a signed field")
+                    })?,
+                )
+            } else if let Some(value) = number.as_u64() {
                 TlvNode::U64(value)
             } else if let Some(value) = number.as_i64() {
                 TlvNode::I64(value)
@@ -298,8 +309,11 @@ pub fn command_payload_from_json(
 }
 
 /// Encode an attribute value for a write. Attribute payloads are tag based, so
-/// no schema is consulted beyond the epoch types: a client sends Unix time for
-/// those, and the device expects Matter epoch.
+/// no schema is consulted beyond what the registry says about the attribute
+/// itself: epoch types take Unix time and encode as Matter epoch, signed
+/// types encode numbers as signed TLV, and octet strings arrive base64.
+/// An attribute the registry has no type for encodes from the JSON shape
+/// alone, as it always did.
 ///
 /// A Unix time before 2000-01-01 has no Matter representation and encodes as
 /// the epoch itself, which is the closest instant the device can hold.
@@ -311,7 +325,10 @@ pub fn attribute_value_from_json(
     if let (Some(unit), Some(unix)) = (attribute_epoch(cluster_id, attribute_id), value.as_u64()) {
         return Ok(TlvNode::U64(unix.saturating_sub(unit.unix_offset())));
     }
-    from_json(value, &FieldKind::Other)
+    let kind = clusters::cluster(cluster_id)
+        .and_then(|cluster| cluster.attribute_kind(attribute_id))
+        .unwrap_or(&FieldKind::Other);
+    from_json(value, kind)
 }
 
 /// Map a TLV write failure onto the protocol's SDK error.
@@ -597,5 +614,34 @@ mod tests {
             attribute_to_json(56, 0, &TLVElement::new(&buf[..len])).unwrap(),
             json!(UNIX_SECS * 1_000_000)
         );
+    }
+
+    #[test]
+    fn signed_attributes_encode_as_signed_tlv() {
+        // Thermostat's OccupiedHeatingSetpoint is int16s: 21.00 °C in hundredths.
+        let node = attribute_value_from_json(513, 18, &json!(2100)).unwrap();
+        assert_eq!(node, TlvNode::I64(2100));
+
+        let mut buf = [0u8; 8];
+        let len = encode(&node, &mut buf);
+        // Anonymous S16: control byte 0x01, then little-endian 2100.
+        assert_eq!(&buf[..len], &[0x01, 0x34, 0x08]);
+
+        // The same value on an unsigned attribute keeps the old encoding.
+        let len = encode(&TlvNode::U64(2100), &mut buf);
+        assert_eq!(&buf[..len], &[0x05, 0x34, 0x08]);
+    }
+
+    #[test]
+    fn signed_attributes_refuse_non_integer_values() {
+        let error = attribute_value_from_json(513, 18, &json!(21.5)).unwrap_err();
+        assert!(error.details.contains("integer"));
+    }
+
+    #[test]
+    fn octet_string_attributes_are_base64_decoded() {
+        // ProximityRanging's BLTDevIK is an octet_string attribute.
+        let node = attribute_value_from_json(1075, 3, &json!("3q2+7w==")).unwrap();
+        assert_eq!(node, TlvNode::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
     }
 }
