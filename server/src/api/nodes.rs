@@ -100,6 +100,7 @@ pub async fn resolve_addresses(context: &ServerContext, node_id: u64) -> Option<
         fabric.compressed_fabric_id,
         node_id,
         OPERATIONAL_RESOLVE_TIMEOUT,
+        &context.mdns_interfaces,
     )
     .await
     .unwrap_or_default();

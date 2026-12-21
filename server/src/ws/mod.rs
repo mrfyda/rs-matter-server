@@ -7,6 +7,8 @@
 
 pub mod connection;
 pub mod http;
+#[cfg(not(target_os = "macos"))]
+pub mod mdns;
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,8 +26,6 @@ use rs_matter::dm::devices::test::DAC_PRIVKEY;
 use rs_matter::transport::network::btp::Btp;
 #[cfg(target_os = "macos")]
 use rs_matter::transport::network::mdns::astro::AstroMdns;
-#[cfg(not(target_os = "macos"))]
-use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
 use rs_matter::transport::network::tcp::TcpNetwork;
 use rs_matter::transport::network::{Address, ChainedNetwork};
 
@@ -34,6 +34,7 @@ use crate::matter::actor::{self, ActorContext};
 use crate::matter::controller::MatterController;
 use crate::matter::responder;
 use crate::monitor::{self, MonitorConfig};
+use crate::net::{self, MdnsInterface};
 use crate::protocol::events::Event;
 use crate::storage::{ConfigStore, NodeStore};
 
@@ -43,6 +44,8 @@ pub struct ServerConfig {
     pub runtime: RuntimeInfo,
     pub console_loglevel: String,
     pub monitor: MonitorConfig,
+    /// The interfaces mDNS runs on, or `None` to use every usable interface.
+    pub mdns_interfaces: Option<Vec<String>>,
 }
 
 /// Start the server and run until the Matter transport stops.
@@ -90,12 +93,40 @@ pub async fn run(
 
     let (handle, requests) = actor::channel();
     let monitor_config = config.monitor;
+
+    // Which interfaces mDNS runs on, resolved once and shared by the responder
+    // and the discovery browser so an explicit `--mdns-interfaces` means the
+    // same thing for both. macOS delegates mDNS to the system responder, which
+    // has no per-interface selection.
+    #[cfg(not(target_os = "macos"))]
+    let mdns_interfaces = {
+        let interfaces = net::select_interfaces(config.mdns_interfaces.as_deref())
+            .map_err(|error| anyhow::anyhow!("Cannot start mDNS: {error}"))?;
+        for interface in &interfaces {
+            log::info!("Using interface {} for mDNS", interface.describe());
+        }
+        std::sync::Arc::new(interfaces)
+    };
+    #[cfg(target_os = "macos")]
+    let mdns_interfaces = {
+        if let Some(names) = &config.mdns_interfaces {
+            if !names.iter().all(|name| name.trim().is_empty()) {
+                anyhow::bail!(
+                    "--mdns-interfaces is not supported on macOS, where mDNS is handled by the \
+                     system responder over every interface"
+                );
+            }
+        }
+        std::sync::Arc::new(Vec::<MdnsInterface>::new())
+    };
+
     let context = Arc::new(ServerContext::new(
         handle,
         nodes,
         store,
         config.runtime,
         config.console_loglevel,
+        mdns_interfaces.clone(),
     ));
 
     // Attribute monitoring runs off the Matter thread: it holds only the actor
@@ -136,7 +167,7 @@ pub async fn run(
     // work without it — devices are found and reached by mDNS — so failing to
     // start it is a startup error, and the operator needs to be told why
     // instead of watching the process exit after a lone log line.
-    let mdns = prepare_mdns()?;
+    let mdns = prepare_mdns(mdns_interfaces.clone())?;
 
     // `or` polls both branches and returns when either finishes. The transport,
     // mDNS, responder, actor, and accept loops are all long-lived, so any of
@@ -150,7 +181,7 @@ pub async fn run(
     let network = futures_lite::future::or(
         run_transport(&matter, &crypto, &matter_socket, &matter_tcp, &ble),
         futures_lite::future::or(
-            run_mdns(&matter, &crypto, &mdns),
+            run_mdns(&matter, &mdns),
             responder::run(&matter, &crypto, responder_storage, context.clone()),
         ),
     );
@@ -259,17 +290,18 @@ fn prepare_ble() -> BleSetup {
 }
 
 /// What mDNS needs before the run loop starts. macOS delegates to the system
-/// responder and so has nothing to prepare.
+/// responder — which has no per-interface selection — and so has nothing to
+/// prepare beyond the allowlist check already done in `run`.
 #[cfg(target_os = "macos")]
 struct MdnsSetup;
 
 #[cfg(target_os = "macos")]
-fn prepare_mdns() -> Result<MdnsSetup> {
+fn prepare_mdns(_interfaces: Arc<Vec<MdnsInterface>>) -> Result<MdnsSetup> {
     Ok(MdnsSetup)
 }
 
 #[cfg(target_os = "macos")]
-async fn run_mdns<C: Crypto>(matter: &rs_matter::Matter<'_>, _crypto: &C, _setup: &MdnsSetup) {
+async fn run_mdns(matter: &rs_matter::Matter<'_>, _setup: &MdnsSetup) {
     // macOS routes mDNS through the system responder; a second responder on
     // port 5353 would conflict with it.
     let mut mdns = AstroMdns::new();
@@ -278,185 +310,24 @@ async fn run_mdns<C: Crypto>(matter: &rs_matter::Matter<'_>, _crypto: &C, _setup
     }
 }
 
-/// The interface and socket the responder runs on.
+/// What mDNS needs before the run loop starts: one socket per interface, joined
+/// to that interface's mDNS groups.
 #[cfg(not(target_os = "macos"))]
-struct MdnsSetup {
-    interface: MdnsInterface,
-    socket: Async<UdpSocket>,
-    hostname: String,
-}
+type MdnsSetup = mdns::MdnsSetup;
 
-/// Choose an interface and bind the responder's socket.
+/// Bind one socket per selected interface.
 ///
-/// Matter is IPv6-first, so this is one dual-stack socket joined to both the
-/// IPv4 and IPv6 mDNS groups. `SO_REUSEPORT` matters in deployment rather than
-/// in tests: hosts that matter here — Raspberry Pi OS, Home Assistant OS — run
-/// `avahi-daemon`, which already holds port 5353.
-///
-/// Both failures are diagnosed rather than logged and shrugged off. Matter
+/// Both failures are diagnosed rather than logged and shrugged off: Matter
 /// finds and reaches devices over mDNS, so a server that cannot start it is
 /// not going to work, and the operator needs to know why.
 #[cfg(not(target_os = "macos"))]
-fn prepare_mdns() -> Result<MdnsSetup> {
-    let interface = select_interface().map_err(|error| {
-        anyhow::anyhow!(
-            "Cannot start mDNS: {error}. Matter finds and reaches devices over mDNS \
-             on an IPv6-capable interface, so the server cannot run without one. In \
-             a container this usually means bridge networking — run it with host \
-             networking instead."
-        )
-    })?;
-    log::info!(
-        "Using interface {} ({} / {}) for mDNS",
-        interface.name,
-        interface.ipv4,
-        interface.ipv6
-    );
-
-    let socket = bind_mdns_socket(&interface).map_err(|error| {
-        anyhow::anyhow!(
-            "Cannot bind the mDNS socket on port 5353: {error}. Another mDNS responder \
-             may be holding it without SO_REUSEPORT."
-        )
-    })?;
-
-    Ok(MdnsSetup {
-        interface,
-        socket,
-        hostname: std::env::var("HOSTNAME").unwrap_or_else(|_| "rs-matter-server".to_string()),
-    })
+fn prepare_mdns(interfaces: Arc<Vec<MdnsInterface>>) -> Result<MdnsSetup> {
+    mdns::prepare(interfaces.as_ref().clone())
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn run_mdns<C: Crypto>(matter: &rs_matter::Matter<'_>, crypto: &C, setup: &MdnsSetup) {
-    let host = Host {
-        hostname: &setup.hostname,
-        ip: setup.interface.ipv4,
-        ipv6: std::slice::from_ref(&setup.interface.ipv6),
-    };
-    if let Err(error) = BuiltinMdns::new()
-        .run(
-            &setup.socket,
-            &setup.socket,
-            &host,
-            Some(setup.interface.ipv4),
-            Some(setup.interface.index),
-            matter,
-            crypto,
-        )
-        .await
-    {
-        log::error!("mDNS stopped: {:?}", error);
-    }
-}
-
-/// The interface mDNS advertises and listens on.
-#[cfg(not(target_os = "macos"))]
-struct MdnsInterface {
-    name: String,
-    index: u32,
-    ipv4: std::net::Ipv4Addr,
-    ipv6: Ipv6Addr,
-}
-
-/// Pick the first interface that is up, not loopback, and has both an IPv4 and
-/// an IPv6 address — Matter needs IPv6 to reach devices, and mDNS needs IPv4
-/// for the v4 group.
-///
-/// `getifaddrs` reports one entry per address, so an interface with both
-/// families appears more than once. This walks the list once and groups the
-/// entries by interface, keeping the first address of each family — the order
-/// the OS gives them in. Interfaces are then considered in the order they were
-/// first seen.
-#[cfg(not(target_os = "macos"))]
-fn select_interface() -> anyhow::Result<MdnsInterface> {
-    use nix::net::if_::InterfaceFlags;
-
-    /// An interface as it is being assembled from its addresses. Either family
-    /// may still be missing, in which case the interface is unusable.
-    struct Candidate {
-        name: String,
-        ipv4: Option<std::net::Ipv4Addr>,
-        ipv6: Option<Ipv6Addr>,
-    }
-
-    let mut candidates: Vec<Candidate> = Vec::new();
-
-    for entry in nix::ifaddrs::getifaddrs()? {
-        if !entry.flags.contains(InterfaceFlags::IFF_UP)
-            || entry
-                .flags
-                .intersects(InterfaceFlags::IFF_LOOPBACK | InterfaceFlags::IFF_POINTOPOINT)
-        {
-            continue;
-        }
-
-        let Some(address) = entry.address.as_ref() else {
-            continue;
-        };
-
-        // Found by index rather than `iter_mut().find()`, which would hold the
-        // borrow across the push in the `None` arm.
-        let candidate = match candidates
-            .iter()
-            .position(|candidate| candidate.name == entry.interface_name)
-        {
-            Some(index) => &mut candidates[index],
-            None => {
-                candidates.push(Candidate {
-                    name: entry.interface_name.clone(),
-                    ipv4: None,
-                    ipv6: None,
-                });
-                candidates.last_mut().expect("just pushed")
-            }
-        };
-
-        if let Some(ipv4) = address.as_sockaddr_in() {
-            candidate.ipv4.get_or_insert(ipv4.ip());
-        } else if let Some(ipv6) = address.as_sockaddr_in6() {
-            candidate.ipv6.get_or_insert(ipv6.ip());
-        }
-    }
-
-    candidates
-        .into_iter()
-        .find_map(|candidate| {
-            let ipv4 = candidate.ipv4?;
-            let ipv6 = candidate.ipv6?;
-            Some(MdnsInterface {
-                index: nix::net::if_::if_nametoindex(candidate.name.as_str()).unwrap_or(0),
-                name: candidate.name,
-                ipv4,
-                ipv6,
-            })
-        })
-        .ok_or_else(|| anyhow::anyhow!("no interface is up with both an IPv4 and an IPv6 address"))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn bind_mdns_socket(interface: &MdnsInterface) -> anyhow::Result<Async<UdpSocket>> {
-    use rs_matter::transport::network::mdns::{
-        MDNS_IPV4_BROADCAST_ADDR, MDNS_IPV6_BROADCAST_ADDR, MDNS_SOCKET_DEFAULT_BIND_ADDR,
-    };
-    use socket2::{Domain, Protocol, Socket, Type};
-
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_reuse_address(true)?;
-    // Lets the responder share port 5353 with the host's own mDNS daemon.
-    socket.set_reuse_port(true)?;
-    // Dual stack, so one socket carries both mDNS groups.
-    socket.set_only_v6(false)?;
-    socket.bind(&MDNS_SOCKET_DEFAULT_BIND_ADDR.into())?;
-
-    let socket = Async::<UdpSocket>::new_nonblocking(socket.into())?;
-    socket
-        .get_ref()
-        .join_multicast_v6(&MDNS_IPV6_BROADCAST_ADDR, interface.index)?;
-    socket
-        .get_ref()
-        .join_multicast_v4(&MDNS_IPV4_BROADCAST_ADDR, &interface.ipv4)?;
-    Ok(socket)
+async fn run_mdns(matter: &rs_matter::Matter<'_>, setup: &MdnsSetup) {
+    mdns::run(matter, setup).await;
 }
 
 /// Accept connections and hand each to its own thread.
@@ -549,6 +420,7 @@ pub async fn test_start_with(prepare: impl FnOnce(ServerContext) -> ServerContex
         Arc::new(ConfigStore::in_memory()),
         RuntimeInfo::default(),
         "info".to_string(),
+        Arc::new(Vec::new()),
     );
     context.set_fabric_info(actor::FabricInfo {
         fabric_id: 1,

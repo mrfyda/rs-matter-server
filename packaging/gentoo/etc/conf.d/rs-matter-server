@@ -1,0 +1,53 @@
+# rs-matter-server service configuration.
+#
+# Every value here is read by the server as an environment variable; see the
+# "Configuration" table in README.md for the full list. Anything left unset (or
+# commented out) falls back to the server's own default.
+
+# Address the WebSocket and HTTP endpoints listen on.
+LISTEN_ADDRESS="0.0.0.0:5580"
+
+# Directory holding the fabric, node, and configuration state. This is created
+# (private, owned by the service user) by the init script, and it holds the
+# fabric's signing material, so treat it like a private key — back it up, and
+# do not make it world-readable. Losing it means re-commissioning every device.
+STORAGE_PATH="/var/lib/rs-matter-server"
+
+# The port Matter traffic is answered on and advertised to devices. Move it
+# only if another Matter server on this host already holds 5540.
+#MATTER_PORT="5540"
+
+# The interfaces mDNS runs on, comma-separated. Unset uses every usable
+# interface. Set it when Matter devices live on a specific set — for example a
+# Thread border router alongside Ethernet — so the server reaches them on the
+# right link.
+#MDNS_INTERFACES="eth0,wlan0"
+
+# Log level: one of `error`, `warning`, `info`, or `debug`.
+LOG_LEVEL="info"
+
+# How often a reachable node is re-read for attribute changes, in seconds.
+#POLL_INTERVAL_SECS="30"
+
+# Adopt a matterjs-server installation on first start (read once, then ignored).
+#IMPORT_MATTERJS="/path/to/matter_server"
+
+# Pin the fabric label, ignoring clients that try to set it.
+#DEFAULT_FABRIC_LABEL="Home"
+
+# Turn off firmware update support and the upload endpoint.
+#DISABLE_OTA="true"
+
+# Turn off Thread diagnostics collection.
+#DISABLE_THREAD_DIAGNOSTICS="true"
+
+# Turn off Bluetooth commissioning, even where an adapter is available. The
+# server needs the `dbus` service running (for BlueZ) to offer Bluetooth at all.
+#DISABLE_BLUETOOTH="true"
+
+# Also consult the CSA *test* ledger for devices with test vendor ids.
+#ENABLE_TEST_NET_DCL="true"
+
+# The D-Bus system bus socket BlueZ is reached over. The default is the system's
+# own socket; set this only if it lives somewhere unusual.
+#DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
