@@ -47,6 +47,12 @@ start_pre() {
     checkpath --directory --owner "rs-matter-server:rs-matter-server" \
         --mode 0700 "${storage}"
 
+    # The daemon writes its log as the service user (start-stop-daemon opens
+    # output_log/error_log after dropping privileges), so the file has to exist
+    # and be writable by that user first.
+    checkpath --file --owner "rs-matter-server:rs-matter-server" \
+        --mode 0640 "${output_log}"
+
     # Make every option visible to start-stop-daemon (and so the daemon).
     # Unset ones are simply absent, and the server uses its own defaults.
     export LISTEN_ADDRESS STORAGE_PATH MATTER_PORT MDNS_INTERFACES LOG_LEVEL \
