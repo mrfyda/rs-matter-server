@@ -4,7 +4,6 @@
 //! `*` for a wildcard. Reads accept wildcards; writes do not, so the two entry
 //! points differ only in whether they reject an unresolved segment.
 
-use rs_matter::im::{AttrPath, GenericPath};
 use serde_json::Value;
 
 use super::error::ApiError;
@@ -19,14 +18,6 @@ pub struct ParsedPath {
 }
 
 impl ParsedPath {
-    pub fn to_attr_path(self) -> AttrPath {
-        AttrPath::from_gp(&GenericPath::new(
-            self.endpoint,
-            self.cluster,
-            self.attribute,
-        ))
-    }
-
     pub fn has_wildcard(self) -> bool {
         self.endpoint.is_none() || self.cluster.is_none() || self.attribute.is_none()
     }

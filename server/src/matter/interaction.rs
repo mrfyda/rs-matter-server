@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use rs_matter::crypto::Crypto;
 use rs_matter::error::ErrorCode;
 use rs_matter::im::{
-    AttrPath, AttrResp, CmdResp, EventPath, IMStatusCode, ImClient, ReportDataResp,
+    AttrPath, AttrResp, CmdResp, EventPath, GenericPath, IMStatusCode, ImClient, ReportDataResp,
     SubscribeOutcome, TxOutcome,
 };
 use rs_matter::sc::ExchangeInitiator;
@@ -24,7 +24,7 @@ use rs_matter::Matter;
 
 use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
 use crate::protocol::model::AttributesData;
-use crate::protocol::paths::format_path;
+use crate::protocol::paths::{format_path, ParsedPath};
 
 use super::tlv_json::{self, TlvNode};
 
@@ -569,6 +569,16 @@ pub fn event_paths() -> Vec<EventPath> {
     vec![EventPath::from_gp(&rs_matter::im::GenericPath::new(
         None, None, None,
     ))]
+}
+
+impl ParsedPath {
+    pub fn to_attr_path(self) -> AttrPath {
+        AttrPath::from_gp(&GenericPath::new(
+            self.endpoint,
+            self.cluster,
+            self.attribute,
+        ))
+    }
 }
 
 pub fn interview_paths() -> Vec<AttrPath> {

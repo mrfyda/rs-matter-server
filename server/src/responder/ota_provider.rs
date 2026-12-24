@@ -30,7 +30,7 @@ use rs_matter::dm::clusters::ota_prov::{
 };
 use rs_matter::error::{Error, ErrorCode};
 
-use crate::api::ServerContext;
+use crate::state::ServerContext;
 
 /// The endpoint this server hosts the OTA Provider cluster on.
 ///
@@ -176,7 +176,9 @@ mod tests {
     fn a_device_is_offered_the_version_it_was_told_to_fetch() {
         let context = Arc::new(crate::api::tests_support::test_context());
         for version in [2, 3] {
-            context.ota.store(crate::api::ota::tests::image(version));
+            context
+                .ota
+                .store(crate::state::firmware::tests::image(version));
         }
         let images = ImageStore::new(context.clone());
         let offered = |node_id: u64, running: u32| {

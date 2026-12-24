@@ -35,10 +35,10 @@ use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::tcp::{TcpConfig, TcpNetwork, TcpNetworkBuffers};
 use rs_matter::transport::network::{Address, ChainedNetwork};
 use rs_matter::utils::storage::ReadBuf;
-use rs_matter_server::api::{RuntimeInfo, ServerContext};
 use rs_matter_server::matter::actor;
 use rs_matter_server::matter::controller::{init_matter, FabricConfig};
-use rs_matter_server::matter::responder;
+use rs_matter_server::responder;
+use rs_matter_server::state::{RuntimeInfo, ServerContext};
 use rs_matter_server::storage::{ConfigStore, NodeStore};
 
 /// `SCStatusCodes::NoSharedTrustRoots`: the initiator's destination id matched

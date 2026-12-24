@@ -329,7 +329,7 @@ mod tests {
     use futures_lite::future::block_on;
     use serde_json::json;
 
-    fn context_with_node() -> crate::api::ServerContext {
+    fn context_with_node() -> crate::state::ServerContext {
         let context = test_context_with_fabric();
         context.nodes.upsert(StoredNode::new(MatterNodeData::new(
             1,
@@ -410,7 +410,7 @@ mod tests {
 
     const KEY: [u8; 16] = [7; 16];
 
-    fn holds_key(context: &crate::api::ServerContext) -> Option<Vec<u8>> {
+    fn holds_key(context: &crate::state::ServerContext) -> Option<Vec<u8>> {
         let registrations = context.config.icd_registrations();
         registrations.into_iter().next().map(|(_, key, _)| key)
     }

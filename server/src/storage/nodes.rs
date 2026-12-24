@@ -514,8 +514,6 @@ pub struct InterviewDiff {
     pub endpoints_removed: Vec<u16>,
 }
 
-/// A bridge exposes the Aggregator device type (0x000E) in some endpoint's
-/// Descriptor DeviceTypeList (cluster 29, attribute 0).
 /// The writer thread: write when dirty, no more often than `WRITE_INTERVAL`,
 /// and stand down after `WRITER_IDLE` with nothing to do.
 ///
@@ -570,6 +568,8 @@ impl Drop for NodeStore {
     }
 }
 
+/// A bridge exposes the Aggregator device type (0x000E) in some endpoint's
+/// Descriptor DeviceTypeList (cluster 29, attribute 0).
 fn detect_bridge(attributes: &AttributesData) -> bool {
     const AGGREGATOR_DEVICE_TYPE: u64 = 0x000E;
     attributes.iter().any(|(path, value)| {

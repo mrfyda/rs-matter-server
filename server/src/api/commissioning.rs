@@ -14,17 +14,18 @@ use crate::matter::actor::CommissionTarget;
 use crate::matter::commissioning::{
     parse_pairing_code, NetworkCredentials, ThreadCredentials, WifiCredentials,
 };
-use crate::matter::mdns_browser::{self, ServiceInstance};
 use crate::matter::spake2p_verifier::{DEFAULT_ITERATIONS, MAX_SALT_LEN};
 use crate::matter::tlv_json::TlvNode;
+use crate::mdns::browser::{self, ServiceInstance};
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::events::Event;
 use crate::protocol::message::Args;
 use crate::protocol::model::{CommissionableNodeData, CommissioningParameters, MatterNodeData};
+use crate::protocol::now_iso;
 use crate::storage::{thread_dataset, StoredNode};
 use crate::updates;
 
-use super::{fabrics, nodes, now_iso, require_node, CallContext};
+use super::{fabrics, nodes, require_node, CallContext};
 
 /// A setup passcode is a little-endian `u32`. rs-matter names the type in a
 /// private module, so it is spelled out here as the public canonical type.
@@ -352,7 +353,7 @@ const BROWSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300
 pub async fn discover(args: &Args, context: CallContext<'_>) -> ApiResult {
     let filter = discovery_filter(args)?;
 
-    let instances = match mdns_browser::browse(
+    let instances = match browser::browse(
         COMMISSIONABLE_SERVICE,
         BROWSE_TIMEOUT,
         context.server.runtime.mdns_interfaces.as_deref(),

@@ -43,7 +43,7 @@ use rs_matter::transport::network::{MatterLocalService, MatterRemoteService};
 use rs_matter::transport::MdnsResponder;
 use rs_matter::Matter;
 
-use crate::net::{self, MdnsInterface};
+use crate::mdns::interfaces::{self, MdnsInterface};
 
 /// How often to look for a change in the host's interfaces and addresses.
 const REFRESH: Duration = Duration::from_secs(15);
@@ -79,7 +79,7 @@ impl Interface {
 /// a startup error, as is losing one the operator named. By default the list
 /// takes in whatever the host has, so one that cannot be used is only skipped.
 pub fn prepare(names: Option<&[String]>) -> Result<MdnsSetup> {
-    let candidates = net::responder_interfaces(names).map_err(|error| {
+    let candidates = interfaces::responder_interfaces(names).map_err(|error| {
         anyhow::anyhow!(
             "Cannot start mDNS: {error}. Matter finds and reaches devices over mDNS on an \
              IPv6-capable interface, so the server cannot run without one. In a container this \
@@ -172,7 +172,7 @@ pub async fn run(matter: &Matter<'_>, mut setup: MdnsSetup, names: Option<&[Stri
 async fn wait_for_change(setup: &MdnsSetup, names: Option<&[String]>) -> MdnsSetup {
     loop {
         Timer::after(REFRESH).await;
-        let same = net::responder_interfaces(names).map(|found| found == setup.candidates);
+        let same = interfaces::responder_interfaces(names).map(|found| found == setup.candidates);
         if !matches!(same, Ok(false)) {
             continue;
         }

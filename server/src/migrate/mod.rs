@@ -293,7 +293,7 @@ fn commissioned_at(millis: Option<u64>) -> String {
         // The same spelling `now_iso` produces, so an imported date and a
         // freshly commissioned one are indistinguishable on the wire.
         .map(|time| format!("{time:.3}"))
-        .unwrap_or_else(crate::api::now_iso)
+        .unwrap_or_else(crate::protocol::now_iso)
 }
 
 #[cfg(test)]

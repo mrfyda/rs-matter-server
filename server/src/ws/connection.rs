@@ -12,9 +12,11 @@ use futures_lite::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use serde_json::{json, Value};
 
-use crate::api::{self, CallContext, ServerContext};
+use crate::api::{self, CallContext};
 use crate::protocol::events::{Event, EventSubscriptions};
 use crate::protocol::message::{response_envelope, Request};
+use crate::state::firmware::{parse_ota_header, StoredImage, MAX_UPLOAD_SIZE};
+use crate::state::ServerContext;
 
 use super::http::{self, Prefixed, RequestHead};
 
@@ -348,7 +350,7 @@ where
     // Refuse an oversized upload before reading it: the point of the limit is
     // not to buffer the body at all.
     let expected = match head.content_length() {
-        Some(length) if length > api::ota::MAX_UPLOAD_SIZE => {
+        Some(length) if length > MAX_UPLOAD_SIZE => {
             return http::json_response(
                 413,
                 "Payload Too Large",
@@ -380,7 +382,7 @@ where
     }
     body.truncate(expected);
 
-    match api::ota::parse_ota_header(&body) {
+    match parse_ota_header(&body) {
         Ok(version) => {
             log::info!(
                 "Stored OTA image for vendor 0x{:04x} product 0x{:04x} version {}",
@@ -388,7 +390,7 @@ where
                 version.pid,
                 version.software_version
             );
-            context.ota.store(api::ota::StoredImage {
+            context.ota.store(StoredImage {
                 version: version.clone(),
                 bytes: body,
             });

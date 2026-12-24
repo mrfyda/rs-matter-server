@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use async_io::Async;
 
-use crate::net;
+use crate::mdns::interfaces;
 
 /// The mDNS groups and port.
 const MDNS_GROUP_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
@@ -102,7 +102,7 @@ pub async fn browse(
     timeout: Duration,
     interfaces: Option<&[String]>,
 ) -> std::io::Result<Vec<ServiceInstance>> {
-    let interfaces = net::usable_interfaces(interfaces)?;
+    let interfaces = interfaces::usable_interfaces(interfaces)?;
     let query = build_query(service);
     let mut sent = 0usize;
     let mut last_error: Option<std::io::Error> = None;

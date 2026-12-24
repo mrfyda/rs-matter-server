@@ -79,7 +79,7 @@ mod tests {
     use futures_lite::future::block_on;
     use serde_json::json;
 
-    fn context_with_node() -> crate::api::ServerContext {
+    fn context_with_node() -> crate::state::ServerContext {
         let context = test_context();
         context.nodes.upsert(StoredNode::new(MatterNodeData::new(
             1,

@@ -39,6 +39,11 @@
 //!   an ICD's check-in.
 //!
 
+pub mod checkin;
+pub mod ota_provider;
+pub mod reports;
+pub mod webrtc;
+
 use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,13 +66,13 @@ use rs_matter::utils::storage::pooled::PooledBuffers;
 use rs_matter::Matter;
 use rs_matter::{clusters, devices};
 
-use crate::api::ServerContext;
+use crate::state::ServerContext;
 use crate::storage::blobs::PrivateBlobStore;
 
-use super::checkin::CheckInReceiver;
-use super::ota_provider::{self, ImageStore};
-use super::reports::ReportReceiver;
-use super::webrtc::{self, WebRtcRequestor};
+use checkin::CheckInReceiver;
+use ota_provider::ImageStore;
+use reports::ReportReceiver;
+use webrtc::WebRtcRequestor;
 
 /// How many exchanges may be handled at once.
 ///

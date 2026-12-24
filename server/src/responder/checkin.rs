@@ -27,7 +27,7 @@ use rs_matter::sc::checkin::CheckIn;
 use rs_matter::sc::AsyncScHandler;
 use rs_matter::transport::exchange::Exchange;
 
-use crate::api::ServerContext;
+use crate::state::ServerContext;
 
 /// Reads incoming check-ins and records which node was awake, and when.
 pub struct CheckInReceiver<C> {

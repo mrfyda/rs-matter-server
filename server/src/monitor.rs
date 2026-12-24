@@ -9,7 +9,7 @@
 //! What it does for one node, in order:
 //!
 //! * **Reporting already?** Nothing to do. The device is pushing changes and
-//!   `crate::matter::reports` is turning them into events.
+//!   `crate::responder::reports` is turning them into events.
 //! * **Not subscribed?** Subscribe. The priming report that comes back is a
 //!   full snapshot, so this is also the read that would otherwise have been
 //!   done — one transaction, not two.
@@ -32,10 +32,10 @@ use std::time::{Duration, Instant};
 use futures_lite::future::or;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use crate::api::ServerContext;
 use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
 use crate::protocol::events::Event;
 use crate::protocol::model::AttributesData;
+use crate::state::ServerContext;
 use crate::storage::nodes::Coverage;
 use crate::updates;
 

@@ -5,16 +5,17 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
+use crate::mdns::browser;
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::events::Event;
 use crate::protocol::message::Args;
 use crate::protocol::model::{MatterNodeData, NodePingResult, TEST_NODE_START};
+use crate::protocol::now_iso;
+use crate::state::ServerContext;
 use crate::storage::StoredNode;
 use crate::updates;
 
-use crate::matter::mdns_browser;
-
-use super::{fabrics, now_iso, require_node, CallContext, ServerContext};
+use super::{fabrics, require_node, CallContext};
 
 /// Vendor names, keyed by decimal vendor id exactly as the reference reports
 /// them. Lifted from the reference's own static table.
@@ -96,7 +97,7 @@ pub async fn resolve_addresses(context: &ServerContext, node_id: u64) -> Option<
         return None;
     }
     let fabric = context.fabric_info().await.ok()?;
-    let addresses = mdns_browser::resolve_operational(
+    let addresses = browser::resolve_operational(
         fabric.compressed_fabric_id,
         node_id,
         OPERATIONAL_RESOLVE_TIMEOUT,

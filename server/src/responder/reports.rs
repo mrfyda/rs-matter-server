@@ -24,14 +24,14 @@ use std::sync::Arc;
 use rs_matter::im::{EventDataTimestamp, EventResp, IMStatusCode, ReportDataResp};
 use rs_matter::im::{ReportContext, ReportDataHandler};
 
-use crate::api::ServerContext;
 use crate::protocol::error::ApiError;
 use crate::protocol::model::{AttributesData, MatterNodeEvent};
+use crate::state::ServerContext;
 use crate::storage::nodes::{Coverage, NodeStore};
 
-use super::interaction::collect_attributes;
-use super::subscriptions::Registry;
-use super::tlv_json;
+use crate::matter::interaction::collect_attributes;
+use crate::matter::tlv_json;
+use crate::state::subscriptions::Registry;
 
 /// `timestamp` counts milliseconds since the device booted.
 const TIMESTAMP_SYSTEM: u8 = 0;

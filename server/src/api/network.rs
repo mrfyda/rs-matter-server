@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::matter::mdns_browser::{self, ServiceInstance};
+use crate::mdns::browser::{self, ServiceInstance};
 use crate::protocol::error::ApiResult;
 use crate::protocol::events::Event;
 use crate::protocol::message::Args;
@@ -25,8 +25,11 @@ use crate::protocol::model::{
 };
 use crate::protocol::paths::parse_path;
 
-use super::thread_diagnostics::{ThreadNetwork, FIRST_BATCH_WAIT};
-use super::{CallContext, EventReceiver, ServerContext};
+use crate::state::events::EventReceiver;
+use crate::state::thread_diagnostics::{ThreadNetwork, FIRST_BATCH_WAIT};
+use crate::state::ServerContext;
+
+use super::CallContext;
 
 const THREAD_DIAGNOSTICS_CLUSTER: u32 = 53;
 const WIFI_DIAGNOSTICS_CLUSTER: u32 = 54;
@@ -103,7 +106,7 @@ pub async fn get_thread_border_routers(_args: &Args, context: CallContext<'_>) -
         return Ok(json!([]));
     }
 
-    let instances = match mdns_browser::browse(
+    let instances = match browser::browse(
         MESHCOP_SERVICE,
         BROWSE_TIMEOUT,
         context.server.runtime.mdns_interfaces.as_deref(),
@@ -223,7 +226,7 @@ pub async fn get_thread_diagnostics(args: &Args, context: CallContext<'_>) -> Ap
 /// Every Thread network a discovered Border Router claims to be on, with the
 /// Border Routers claiming it.
 async fn thread_networks(interfaces: Option<&[String]>) -> Vec<ThreadNetwork> {
-    let instances = match mdns_browser::browse(MESHCOP_SERVICE, BROWSE_TIMEOUT, interfaces).await {
+    let instances = match browser::browse(MESHCOP_SERVICE, BROWSE_TIMEOUT, interfaces).await {
         Ok(instances) => instances,
         Err(error) => {
             log::warn!("Could not browse for Thread Border Routers: {}", error);

@@ -6,18 +6,18 @@ use std::sync::Arc;
 
 use clap::Parser;
 
-use rs_matter_server::api::RuntimeInfo;
 use rs_matter_server::matter::controller::{
     awaits_import, init_controller_with_import, FabricConfig, FabricOrigin,
 };
 use rs_matter_server::monitor::MonitorConfig;
+use rs_matter_server::server::{self, ServerConfig};
+use rs_matter_server::state::RuntimeInfo;
 use rs_matter_server::storage::{ConfigStore, NodeStore};
-use rs_matter_server::ws::{self, ServerConfig};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "rs-matter-server",
-    version = rs_matter_server::api::VERSION,
+    version = rs_matter_server::VERSION,
     about = "Rust Matter controller server"
 )]
 struct Args {
@@ -381,7 +381,7 @@ fn serve(args: Args, stop: async_channel::Receiver<()>) -> anyhow::Result<()> {
     }
     log::info!("Restored {} commissioned node(s)", nodes.len());
 
-    let server = ServerConfig {
+    let settings = ServerConfig {
         listen: args.listen,
         runtime: RuntimeInfo {
             bluetooth_enabled: bluetooth_available(args.disable_bluetooth),
@@ -401,5 +401,5 @@ fn serve(args: Args, stop: async_channel::Receiver<()>) -> anyhow::Result<()> {
         },
     };
 
-    async_io::block_on(ws::run(server, controller, nodes, config, stop))
+    async_io::block_on(server::run(settings, controller, nodes, config, stop))
 }

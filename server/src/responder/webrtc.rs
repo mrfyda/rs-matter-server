@@ -31,8 +31,8 @@ use rs_matter::tlv::TLVBuilderParent;
 use rs_matter::with;
 use serde_json::{json, Map, Value};
 
-use crate::api::ServerContext;
 use crate::protocol::events::Event;
+use crate::state::ServerContext;
 use rs_matter::{Matter, Transaction};
 
 /// The endpoint this server hosts the requestor cluster on.
