@@ -169,6 +169,14 @@ pub fn init_controller_with_import(
             storage_path.display()
         );
         (key, FabricOrigin::Imported)
+    } else if storage_path.join(ISSUER_PRIVATE_KEY_FILE).exists() {
+        // rs-matter starts with defaults when it cannot read what is stored.
+        anyhow::bail!(
+            "{} holds a fabric's signing key but no fabric that can be read. Creating a new \
+             one would orphan every commissioned device, so nothing was changed. If an \
+             upgrade caused this, go back to the previous version or restore a backup",
+            storage_path.display()
+        );
     } else {
         let key = create_fabric(&matter, config)?;
         persist_fabric(&matter, storage_path)?;
