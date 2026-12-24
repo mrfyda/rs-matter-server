@@ -23,16 +23,12 @@
 //! so a download that arrives after a restart either finds the image or does
 //! not, instead of finding a dangling handle.
 
-use std::num::NonZeroU8;
 use std::sync::Arc;
 
-use rs_matter::acl::{AclEntry, AuthMode, Target};
 use rs_matter::dm::clusters::ota_prov::{
     OtaImageMeta, OtaImages, OtaImagesRegistry, OtaQueryOutcome, OtaRequestorId,
 };
-use rs_matter::dm::Privilege;
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::Matter;
 
 use crate::api::ServerContext;
 
@@ -42,9 +38,6 @@ use crate::api::ServerContext;
 /// other endpoints to distinguish it from, and it is the endpoint announced to
 /// the device.
 pub const OTA_PROVIDER_ENDPOINT: u16 = 0;
-
-/// The OTA Software Update Provider cluster id.
-pub const OTA_PROVIDER_CLUSTER: u32 = 0x0029;
 
 /// The update token handed to the device and echoed back when it applies.
 /// Eight bytes is the Matter minimum, and a version is exactly that.
@@ -68,64 +61,6 @@ fn parse_designator(designator: &[u8]) -> Option<(u16, u16, u64)> {
     Some((vendor_id, product_id, version))
 }
 
-/// Let one node invoke on this server's OTA Provider cluster.
-///
-/// A device downloads an update by talking *to* the controller, and an
-/// incoming invoke is access-controlled like any other: with an empty access
-/// list, a node this server commissioned itself is still a stranger to it.
-/// This grants the narrowest thing that works — one node, `Operate`, on the
-/// provider cluster alone — rather than opening the node up.
-///
-/// Adding the same grant twice is not an error; it is checked for first, since
-/// the list is small and finite.
-pub fn grant_ota_access(
-    matter: &Matter<'_>,
-    fabric_index: NonZeroU8,
-    node_id: u64,
-) -> Result<bool, Error> {
-    matter.with_state(|state| {
-        let Some(fabric) = state.fabrics.get_mut(fabric_index) else {
-            return Err(ErrorCode::NotFound.into());
-        };
-
-        if fabric
-            .acl_iter()
-            .any(|entry| grants_ota_access(entry, node_id))
-        {
-            return Ok(false);
-        }
-
-        let mut entry = AclEntry::new(Some(fabric_index), Privilege::OPERATE, AuthMode::Case);
-        entry.add_subject(node_id)?;
-        entry.add_target(Target::new(
-            Some(OTA_PROVIDER_ENDPOINT),
-            Some(OTA_PROVIDER_CLUSTER),
-            None,
-        ))?;
-        fabric.acl_add(entry)?;
-        Ok(true)
-    })
-}
-
-/// Whether an entry is one of the grants above, for this node.
-///
-/// Matched on subject and target alone: rs-matter exposes no getter for an
-/// entry's privilege, and the only writer of this list is the function above,
-/// which always writes `Operate`.
-fn grants_ota_access(entry: &AclEntry, node_id: u64) -> bool {
-    let names_node = entry
-        .subjects()
-        .as_opt_ref()
-        .is_some_and(|subjects| subjects.contains(&node_id));
-    let names_cluster = entry.targets().as_opt_ref().is_some_and(|targets| {
-        targets.iter().any(|target| {
-            target.cluster == Some(OTA_PROVIDER_CLUSTER)
-                && matches!(target.endpoint, None | Some(OTA_PROVIDER_ENDPOINT))
-        })
-    });
-    names_node && names_cluster && entry.auth_mode() == AuthMode::Case
-}
-
 /// The images this server holds, as the OTA Provider cluster sees them.
 pub struct ImageStore {
     context: Arc<ServerContext>,
@@ -140,18 +75,17 @@ impl ImageStore {
 impl OtaImagesRegistry for ImageStore {
     async fn query<'b>(
         &self,
-        _requestor: OtaRequestorId,
+        requestor: OtaRequestorId,
         vendor_id: u16,
         product_id: u16,
         current_version: u32,
         _requestor_can_consent: bool,
         designator_buf: &'b mut [u8],
     ) -> OtaQueryOutcome<'b> {
-        let Some(image) =
-            self.context
-                .ota
-                .best_match(vendor_id, product_id, current_version as u64)
-        else {
+        let ota = &self.context.ota;
+        let Some(image) = ota.offered_to(requestor.node_id).and_then(|version| {
+            ota.best_match(vendor_id, product_id, current_version as u64, Some(version))
+        }) else {
             return OtaQueryOutcome::NotAvailable;
         };
         let name = designator(vendor_id, product_id, image.software_version);
@@ -237,73 +171,32 @@ mod tests {
         assert_eq!(parse_designator(&[0xFF, 0xFE]), None);
     }
 
+    /// A device asks on its own schedule too, and nobody has agreed to that.
     #[test]
-    fn a_grant_is_added_once_and_recognised_afterwards() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let matter = crate::matter::controller::init_matter(
-            tmp.path().to_str().unwrap(),
-            &crate::matter::controller::FabricConfig::default(),
-        )
-        .expect("a fabric");
-        let fabric_index = std::num::NonZeroU8::new(1).unwrap();
+    fn a_device_is_offered_the_version_it_was_told_to_fetch() {
+        let context = Arc::new(crate::api::tests_support::test_context());
+        for version in [2, 3] {
+            context.ota.store(crate::api::ota::tests::image(version));
+        }
+        let images = ImageStore::new(context.clone());
+        let offered = |node_id: u64, running: u32| {
+            let requestor = OtaRequestorId {
+                fab_idx: std::num::NonZeroU8::new(1).unwrap(),
+                node_id,
+            };
+            let mut buf = [0; 128];
+            let query = images.query(requestor, 0xFFF1, 0x8001, running, false, &mut buf);
+            match futures_lite::future::block_on(query) {
+                OtaQueryOutcome::Available(image) => Some(image.version),
+                _ => None,
+            }
+        };
 
-        // A fresh fabric already carries the controller's own admin entry, so
-        // what matters is what this adds to it.
-        let before =
-            matter.with_state(|state| state.fabrics.get(fabric_index).unwrap().acl_iter().count());
-
-        assert!(grant_ota_access(&matter, fabric_index, 42).unwrap());
-        // Asking again changes nothing.
-        assert!(!grant_ota_access(&matter, fabric_index, 42).unwrap());
-        // A different node needs its own grant.
-        assert!(grant_ota_access(&matter, fabric_index, 43).unwrap());
-
-        matter.with_state(|state| {
-            let fabric = state.fabrics.get(fabric_index).unwrap();
-            assert_eq!(fabric.acl_iter().count(), before + 2);
-            assert_eq!(
-                fabric
-                    .acl_iter()
-                    .filter(|e| grants_ota_access(e, 42))
-                    .count(),
-                1
-            );
-            assert_eq!(
-                fabric
-                    .acl_iter()
-                    .filter(|e| grants_ota_access(e, 43))
-                    .count(),
-                1
-            );
-        });
-    }
-
-    /// A grant for one node must not be read as a grant for another, and a
-    /// grant for a different cluster is not one of ours.
-    #[test]
-    fn a_grant_is_recognised_by_node_and_cluster() {
-        let mut entry = AclEntry::new(
-            std::num::NonZeroU8::new(1),
-            Privilege::OPERATE,
-            AuthMode::Case,
-        );
-        entry.add_subject(42).unwrap();
-        entry
-            .add_target(Target::new(Some(0), Some(OTA_PROVIDER_CLUSTER), None))
-            .unwrap();
-        assert!(grants_ota_access(&entry, 42));
-        assert!(!grants_ota_access(&entry, 43));
-
-        let mut other_cluster = AclEntry::new(
-            std::num::NonZeroU8::new(1),
-            Privilege::OPERATE,
-            AuthMode::Case,
-        );
-        other_cluster.add_subject(42).unwrap();
-        other_cluster
-            .add_target(Target::new(Some(0), Some(6), None))
-            .unwrap();
-        assert!(!grants_ota_access(&other_cluster, 42));
+        assert_eq!(offered(1, 1), None);
+        context.ota.offer(1, 2);
+        assert_eq!(offered(1, 1), Some(2));
+        assert_eq!(offered(1, 2), None, "already running it");
+        assert_eq!(offered(7, 1), None);
     }
 
     /// rs-matter caps a file designator at 128 bytes, and the token shares

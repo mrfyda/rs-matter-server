@@ -441,6 +441,64 @@ async fn an_unreserved_upload_id_is_rejected() {
     assert!(response.contains("\"error_code\":101"));
 }
 
+/// A firmware image for vendor 0xFFF1 and product 0x8001, version 2.
+fn ota_image(len: usize) -> Vec<u8> {
+    let header = [
+        0x15, 0x25, 0, 0xF1, 0xFF, 0x25, 1, 0x01, 0x80, 0x24, 2, 2, 0x18,
+    ];
+    let mut image = 0x1BEE_F11Eu32.to_le_bytes().to_vec();
+    image.extend((len as u64).to_le_bytes());
+    image.extend((header.len() as u32).to_le_bytes());
+    image.extend(header);
+    image.resize(len, 0xAA);
+    image
+}
+
+/// Upload `sent` with a new ticket, and stop there.
+async fn upload(server: &TestServer, length: Option<usize>, sent: &[u8]) -> String {
+    let (mut socket, _) = connect(server.port()).await;
+    let ticket = request(&mut socket, "1", "initiate_ota_upload", json!({})).await;
+    let ticket = ticket["result"].as_object().unwrap().values();
+    let id = ticket.filter_map(Value::as_str).next().unwrap();
+
+    let length = length.map(|length| format!("Content-Length: {length}\r\n"));
+    let mut raw = format!(
+        "POST /ota-upload/{id} HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+        length.unwrap_or_default()
+    )
+    .into_bytes();
+    raw.extend(sent);
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+        .await
+        .unwrap();
+    stream.write_all(&raw).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+#[tokio::test]
+async fn only_a_whole_firmware_image_is_stored() {
+    let server = test_start().await;
+    let image = ota_image(100_000);
+    let stored = || server.context.ota.image_size(0xFFF1, 0x8001, 2);
+
+    for (length, sent) in [
+        (Some(100_000), 20_000), // the connection was cut
+        (Some(20_000), 20_000),  // the file was
+        (None, 100_000),
+    ] {
+        let response = upload(&server, length, &image[..sent]).await;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert_eq!(stored(), None);
+    }
+
+    let response = upload(&server, Some(100_000), &image).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(stored(), Some(100_000));
+}
+
 #[tokio::test]
 async fn a_malformed_upload_path_is_a_404() {
     let server = test_start().await;

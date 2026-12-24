@@ -56,7 +56,7 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `unregister_icd` | ✅ | `force` skips the peer round-trip. The stored check-in key is dropped once the device confirms, or at once with `force`. |
 | `resync_icd` | ✅ | Registers again with a new key, if this server was registered, and reconnects; answers `null`. |
 | `check_node_update` | ✅ | Locally uploaded images first, then the CSA Distributed Compliance Ledger (cached for an hour). Test vendor ids use the test ledger only with `--enable-test-net-dcl`. A version with no published image is not reported as an update. |
-| `update_node` | ⚠️ | Grants the node access to this server's OTA Provider cluster and invokes `AnnounceOTAProvider` on it; the device then queries, downloads over BDX, and applies on its own schedule — visible as `attribute_updated` on the requestor's `UpdateState`. An image uploaded here is served as is. One only the ledger knows about is fetched from the vendor URL the ledger publishes, checked against the ledger's SHA-256 digest and its own OTA header, and stored before the device is told — so the call takes as long as that download. A mismatch on either check is refused with error 11 and a reason. |
+| `update_node` | ⚠️ | Invokes `AnnounceOTAProvider` on the node; the device then queries this server's OTA Provider cluster, where it is offered the version asked for and no other, downloads over BDX, and applies on its own schedule — visible as `attribute_updated` on the requestor's `UpdateState`. An image uploaded here is served as is. One only the ledger knows about is fetched from the vendor URL the ledger publishes, checked against the ledger's SHA-256 digest and its own OTA header, and stored before the device is told — so the call takes as long as that download. A mismatch on either check is refused with error 11 and a reason. |
 | `initiate_ota_upload` | ✅ | Single-use, client-bound, expiring ticket; the HTTP endpoint parses the OTA header and stores the image. |
 | `get_thread_border_routers` | ✅ | Passive `_meshcop._udp` browse reporting extended address, extended PAN id, network name, host name, addresses and vendor/model. |
 | `get_thread_diagnostics` | ⚠️ | Both forms answer in the reference's shape: `ext_pan_id` starts or joins that network's collection, waits up to 5 s, and returns the batch as it stands (or `null` when no discovered Border Router claims the network); the bare form returns the cache for every known network at once and refreshes behind it. Collection is over a Border Router's OpenThread REST API on port 8081, task by task, streaming `in_progress` batches as `thread_diagnostics_updated` and a complete one at the end; both the task API and the older one-shot `GET /diagnostics` are spoken. `force` bypasses the cache and re-probes, and only a *complete* batch is ever a cache hit. A network with no REST Border Router answers `source: "none"`, `partialReason: "no_credentials"`, as the reference does with neither source — MeshCoP is not spoken here. Unverified against a real Border Router: see the gaps below. |
@@ -261,10 +261,11 @@ What closing each one takes, and what it takes to prove closed, is in
    rare; connectedhomeip's `camera-app` is what this should be verified
    against.
 
-   Two things are known to be untested rather than merely unverified. The
-   payloads large enough to need the TCP transport (an SDP is kilobytes, MRP
-   carries about one) are exercised only by a handshake in the test suite, not
-   by a real offer. And the node id on a callback is resolved by asking the
+   One thing is known not to work: an offer the size of a real SDP. It is
+   kilobytes, `send_webrtc_provider_command` goes over UDP, which carries about
+   one, and rs-matter's message buffers are no larger here. It needs
+   `TransportPreference::LargePayload` and a `large-buffers-*` feature, and a
+   camera to try it with. And the node id on a callback is resolved by asking the
    accessor to match each known node, because rs-matter exposes no peer
    identity on an invoke; a camera whose node id is not in the store would
    report `null` there.

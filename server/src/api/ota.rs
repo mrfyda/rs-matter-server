@@ -82,6 +82,8 @@ pub struct OtaUploadRegistry {
     reservations: Mutex<BTreeMap<String, Reservation>>,
     /// In memory, for the life of the process: see the module header.
     images: Mutex<Vec<StoredImage>>,
+    /// The version each node was told to fetch.
+    offers: Mutex<BTreeMap<u64, u64>>,
 }
 
 impl OtaUploadRegistry {
@@ -89,6 +91,7 @@ impl OtaUploadRegistry {
         Self {
             reservations: Mutex::new(BTreeMap::new()),
             images: Mutex::new(Vec::new()),
+            offers: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -156,12 +159,26 @@ impl OtaUploadRegistry {
         images.push(image);
     }
 
-    /// The newest stored image that applies to a device.
+    /// Have a node offered this version when it asks.
+    pub fn offer(&self, node_id: u64, software_version: u64) {
+        self.offers
+            .lock()
+            .unwrap()
+            .insert(node_id, software_version);
+    }
+
+    pub fn offered_to(&self, node_id: u64) -> Option<u64> {
+        self.offers.lock().unwrap().get(&node_id).copied()
+    }
+
+    /// The newest stored image that applies to a device, or the one with the
+    /// version asked for.
     pub fn best_match(
         &self,
         vendor_id: u16,
         product_id: u16,
         current_version: u64,
+        requested: Option<u64>,
     ) -> Option<MatterSoftwareVersion> {
         self.images
             .lock()
@@ -171,6 +188,7 @@ impl OtaUploadRegistry {
                 image.version.vid == vendor_id
                     && image.version.pid == product_id
                     && image.version.software_version > current_version
+                    && requested.is_none_or(|version| image.version.software_version == version)
                     && image.version.min_applicable_software_version <= current_version
                     && image.version.max_applicable_software_version >= current_version
             })
@@ -274,7 +292,7 @@ pub async fn check_node_update(args: &Args, context: CallContext<'_>) -> ApiResu
         context
             .server
             .ota
-            .best_match(vendor_id as u16, product_id as u16, software_version)
+            .best_match(vendor_id as u16, product_id as u16, software_version, None)
     {
         return Ok(serde_json::to_value(version).unwrap_or(Value::Null));
     }
@@ -336,11 +354,12 @@ pub async fn update_node(args: &Args, context: CallContext<'_>) -> ApiResult {
     // exists and where, not what is in it, and a provider with nothing to send
     // would leave the device retrying against a promise. So an image the store
     // lacks is fetched into it first, or the call fails here.
-    let local = context
-        .server
-        .ota
-        .best_match(vendor_id as u16, product_id as u16, current_version)
-        .filter(|image| requested.is_none_or(|version| image.software_version == version));
+    let local = context.server.ota.best_match(
+        vendor_id as u16,
+        product_id as u16,
+        current_version,
+        requested,
+    );
     let offered = match local {
         Some(image) => image,
         None => {
@@ -356,10 +375,7 @@ pub async fn update_node(args: &Args, context: CallContext<'_>) -> ApiResult {
         }
     };
 
-    // The device is about to invoke on this node, and an incoming invoke is
-    // access-controlled: without this it would be refused by its own
-    // controller.
-    context.server.matter.grant_ota_access(node_id).await?;
+    context.server.ota.offer(node_id, offered.software_version);
 
     let fabric = context.server.fabric_info().await?;
     context
@@ -507,6 +523,14 @@ pub fn parse_ota_header(bytes: &[u8]) -> Result<MatterSoftwareVersion, ApiError>
             "The image does not start with the Matter OTA file identifier",
         ));
     }
+    let total_len = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
+    if total_len != bytes.len() as u64 {
+        return Err(ApiError::ota_upload(format!(
+            "The image says it is {} bytes, and {} arrived",
+            total_len,
+            bytes.len()
+        )));
+    }
     let header_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     let header_end = FIXED_HEADER_LEN
         .checked_add(header_len)
@@ -547,7 +571,7 @@ pub fn parse_ota_header(bytes: &[u8]) -> Result<MatterSoftwareVersion, ApiError>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::tests_support::{call, test_context};
     use crate::protocol::model::MatterNodeData;
@@ -566,6 +590,13 @@ mod tests {
             max_applicable_software_version: u64::MAX,
             release_notes_url: None,
             update_source: UpdateSource::Local,
+        }
+    }
+
+    pub(crate) fn image(software_version: u64) -> StoredImage {
+        StoredImage {
+            version: version(software_version),
+            bytes: vec![0; 4],
         }
     }
 
@@ -661,15 +692,15 @@ mod tests {
         });
         assert_eq!(
             registry
-                .best_match(0xFFF1, 0x8001, 1)
+                .best_match(0xFFF1, 0x8001, 1, None)
                 .unwrap()
                 .software_version,
             5
         );
         // Nothing newer than what the device already runs.
-        assert!(registry.best_match(0xFFF1, 0x8001, 5).is_none());
+        assert!(registry.best_match(0xFFF1, 0x8001, 5, None).is_none());
         // A different product does not match.
-        assert!(registry.best_match(0xFFF1, 0x9999, 1).is_none());
+        assert!(registry.best_match(0xFFF1, 0x9999, 1, None).is_none());
     }
 
     #[test]
@@ -824,6 +855,14 @@ mod tests {
         // The SDK error from the absent actor, not the update error: the
         // request got past everything this server decides on its own.
         assert_eq!(error.code.as_i64(), 7);
+        assert_eq!(context.ota.offered_to(1), Some(2));
+
+        // A newer image does not stand in the way of the one asked for.
+        context.ota.store(image(3));
+        let args = Args::new(json!({ "node_id": 1, "software_version": 2 }));
+        let error = block_on(update_node(&args, call(&context))).unwrap_err();
+        assert_eq!(error.code.as_i64(), 7, "{}", error.details);
+        assert_eq!(context.ota.offered_to(1), Some(2));
     }
 
     #[test]

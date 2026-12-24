@@ -39,17 +39,20 @@
 //!   an ICD's check-in.
 //!
 
+use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use rand_core_10::UnwrapErr;
+use rs_matter::acl::{AclEntry, AuthMode, Target};
 use rs_matter::bdx::{Bdx, BdxBuffer, PROTO_ID_BDX};
 use rs_matter::crypto::Crypto;
 use rs_matter::dm::clusters::app::webrtc_req;
 use rs_matter::dm::clusters::desc::{ClusterHandler as _, DescHandler};
 use rs_matter::dm::clusters::ota_prov::{self, OtaBdxHandler, OtaProviderHandler};
 use rs_matter::dm::devices::DEV_TYPE_OTA_PROVIDER;
-use rs_matter::dm::{Async, Dataver, EmptyHandler, Endpoint, Node};
+use rs_matter::dm::{Async, Dataver, EmptyHandler, Endpoint, Node, Privilege};
+use rs_matter::error::Error;
 use rs_matter::im::{InteractionModel, InteractionModelState, PROTO_ID_INTERACTION_MODEL};
 use rs_matter::respond::{ChainedExchangeHandler, Responder};
 use rs_matter::sc::SecureChannel;
@@ -108,6 +111,42 @@ const CONTROLLER_NODE: Node<'static> = Node {
         ),
     )],
 };
+
+/// Let the devices on this fabric use what [`CONTROLLER_NODE`] hosts for them.
+/// Returns whether the fabric changed.
+///
+/// One entry for all of them, because rs-matter keeps four in a fabric. What a
+/// device gets out of it is up to the cluster: firmware is only offered to a
+/// device that was told to fetch it.
+pub fn admit_devices(matter: &Matter<'_>, fabric_index: NonZeroU8) -> Result<bool, Error> {
+    let targets = [ota_prov::FULL_CLUSTER.id, webrtc_req::FULL_CLUSTER.id]
+        .map(|cluster| Target::new(Some(0), Some(cluster), None));
+    let mut entry = AclEntry::new(Some(fabric_index), Privilege::OPERATE, AuthMode::Case);
+    for target in &targets {
+        entry.add_target(target.clone())?;
+    }
+
+    matter.with_state(|state| {
+        let fabric = state.fabrics.fabric_mut(fabric_index)?;
+        // Earlier versions added an entry per updated device.
+        let superseded = |existing: &AclEntry| {
+            existing.targets().as_opt_ref().is_some_and(|existing| {
+                !existing.is_empty() && existing.iter().all(|target| targets.contains(target))
+            })
+        };
+        if fabric.acl_iter().any(|existing| *existing == entry) {
+            return Ok(false);
+        }
+        loop {
+            let Some(index) = fabric.acl_iter().position(superseded) else {
+                break;
+            };
+            fabric.acl_remove(index)?;
+        }
+        fabric.acl_add(entry)?;
+        Ok(true)
+    })
+}
 
 /// Accept and answer device-initiated exchanges, forever.
 ///
@@ -198,5 +237,58 @@ pub async fn run<'a, C: Crypto + Clone>(
     let responder = Responder::new("controller", handler, matter, 0);
     if let Err(error) = responder.run::<HANDLERS>().await {
         log::error!("The responder stopped: {:?}", error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matter::controller::{init_matter, FabricConfig};
+    use rs_matter::acl::{AccessReq, AccessorSubjects, SubjectDescriptor};
+    use rs_matter::dm::{Access, Cluster};
+    use rs_matter::im::GenericPath;
+
+    const FABRIC: NonZeroU8 = NonZeroU8::new(1).unwrap();
+
+    fn may_invoke_all(matter: &Matter<'_>, node_id: u64, cluster: &Cluster<'_>) -> bool {
+        let subjects = AccessorSubjects::new(node_id);
+        let device = SubjectDescriptor::new(1, false, subjects, Some(AuthMode::Case));
+        cluster.commands.iter().all(|command| {
+            let path = GenericPath::new(Some(0), Some(cluster.id), Some(command.id));
+            let mut request = AccessReq::new(&device, path, Access::WRITE, &[]);
+            request.set_target_perms(command.access);
+            matter.with_state(|state| state.fabrics.allow(&request, false))
+        })
+    }
+
+    #[test]
+    fn every_device_may_use_what_is_hosted_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let matter = init_matter(dir.path().to_str().unwrap(), &FabricConfig::default()).unwrap();
+        // The most entries an earlier version could have added.
+        matter.with_state(|state| {
+            let fabric = state.fabrics.fabric_mut(FABRIC).unwrap();
+            for node_id in 42..45 {
+                let mut entry = AclEntry::new(Some(FABRIC), Privilege::OPERATE, AuthMode::Case);
+                entry.add_subject(node_id).unwrap();
+                entry
+                    .add_target(Target::new(Some(0), Some(ota_prov::FULL_CLUSTER.id), None))
+                    .unwrap();
+                fabric.acl_add(entry).unwrap();
+            }
+        });
+        assert!(!may_invoke_all(&matter, 50, &ota_prov::FULL_CLUSTER));
+
+        assert!(admit_devices(&matter, FABRIC).unwrap());
+        assert!(!admit_devices(&matter, FABRIC).unwrap(), "once is enough");
+        for node_id in [42, 50] {
+            assert!(may_invoke_all(&matter, node_id, &ota_prov::FULL_CLUSTER));
+            assert!(may_invoke_all(&matter, node_id, &webrtc_req::FULL_CLUSTER));
+        }
+        // The controller's own, and the one for devices.
+        let entries = |state: &mut rs_matter::MatterState| {
+            state.fabrics.fabric(FABRIC).unwrap().acl_iter().count()
+        };
+        assert_eq!(matter.with_state(entries), 2);
     }
 }

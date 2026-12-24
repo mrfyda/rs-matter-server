@@ -25,6 +25,9 @@ static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 /// How long a client has to send its request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long to go on reading a request that has been answered.
+const LINGER: Duration = Duration::from_secs(2);
+
 /// How many of one client's requests may wait for a device at once. Past that
 /// its next request is not read until one finishes.
 const MAX_RUNNING_REQUESTS: usize = 32;
@@ -300,7 +303,18 @@ where
     };
 
     let _ = stream.write_all(&response).await;
-    let _ = stream.flush().await;
+    let _ = stream.close().await;
+
+    // Leaving a refused upload unread resets the connection, and the client may
+    // never see why.
+    let rest = async {
+        let mut chunk = vec![0u8; 64 * 1024];
+        while matches!(stream.read(&mut chunk).await, Ok(read) if read > 0) {}
+    };
+    let enough = async {
+        async_io::Timer::after(LINGER).await;
+    };
+    or(rest, enough).await;
 }
 
 /// `/ota-upload/<id>` where the id is the 32 hex characters `initiate_ota_upload`
@@ -325,56 +339,46 @@ async fn handle_ota_upload<S>(
 where
     S: AsyncRead + Unpin,
 {
+    let refuse = |message: String| {
+        let error_code = crate::protocol::ErrorCode::OtaUploadError.as_i64();
+        let body = json!({ "error_code": error_code, "message": message });
+        http::json_response(400, "Bad Request", &body.to_string())
+    };
+
     // Refuse an oversized upload before reading it: the point of the limit is
     // not to buffer the body at all.
-    if let Some(length) = head.content_length() {
-        if length > api::ota::MAX_UPLOAD_SIZE {
+    let expected = match head.content_length() {
+        Some(length) if length > api::ota::MAX_UPLOAD_SIZE => {
             return http::json_response(
                 413,
                 "Payload Too Large",
                 &json!({ "error": "The image exceeds the server's upload size limit" }).to_string(),
             );
         }
-    }
+        Some(length) => length as usize,
+        None => return refuse("The upload needs a Content-Length".into()),
+    };
 
     if let Err(error) = context.ota.redeem(upload_id, peer) {
-        return http::json_response(
-            400,
-            "Bad Request",
-            &json!({ "error_code": error.code.as_i64(), "message": error.details }).to_string(),
-        );
+        return refuse(error.details);
     }
 
     let mut body = head.body_prefix.clone();
-    let expected = head.content_length().unwrap_or(0) as usize;
     let mut chunk = vec![0u8; 64 * 1024];
     while body.len() < expected {
         match stream.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(read) => {
-                body.extend_from_slice(&chunk[..read]);
-                if body.len() as u64 > api::ota::MAX_UPLOAD_SIZE {
-                    return http::json_response(
-                        413,
-                        "Payload Too Large",
-                        &json!({ "error": "The image exceeds the server's upload size limit" })
-                            .to_string(),
-                    );
-                }
+            Ok(0) => {
+                return refuse(format!(
+                    "The upload ended after {} of {} bytes",
+                    body.len(),
+                    expected
+                ))
             }
-            Err(error) => {
-                return http::json_response(
-                    400,
-                    "Bad Request",
-                    &json!({
-                        "error_code": crate::protocol::ErrorCode::OtaUploadError.as_i64(),
-                        "message": format!("The upload could not be read: {}", error),
-                    })
-                    .to_string(),
-                )
-            }
+            Ok(read) => body.extend_from_slice(&chunk[..read]),
+            Err(error) => return refuse(format!("The upload could not be read: {}", error)),
         }
     }
+    body.truncate(expected);
 
     match api::ota::parse_ota_header(&body) {
         Ok(version) => {
@@ -394,11 +398,7 @@ where
                 &serde_json::to_string(&version).unwrap_or_default(),
             )
         }
-        Err(error) => http::json_response(
-            400,
-            "Bad Request",
-            &json!({ "error_code": error.code.as_i64(), "message": error.details }).to_string(),
-        ),
+        Err(error) => refuse(error.details),
     }
 }
 

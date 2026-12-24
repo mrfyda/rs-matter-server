@@ -34,7 +34,7 @@ use rs_matter::transport::MAX_RX_BUF_SIZE;
 
 use crate::api::{RuntimeInfo, ServerContext};
 use crate::matter::actor::{self, ActorContext};
-use crate::matter::controller::MatterController;
+use crate::matter::controller::{persist_fabric, MatterController};
 use crate::matter::responder;
 use crate::monitor::{self, MonitorConfig};
 use crate::protocol::events::Event;
@@ -106,6 +106,14 @@ pub async fn run(
         .transport()
         .set_tcp_capability(TcpCapability::ClientAndServer(MAX_RX_BUF_SIZE as u32));
     let crypto = default_crypto(UnwrapErr(getrandom::SysRng), DAC_PRIVKEY);
+
+    let fabric = matter.with_state(|state| state.fabrics.iter().next().map(|f| f.fab_idx()));
+    let fabric = fabric.context("no fabric is installed on the controller")?;
+    if responder::admit_devices(&matter, fabric)
+        .map_err(|error| anyhow::anyhow!("setting up device access: {:?}", error.code()))?
+    {
+        persist_fabric(&matter, &storage_path)?;
+    }
 
     let (handle, requests) = actor::channel();
     let monitor_config = config.monitor;
