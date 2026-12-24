@@ -4,6 +4,8 @@
 //! and the device is what the server runs, except mDNS: a stub answers where the
 //! device is, so that no test depends on the network it runs on.
 
+mod matterjs;
+
 use std::net::{IpAddr, Ipv6Addr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,7 +36,9 @@ use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::futures::select3;
 use rs_matter::{clusters, devices, root_endpoint, Matter};
 use rs_matter_server::matter::actor;
-use rs_matter_server::matter::controller::{init_controller, FabricConfig};
+use rs_matter_server::matter::controller::{
+    init_controller, init_controller_with_import, FabricConfig, MatterController,
+};
 use rs_matter_server::monitor::{self, MonitorConfig};
 use rs_matter_server::responder;
 use rs_matter_server::state::{RuntimeInfo, ServerContext};
@@ -161,11 +165,20 @@ async fn stub_mdns(matter: &Matter<'_>, port: u16) {
 
 /// Start a server that finds every device at `device`, and return its port.
 fn server(device: u16) -> (Arc<ServerContext>, u16) {
+    server_with(device, |storage| {
+        init_controller(storage, &FabricConfig::default()).unwrap()
+    })
+}
+
+/// The same, with the controller that `init` makes in a storage directory.
+fn server_with(
+    device: u16,
+    init: impl FnOnce(&str) -> MatterController + Send + 'static,
+) -> (Arc<ServerContext>, u16) {
     let (started, start) = std::sync::mpsc::channel();
     on_a_large_stack(move || {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
-        let controller = init_controller(path, &FabricConfig::default()).unwrap();
+        let controller = init(dir.path().to_str().unwrap());
         let matter = &controller.matter;
         let crypto = default_crypto(UnwrapErr(getrandom::SysRng), DAC_PRIVKEY);
         let socket =
@@ -225,7 +238,8 @@ impl Client {
             .send("commission", "commission_on_network", args)
             .await;
         let answer = client.answers(1).await.remove(0);
-        client.node_id = answer["result"]["node_id"].as_u64().expect("a node id");
+        let node_id = answer["result"]["node_id"].as_u64();
+        client.node_id = node_id.unwrap_or_else(|| panic!("not commissioned: {answer}"));
         client
     }
 
@@ -362,6 +376,27 @@ fn a_timed_command_nobody_answers_is_not_resolving() {
 fn a_timed_write_nobody_answers_is_not_resolving() {
     let args = json!({ "attribute_path": "0/40/5", "value": "lamp" });
     assert_eq!(asked_of_a_lost_light("write_attribute", args), json!(4));
+}
+
+/// A user who moves over from matterjs-server goes on adding devices.
+#[test]
+fn a_new_device_joins_an_imported_fabric() {
+    for with_icac in [false, true] {
+        let light = light();
+        let (_, server) = server_with(light, move |storage| {
+            let source = tempfile::tempdir().unwrap();
+            matterjs::write_source(source.path(), &matterjs::generate(with_icac));
+            let import = rs_matter_server::migrate::read(source.path(), None).unwrap();
+            let config = FabricConfig::default();
+            init_controller_with_import(storage, &config, Some(&import.fabric)).unwrap()
+        });
+        block_on(async {
+            let mut client = Client::commission(server, light).await;
+            client.turn(1, true).await;
+            client.answers(1).await;
+            assert_eq!(client.is_on().await, json!(true));
+        });
+    }
 }
 
 /// The light is subscribed to, and what it says of itself reaches the client.
