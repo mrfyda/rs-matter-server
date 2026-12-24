@@ -25,8 +25,9 @@ use rs_matter::dm::{ReportContext, ReportDataHandler};
 use rs_matter::im::{EventDataTimestamp, EventResp, IMStatusCode, ReportDataResp};
 
 use crate::api::ServerContext;
+use crate::protocol::error::ApiError;
 use crate::protocol::model::{AttributesData, MatterNodeEvent};
-use crate::storage::nodes::Coverage;
+use crate::storage::nodes::{Coverage, NodeStore};
 
 use super::interaction::collect_attributes;
 use super::subscriptions::Registry;
@@ -102,11 +103,11 @@ impl ReportDataHandler for ReportReceiver {
         // liveness note comes before anything that might decline to publish.
         self.context.subscriptions.note_report(node_id);
 
-        let mut attributes = AttributesData::new();
-        if let Err(error) = collect_attributes(&mut attributes, report, &mut None) {
-            log::warn!("Node {}'s report could not be decoded: {}", node_id, error);
-            return Err(IMStatusCode::Failure);
-        }
+        let attributes =
+            report_attributes(&self.context.nodes, node_id, report).map_err(|error| {
+                log::warn!("Node {}'s report could not be decoded: {}", node_id, error);
+                IMStatusCode::Failure
+            })?;
 
         if !attributes.is_empty() {
             // A report carries only what changed, never the whole node.
@@ -122,6 +123,20 @@ impl ReportDataHandler for ReportReceiver {
 
         Ok(())
     }
+}
+
+/// Decode one message of a subscription report. Earlier messages are already in
+/// the store, so that is where the start of a split list is found.
+fn report_attributes(
+    nodes: &NodeStore,
+    node_id: u64,
+    report: &ReportDataResp<'_>,
+) -> Result<AttributesData, ApiError> {
+    let mut attributes = AttributesData::new();
+    collect_attributes(&mut attributes, report, &mut None, |path| {
+        nodes.attribute(node_id, path)
+    })?;
+    Ok(attributes)
 }
 
 /// Turn a report's event entries into the protocol's `node_event` payloads.
@@ -203,11 +218,15 @@ mod tests {
     use std::time::Duration;
 
     use rs_matter::im::{
-        EventData, EventPath, EventPriority, EventStatus, IMStatusCode, ReportDataRespTag,
+        AttrData, AttrPath, AttrResp, EventData, EventPath, EventPriority, EventStatus,
+        GenericPath, IMStatusCode, ReportDataRespTag,
     };
-    use rs_matter::tlv::{FromTLV, TLVElement, TLVTag, TLVWrite, ToTLV};
+    use rs_matter::tlv::{FromTLV, Nullable, TLVElement, TLVTag, TLVWrite, ToTLV};
     use rs_matter::utils::storage::WriteBuf;
     use serde_json::json;
+
+    use crate::protocol::model::MatterNodeData;
+    use crate::storage::StoredNode;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -248,6 +267,70 @@ mod tests {
         let element = TLVElement::new(bytes);
         let parsed = ReportDataResp::from_tlv(&element).expect("a readable report");
         node_events(node_id, &parsed)
+    }
+
+    /// Descriptor's PartsList on endpoint 0.
+    const PARTS_LIST: &str = "0/29/3";
+
+    enum Entry {
+        Whole(&'static [u8]),
+        Append(u8),
+    }
+
+    /// Receive one report message about PartsList as `handle_report` does.
+    fn receive(store: &NodeStore, entries: &[Entry]) {
+        let mut buf = [0u8; 256];
+        let mut wb = WriteBuf::new(&mut buf);
+        wb.start_struct(&TLVTag::Anonymous).unwrap();
+        wb.start_array(&TLVTag::Context(ReportDataRespTag::AttributeReports as u8))
+            .unwrap();
+        for entry in entries {
+            let mut data = [0u8; 32];
+            let mut value = WriteBuf::new(&mut data);
+            let mut path = AttrPath::from_gp(&GenericPath::new(Some(0), Some(29), Some(3)));
+            match entry {
+                Entry::Whole(items) => {
+                    value.start_array(&TLVTag::Anonymous).unwrap();
+                    for item in *items {
+                        value.u8(&TLVTag::Anonymous, *item).unwrap();
+                    }
+                    value.end_container().unwrap();
+                }
+                Entry::Append(item) => {
+                    path.list_index = Some(Nullable::none());
+                    value.u8(&TLVTag::Anonymous, *item).unwrap();
+                }
+            }
+            let len = value.get_tail();
+            AttrResp::Data(AttrData::new(Some(1), path, TLVElement::new(&data[..len])))
+                .to_tlv(&TLVTag::Anonymous, &mut wb)
+                .unwrap();
+        }
+        wb.end_container().unwrap();
+        wb.end_container().unwrap();
+        let len = wb.get_tail();
+
+        let element = TLVElement::new(&buf[..len]);
+        let report = ReportDataResp::from_tlv(&element).expect("a readable report");
+        let attributes = report_attributes(store, 1, &report).unwrap();
+        store.merge_attributes(1, attributes, Coverage::Partial);
+    }
+
+    #[test]
+    fn a_list_split_across_report_messages_is_put_back_together() {
+        let store = NodeStore::new();
+        let mut node = MatterNodeData::new(1, "2026-01-01T00:00:00.000Z".into());
+        node.attributes.insert(PARTS_LIST.into(), json!([7, 8, 9]));
+        store.upsert(StoredNode::new(node));
+
+        // The new list replaces the cached one, and its later items join it.
+        receive(&store, &[Entry::Whole(&[]), Entry::Append(1)]);
+        assert_eq!(store.attribute(1, PARTS_LIST), Some(json!([1])));
+        receive(&store, &[Entry::Append(2), Entry::Append(3)]);
+        assert_eq!(store.attribute(1, PARTS_LIST), Some(json!([1, 2, 3])));
+
+        receive(&store, &[Entry::Whole(&[4])]);
+        assert_eq!(store.attribute(1, PARTS_LIST), Some(json!([4])));
     }
 
     #[test]

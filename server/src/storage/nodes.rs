@@ -434,6 +434,11 @@ impl NodeStore {
         })
     }
 
+    pub fn attribute(&self, node_id: u64, path: &str) -> Option<Value> {
+        let nodes = self.nodes.lock().unwrap();
+        nodes.get(&node_id)?.data.attributes.get(path).cloned()
+    }
+
     /// Record a single attribute value, reporting the node only when the value
     /// actually changed.
     pub fn set_attribute(&self, node_id: u64, path: &str, value: Value) -> Option<MatterNodeData> {

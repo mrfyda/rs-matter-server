@@ -106,7 +106,7 @@ pub async fn read_attributes<C: Crypto>(
     let mut first_status = None;
     loop {
         let response = chunk.response().map_err(|e| im_error("read response", e))?;
-        collect_attributes(&mut attributes, &response, &mut first_status)?;
+        collect_attributes(&mut attributes, &response, &mut first_status, |_| None)?;
         match chunk
             .complete()
             .await
@@ -199,7 +199,7 @@ pub async fn subscribe<C: Crypto>(
         let response = chunk
             .response()
             .map_err(|e| im_error("subscribe report", e))?;
-        collect_attributes(&mut attributes, &response, &mut None)?;
+        collect_attributes(&mut attributes, &response, &mut None, |_| None)?;
 
         match chunk
             .complete()
@@ -223,10 +223,15 @@ pub async fn subscribe<C: Crypto>(
 /// Shared by the read path, the subscribe priming report, and the ongoing
 /// reports the responder receives, because all three carry the same shape and
 /// must decode it the same way — epoch conversion included.
+///
+/// A node may split a list across the messages of one report. A read passes the
+/// same `attributes` for all of them; an ongoing report's messages are each
+/// collected on their own, so `cached` supplies the list a later one adds to.
 pub fn collect_attributes(
     attributes: &mut AttributesData,
     response: &ReportDataResp<'_>,
     first_status: &mut Option<IMStatusCode>,
+    cached: impl Fn(&str) -> Option<Value>,
 ) -> Result<(), ApiError> {
     let Some(reports) = response.attr_reports.as_ref() else {
         return Ok(());
@@ -244,6 +249,11 @@ pub fn collect_attributes(
                     .list_index
                     .as_ref()
                     .map(|idx| idx.as_opt_ref().copied());
+                if list_index.is_some() && !attributes.contains_key(&path) {
+                    if let Some(list @ Value::Array(_)) = cached(&path) {
+                        attributes.insert(path.clone(), list);
+                    }
+                }
                 apply_attribute_entry(attributes, path, list_index, value);
             }
             AttrResp::Status(status) => {
