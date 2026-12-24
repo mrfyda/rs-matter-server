@@ -123,7 +123,7 @@ impl ThreadDiagnosticsCache {
         if batch.partial_reason.is_some() {
             return None;
         }
-        let age = chrono::Utc::now().timestamp_millis() - batch.collected_at;
+        let age = jiff::Timestamp::now().as_millisecond() - batch.collected_at;
         (age >= 0 && (age as u128) < TTL.as_millis()).then(|| batch.clone())
     }
 
@@ -161,7 +161,7 @@ impl ThreadDiagnosticsCache {
                 batch: ThreadDiagnosticsBatch {
                     ext_pan_id_hex: network.ext_pan_id_hex.clone(),
                     network_name: network.name.clone(),
-                    collected_at: chrono::Utc::now().timestamp_millis(),
+                    collected_at: jiff::Timestamp::now().as_millisecond(),
                     source: ThreadDiagnosticsSource::None,
                     nodes: Vec::new(),
                     partial_reason: Some(ThreadDiagnosticsPartial::InProgress),
@@ -303,7 +303,7 @@ impl Collection {
         let state = self.state.lock().unwrap();
         let mut batch = state.batch.clone();
         if !state.finished {
-            batch.collected_at = chrono::Utc::now().timestamp_millis();
+            batch.collected_at = jiff::Timestamp::now().as_millisecond();
             batch.partial_reason = Some(if batch.nodes.is_empty() {
                 match batch.source {
                     ThreadDiagnosticsSource::OtbrRest => {
@@ -425,7 +425,7 @@ impl Run {
             let mut state = self.collection.state.lock().unwrap();
             state.batch.source = source;
             state.batch.partial_reason = reason;
-            state.batch.collected_at = chrono::Utc::now().timestamp_millis();
+            state.batch.collected_at = jiff::Timestamp::now().as_millisecond();
             state.finished = true;
             state.batch.clone()
         };

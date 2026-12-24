@@ -166,7 +166,7 @@ fn bluetooth_available(disabled: bool) -> bool {
         return false;
     }
 
-    let probe = async_std::task::block_on(async {
+    let probe = async_io::block_on(async {
         match BleAdapter::open(None).await {
             Ok(adapter) => adapter.adapter_present().await,
             Err(error) => {
@@ -395,5 +395,5 @@ fn serve(args: Args, stop: async_channel::Receiver<()>) -> anyhow::Result<()> {
         },
     };
 
-    async_std::task::block_on(ws::run(server, controller, nodes, config, stop))
+    async_io::block_on(ws::run(server, controller, nodes, config, stop))
 }

@@ -117,7 +117,7 @@ pub async fn get_thread_border_routers(_args: &Args, context: CallContext<'_>) -
         }
     };
 
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let routers: Vec<BorderRouterEntry> = instances
         .iter()
         .map(|instance| border_router(instance, now))
@@ -581,7 +581,7 @@ pub fn build_topology(nodes: &[MatterNodeData]) -> NetworkTopology {
     }
 
     NetworkTopology {
-        collected_at: chrono::Utc::now().timestamp_millis(),
+        collected_at: jiff::Timestamp::now().as_millisecond(),
         nodes: graph_nodes,
         connections,
     }
@@ -1010,7 +1010,7 @@ mod tests {
         ThreadDiagnosticsBatch {
             ext_pan_id_hex: ext_pan_id.to_string(),
             network_name: "MyThreadNet".into(),
-            collected_at: chrono::Utc::now().timestamp_millis(),
+            collected_at: jiff::Timestamp::now().as_millisecond(),
             source: ThreadDiagnosticsSource::None,
             nodes: Vec::new(),
             partial_reason: partial,
