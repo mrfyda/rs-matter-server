@@ -80,6 +80,14 @@ struct Args {
     #[arg(long, env = "DISABLE_THREAD_DIAGNOSTICS", default_value_t = false)]
     disable_thread_diagnostics: bool,
 
+    /// Send the time to devices that have a Time Synchronization cluster: when
+    /// they are added or come back, when they report losing it, and daily.
+    ///
+    /// Only UTC is sent, and only while the host clock is synchronized. Off by
+    /// default, as in matterjs-server.
+    #[arg(long, env = "ENABLE_TIME_SYNC", default_value_t = false)]
+    enable_time_sync: bool,
+
     /// Turn off Bluetooth commissioning, even where an adapter is available.
     ///
     /// Bluetooth is used on its own when the build has the `bluetooth`
@@ -342,6 +350,7 @@ fn serve(args: Args) -> anyhow::Result<()> {
             ble_proxy_enabled: false,
             ota_enabled: !args.disable_ota,
             thread_diagnostics_enabled: !args.disable_thread_diagnostics,
+            time_sync_enabled: args.enable_time_sync,
             mdns_interfaces: parse_mdns_interfaces(args.mdns_interfaces),
             pinned_fabric_label: args.default_fabric_label.clone(),
             test_net_dcl: args.enable_test_net_dcl,

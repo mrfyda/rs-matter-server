@@ -105,6 +105,13 @@ pub async fn run(
         thread::spawn(move || block_on(monitor::run(context, monitor_config)));
     }
 
+    // Time synchronization, when asked for, is driven by the event stream and
+    // reaches devices through the actor handle, like the monitor.
+    if context.runtime.time_sync_enabled {
+        let context = context.clone();
+        thread::spawn(move || block_on(crate::time_sync::run(context)));
+    }
+
     // The topology watcher only reads the node store and the event stream, so
     // it needs neither Matter nor a connection.
     {

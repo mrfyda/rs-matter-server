@@ -75,6 +75,9 @@ services:
     #   POLL_INTERVAL_SECS: "30"
     #   # Pin the fabric label, ignoring clients that try to set it.
     #   DEFAULT_FABRIC_LABEL: Home
+    #   # Send UTC to devices with a Time Synchronization cluster (clocks such
+    #   # as the IKEA ALPSTUGA's), while the host clock is NTP-synchronized.
+    #   ENABLE_TIME_SYNC: "true"
     #   # Adopt a matterjs-server installation on first start. Pairs with the
     #   # read-only mount above.
     #   IMPORT_MATTERJS: /import

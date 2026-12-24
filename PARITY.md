@@ -85,6 +85,25 @@ Event gating matches the reference: nothing is delivered before
 require the connection to have issued the corresponding command — which latches
 even when that command returns an error.
 
+## Time synchronization
+
+`--enable-time-sync` (`ENABLE_TIME_SYNC`) sends `SetUTCTime` to every node with
+a Time Synchronization cluster. Like the reference's flag of the same name
+([matterjs-server#440](https://github.com/matter-js/matterjs-server/pull/440)),
+it is off by default, adds no command and changes no schema. When it is on, the
+time is sent when a node is added or comes back after being unreachable, when
+the device raises `TimeFailure` or reports `Granularity` as
+`NoTimeGranularity`, and daily otherwise. A device that declines (it holds a
+better source) is not asked again until the next trigger.
+
+Two choices are this server's own. Only UTC is sent: a time zone and DST
+schedule say where the device is, which a client knows and this server does
+not, so they stay with `device_command` and are never overwritten. And nothing
+is sent while the kernel reports the host clock unsynchronized, because a
+wrong time pushed to every device is worse than none. A synchronized clock is
+offered at millisecond granularity, and one whose state cannot be read at
+second granularity. Unverified against a device: see docs/HARDWARE-TESTING.md.
+
 ## Migration
 
 `--import-matterjs` adopts a matterjs-server installation's fabric so that its
@@ -142,32 +161,36 @@ What closing each one takes, and what it takes to prove closed, is in
    mean different things depending on where the values came from; see
    `storage::nodes::Coverage`.
 
-2. **A device that reboots is unreachable until this server restarts.** A
-   rebooted device forgets its CASE session; rs-matter keeps its side and
-   never removes it. MRP giving up (`Too many retransmissions`) clears only
-   that exchange's retransmission and ACK state, and `Exchange::initiate`
-   reuses an existing session, establishing fresh CASE only when there is
-   none. So every later operation goes out on a session the device will not
-   answer. Sessions leave the table on explicit close, fabric removal, an
-   expired flag, or LRU eviction when the table is *full* — none of which
-   arrives for one dead session on a small fabric. A restart empties the table
-   in memory, which is the whole of why a restart fixes it.
+2. **A device that reboots should be reached again without a restart —
+   fixed upstream, not yet shown on hardware.** A rebooted device forgets its
+   CASE session. Under rs-matter 0.3 the controller kept its side, MRP giving
+   up (`Too many retransmissions`) cleared only that exchange's state, and
+   `Exchange::initiate` went on reusing the session, so every later operation
+   went out on a session the device would not answer — until this server
+   restarted and the in-memory session table went with it.
 
-   Measured: the device rebooted at 22:24:08 by its own uptime attribute and
-   pinged in 5 ms throughout; every read failed with a 45 s timeout for the
-   ten minutes it was tried; a restart established fresh CASE in 3 s.
+   Measured then: the device rebooted at 22:24:08 by its own uptime attribute
+   and pinged in 5 ms throughout; every read failed with a 45 s timeout for
+   the ten minutes it was tried; a restart established fresh CASE in 3 s.
 
-   Not fixable here — no per-peer eviction in rs-matter's public API,
-   `Matter::transport` is private, `TransportMgr::reset` touches only the RX
-   and TX buffers. Upstream should mark a session expired once its MRP has
-   given up.
+   rs-matter 0.4.1 makes the change this gap asked of it. When MRP gives up
+   on a message sent over a CASE session, the session is marked expired
+   (`Peer did not acknowledge; marking the session as expired`, logged at
+   `warn`), and `Transport::initiate` skips an expired session, so the next
+   operation re-resolves the device and establishes fresh CASE. Nothing here
+   had to change: the monitor already marks the node unavailable and retries
+   it, and that retry is now the one that gets through. Expect the operation
+   in flight when the device went away to fail, and the node to come back on
+   the monitor's next attempt — within `offline_interval` (five minutes) of
+   being marked unavailable — rather than at the next restart.
 
-   The monitor is *not* at fault: it marks the node unavailable, retries the
-   subscribe, retries the poll, and backs off. All of that logs at `debug`,
-   so at the default level a node in this state produces silence. `ping_node`
-   does report it: a ping reads one attribute over the session rather than
-   trusting that the session exists, so a dead node answers `false` and is
-   marked unavailable.
+   That is read from rs-matter's source, not seen on a device; the run that
+   proves it is in docs/HARDWARE-TESTING.md. It matters more than it looks:
+   every firmware update ends in a reboot, and so does every power cut.
+
+   `ping_node` still reads one attribute over the session rather than
+   trusting that the session exists, so a node that has gone away answers
+   `false` and is marked unavailable either way.
 
 3. **Bluetooth commissioning connects to nothing.** Everything up to the radio
    works, proven against a factory-reset plug on a Linux host with a real
