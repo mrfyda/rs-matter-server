@@ -37,7 +37,29 @@ pub use model::{ImportedConfig, ImportedFabric, ImportedNode};
 pub use store::MatterJsStorage;
 
 use crate::protocol::model::MatterNodeData;
+use crate::storage::private::{self, write_private};
 use crate::storage::{ConfigStore, NodeStore, StoredNode};
+
+/// In the storage directory from before an imported fabric is written until
+/// its nodes and settings are too.
+const UNFINISHED_FILE: &str = "import-unfinished";
+
+/// Whether an import into this storage was started and not finished.
+pub fn is_unfinished(storage_path: &Path) -> bool {
+    storage_path.join(UNFINISHED_FILE).exists()
+}
+
+pub(crate) fn mark_unfinished(storage_path: &Path) -> Result<()> {
+    write_private(&storage_path.join(UNFINISHED_FILE), b"").context("recording the import")
+}
+
+pub(crate) fn clear_unfinished(storage_path: &Path) -> Result<()> {
+    if is_unfinished(storage_path) {
+        private::remove(&storage_path.join(UNFINISHED_FILE))
+            .context("recording that the import is over")?;
+    }
+    Ok(())
+}
 
 /// Everything read out of a matterjs-server storage directory.
 #[derive(Debug)]
@@ -191,7 +213,8 @@ fn summarise(items: impl Iterator<Item = String>) -> String {
 /// Write the node list and settings that go with an imported fabric.
 ///
 /// Called only after the fabric was actually installed, so this cannot run
-/// against a server that already had state of its own.
+/// against a server that already had state of its own. This is what finishes
+/// an import, and it can be run again if it was interrupted.
 pub fn apply_state(import: &Import, storage_path: &Path) -> Result<()> {
     let nodes = NodeStore::load(storage_path.join("nodes.json"))?;
     for node in &import.nodes {
@@ -213,26 +236,34 @@ pub fn apply_state(import: &Import, storage_path: &Path) -> Result<()> {
     if let Some(label) = &import.config.fabric_label {
         config.set_fabric_label(label)?;
     }
-    // matter.js hands out the *next* id; ours reserves above the last used.
-    if let Some(next) = import.config.next_node_id {
-        config.reserve_node_ids_above(next.saturating_sub(1))?;
-    }
-    for node in &import.nodes {
-        config.reserve_node_ids_above(node.node_id)?;
-    }
-
+    // matter.js can hold an entry this server refuses, such as a network with
+    // no password. It would be refused on every start.
     for (id, ssid, credentials) in &import.config.wifi {
-        config
-            .set_wifi_credentials(Some(id), ssid, Some(credentials))
-            .map_err(|error| {
-                anyhow::anyhow!("importing the '{}' Wi-Fi credentials: {}", id, error)
-            })?;
+        if let Err(error) = config.set_wifi_credentials(Some(id), ssid, Some(credentials)) {
+            log::warn!("Skipping the '{}' Wi-Fi credentials: {}", id, error);
+        }
     }
     for (id, dataset) in &import.config.thread {
-        config
-            .set_thread_dataset(Some(id), dataset)
-            .map_err(|error| anyhow::anyhow!("importing the '{}' Thread dataset: {}", id, error))?;
+        if let Err(error) = config.set_thread_dataset(Some(id), dataset) {
+            log::warn!("Skipping the '{}' Thread dataset: {}", id, error);
+        }
     }
+
+    // matter.js hands out the *next* id; ours reserves above the last used.
+    // Last because it writes all the settings, so a disk error above is not
+    // mistaken for a refused entry.
+    let last_used = import
+        .config
+        .next_node_id
+        .map(|next| next.saturating_sub(1));
+    let highest = import
+        .nodes
+        .iter()
+        .map(|node| node.node_id)
+        .chain(last_used);
+    config.reserve_node_ids_above(highest.max().unwrap_or(0))?;
+
+    clear_unfinished(storage_path)?;
 
     log::info!(
         "Imported {} node(s), {} Wi-Fi and {} Thread credential set(s) from '{}'",

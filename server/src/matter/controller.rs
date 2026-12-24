@@ -17,10 +17,11 @@ use rs_matter::error::ErrorCode;
 use rs_matter::fabric::FabricPersist;
 use rs_matter::onboard::cac::{IcacGenerator, RcacGenerator};
 use rs_matter::onboard::noc::NocGenerator;
-use rs_matter::persist::DirKvBlobStore;
 use rs_matter::Matter;
 
-use crate::migrate::ImportedFabric;
+use crate::migrate::{self, ImportedFabric};
+use crate::storage::blobs::PrivateBlobStore;
+use crate::storage::private::write_private;
 
 /// Fabric configuration for the controller.
 #[derive(Clone, Debug)]
@@ -61,6 +62,10 @@ impl Default for FabricConfig {
 /// reader is that this is the key that signs certificates for devices.
 const ISSUER_PRIVATE_KEY_FILE: &str = "controller-icac-key.bin";
 
+/// The same key until the fabric it belongs to is written, so that
+/// [`ISSUER_PRIVATE_KEY_FILE`] always means there was a fabric.
+const PENDING_ISSUER_PRIVATE_KEY_FILE: &str = "controller-icac-key.pending";
+
 /// Scratch space for the controller's CSR.
 ///
 /// Matches what rs-matter's own tests allocate. A CSR is a little over 200
@@ -81,7 +86,8 @@ pub enum FabricOrigin {
     Loaded,
     /// Created here, on a first start with no storage.
     Created,
-    /// Installed from a matterjs-server storage directory.
+    /// Installed from a matterjs-server storage directory, now or by a start
+    /// that did not get as far as writing its nodes and settings.
     Imported,
 }
 
@@ -106,10 +112,8 @@ pub fn init_controller(storage_path: &str, config: &FabricConfig) -> Result<Matt
 /// As [`init_controller`], but seeding a first start from another server's
 /// fabric instead of creating one.
 ///
-/// The import is ignored — with a log line, not an error — when storage
-/// already holds a fabric. The flag that requests it lives in a compose file
-/// or a service unit and will be passed on every start after the first, so
-/// refusing to start would turn a successful migration into a boot loop.
+/// The import is ignored when storage already holds a fabric, unless it is that
+/// import being finished; see [`awaits_import`].
 pub fn init_controller_with_import(
     storage_path: &str,
     config: &FabricConfig,
@@ -125,33 +129,24 @@ pub fn init_controller_with_import(
         .with_context(|| format!("creating storage directory {}", storage_path.display()))?;
 
     // Restore fabric state from storage if present.
-    let kv_store = DirKvBlobStore::new(storage_path.to_path_buf());
-    let kv_access = matter.kv(kv_store);
-    matter.startup(kv_access)?;
+    matter.startup(matter.kv(PrivateBlobStore::new(storage_path)))?;
 
     let (issuer_private_key, origin) = if matter.has_fabrics() {
+        let origin = match imported {
+            _ if !migrate::is_unfinished(storage_path) => FabricOrigin::Loaded,
+            Some(imported) if holds_fabric(&matter, imported) => FabricOrigin::Imported,
+            _ => anyhow::bail!(
+                "An import from matterjs-server into {} was interrupted before its nodes and \
+                 settings were written. Start with --import-matterjs and the same source to \
+                 finish it",
+                storage_path.display()
+            ),
+        };
         log::info!(
             "Loaded existing Matter fabric from {}",
             storage_path.display()
         );
-        if imported.is_some() {
-            log::info!(
-                "Ignoring the requested matterjs-server import: {} already holds a fabric",
-                storage_path.display()
-            );
-        }
-        (load_issuer_private_key(storage_path)?, FabricOrigin::Loaded)
-    } else if let Some(imported) = imported {
-        let key = install_fabric(&matter, imported)?;
-        persist_fabric(&matter, storage_path)?;
-        persist_issuer_private_key(storage_path, &key)?;
-        log::info!(
-            "Imported the matterjs-server fabric (fabric id 0x{:016x}, controller node 0x{:016x}) into {}",
-            imported.fabric_id,
-            imported.node_id,
-            storage_path.display()
-        );
-        (key, FabricOrigin::Imported)
+        (load_issuer_private_key(storage_path)?, origin)
     } else if storage_path.join(ISSUER_PRIVATE_KEY_FILE).exists() {
         // rs-matter starts with defaults when it cannot read what is stored.
         anyhow::bail!(
@@ -160,10 +155,21 @@ pub fn init_controller_with_import(
              upgrade caused this, go back to the previous version or restore a backup",
             storage_path.display()
         );
+    } else if let Some(imported) = imported {
+        let key = install_fabric(&matter, imported)?;
+        migrate::mark_unfinished(storage_path)?;
+        persist_new_fabric(&matter, storage_path, &key)?;
+        log::info!(
+            "Imported the matterjs-server fabric (fabric id 0x{:016x}, controller node 0x{:016x}) into {}",
+            imported.fabric_id,
+            imported.node_id,
+            storage_path.display()
+        );
+        (key, FabricOrigin::Imported)
     } else {
         let key = create_fabric(&matter, config)?;
-        persist_fabric(&matter, storage_path)?;
-        persist_issuer_private_key(storage_path, &key)?;
+        migrate::clear_unfinished(storage_path)?;
+        persist_new_fabric(&matter, storage_path, &key)?;
         log::info!("Created new Matter fabric at {}", storage_path.display());
         (key, FabricOrigin::Created)
     };
@@ -174,6 +180,14 @@ pub fn init_controller_with_import(
         storage_path: storage_path.to_path_buf(),
         origin,
     })
+}
+
+/// Whether a start with `--import-matterjs` has anything to import.
+///
+/// The flag stays in a compose file or a service unit long after the source
+/// directory is gone, so the source is only read when this says so.
+pub fn awaits_import(storage_path: &Path) -> bool {
+    migrate::is_unfinished(storage_path) || !storage_path.join(ISSUER_PRIVATE_KEY_FILE).exists()
 }
 
 /// Compatibility helper for callers that only need the Matter state.
@@ -300,9 +314,20 @@ fn install_fabric(matter: &Matter<'_>, imported: &ImportedFabric) -> Result<Cano
     Ok(issuer_key)
 }
 
+/// Whether the fabric this server has is the one being imported.
+fn holds_fabric(matter: &Matter<'_>, imported: &ImportedFabric) -> bool {
+    matter.with_state(|state| {
+        state
+            .fabrics
+            .iter()
+            .next()
+            .is_some_and(|fabric| fabric.noc() == imported.noc)
+    })
+}
+
 pub fn persist_fabric(matter: &Matter<'_>, storage_path: &Path) -> Result<()> {
-    let kv = matter.kv(DirKvBlobStore::new(storage_path.to_path_buf()));
-    let mut persist = FabricPersist::new(kv);
+    // `FabricPersist::new` logs a failed write and reports success.
+    let mut persist = FabricPersist::strict(matter.kv(PrivateBlobStore::new(storage_path)));
     matter.with_state(|state| {
         let fabric = state.fabrics.iter().next().ok_or(ErrorCode::NotFound)?;
         persist.store(fabric)
@@ -311,17 +336,30 @@ pub fn persist_fabric(matter: &Matter<'_>, storage_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn persist_issuer_private_key(storage_path: &Path, key: &CanonPkcSecretKey) -> Result<()> {
-    fs::create_dir_all(storage_path)
-        .with_context(|| format!("creating storage directory {}", storage_path.display()))?;
+/// Write a fabric this server did not have before, with its signing key.
+fn persist_new_fabric(
+    matter: &Matter<'_>,
+    storage_path: &Path,
+    key: &CanonPkcSecretKey,
+) -> Result<()> {
+    let pending = storage_path.join(PENDING_ISSUER_PRIVATE_KEY_FILE);
+    write_private(&pending, key.access())
+        .with_context(|| format!("writing the issuing private key {}", pending.display()))?;
+    persist_fabric(matter, storage_path)?;
+    name_pending_key(storage_path)
+}
+
+fn name_pending_key(storage_path: &Path) -> Result<()> {
     let path = storage_path.join(ISSUER_PRIVATE_KEY_FILE);
-    fs::write(&path, key.access())
-        .with_context(|| format!("writing the issuing private key {}", path.display()))?;
-    Ok(())
+    fs::rename(storage_path.join(PENDING_ISSUER_PRIVATE_KEY_FILE), &path)
+        .with_context(|| format!("naming the issuing private key {}", path.display()))
 }
 
 fn load_issuer_private_key(storage_path: &Path) -> Result<CanonPkcSecretKey> {
     let path = storage_path.join(ISSUER_PRIVATE_KEY_FILE);
+    if !path.exists() && storage_path.join(PENDING_ISSUER_PRIVATE_KEY_FILE).exists() {
+        name_pending_key(storage_path)?;
+    }
     let bytes = fs::read(&path).with_context(|| {
         format!(
             "reading the issuing private key {}; existing fabrics created by an older build must be reset",

@@ -179,8 +179,11 @@ Some details worth knowing before you run it:
   this one. If you want to go back, point matterjs-server at that same
   directory: it is byte for byte as it was.
 - **The import happens once.** After this server has a fabric of its own the
-  flag is ignored with a log line, so it is safe to leave in the compose file
-  or unit — there is no risk of a later restart resetting anything.
+  flag is ignored with a log line and the source is not read, so it is safe to
+  leave in the compose file or unit, even once the old directory is gone.
+- **An interrupted import is finished by the next start.** That needs the flag
+  and the source, so keep both until the server has started once. Without them
+  it refuses to start rather than run without your nodes.
 - **Every file-based storage driver is read** — matter.js's current `wal`
   format, the older one-file-per-key `file` format, and `json`. A directory written
   by the `sqlite` driver has to be converted first: start matterjs-server once

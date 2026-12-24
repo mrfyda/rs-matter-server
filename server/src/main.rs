@@ -8,7 +8,7 @@ use clap::Parser;
 
 use rs_matter_server::api::RuntimeInfo;
 use rs_matter_server::matter::controller::{
-    init_controller_with_import, FabricConfig, FabricOrigin,
+    awaits_import, init_controller_with_import, FabricConfig, FabricOrigin,
 };
 use rs_matter_server::monitor::MonitorConfig;
 use rs_matter_server::storage::{ConfigStore, NodeStore};
@@ -326,11 +326,19 @@ fn serve(args: Args, stop: async_channel::Receiver<()>) -> anyhow::Result<()> {
     // Read the source before touching our own storage: a source that cannot be
     // imported must not leave a freshly created fabric of our own behind,
     // because that is the state a retry would then refuse to import into.
+    let storage = std::path::Path::new(&args.storage_path);
     let import = match &args.import_matterjs {
-        Some(source) => Some(rs_matter_server::migrate::read(
+        Some(source) if awaits_import(storage) => Some(rs_matter_server::migrate::read(
             source,
             args.import_matterjs_namespace.as_deref(),
         )?),
+        Some(_) => {
+            log::info!(
+                "Ignoring the requested matterjs-server import: {} already holds a fabric",
+                storage.display()
+            );
+            None
+        }
         None => None,
     };
 
@@ -351,8 +359,6 @@ fn serve(args: Args, stop: async_channel::Receiver<()>) -> anyhow::Result<()> {
             e
         )
     })?;
-
-    let storage = std::path::Path::new(&args.storage_path);
 
     // The node list and the settings belong to the fabric, so they are written
     // only when the fabric itself was adopted.

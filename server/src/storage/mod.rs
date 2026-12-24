@@ -4,6 +4,7 @@
 //! protocol promises to survive a restart — nodes, interview results,
 //! credentials, the node-id counter, the fabric label — lives here.
 
+pub mod blobs;
 pub mod config;
 pub mod nodes;
 pub mod thread_dataset;
@@ -15,9 +16,8 @@ pub use nodes::{InterviewDiff, NodeStore, StoredNode};
 ///
 /// The storage directory holds the fabric's signing material and the Wi-Fi
 /// password in cleartext, so everything in it is private to the user the
-/// server runs as. Two mechanisms rather than one: `restrict_new_files` covers
-/// files rs-matter creates on its own (the key-value blobs, the ICAC key),
-/// which this crate never names, and `write_private` covers ours.
+/// server runs as. Everything here goes through `write_private`;
+/// `restrict_new_files` covers any file a dependency creates on its own.
 pub mod private {
     use std::fs;
     use std::io;
@@ -57,7 +57,24 @@ pub mod private {
         // `create` leaves an existing file's mode alone, so set it explicitly
         // rather than trusting the file to be new.
         fs::set_permissions(&tmp, fs::Permissions::from_mode(FILE_MODE))?;
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        sync_directory_of(path);
+        Ok(())
+    }
+
+    /// Remove a file for good.
+    pub fn remove(path: &Path) -> io::Result<()> {
+        fs::remove_file(path)?;
+        sync_directory_of(path);
+        Ok(())
+    }
+
+    /// Without this a power cut can undo a rename or a removal. Best-effort: some
+    /// network filesystems refuse to sync a directory.
+    fn sync_directory_of(path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
+        }
     }
 
     /// Tighten anything already on disk from an earlier version that wrote

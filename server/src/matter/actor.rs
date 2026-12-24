@@ -847,9 +847,6 @@ async fn commission<C: Crypto + Clone>(
     .await
     .map_err(|error| ApiError::commission_failed(format!("{}", error)))?;
 
-    persist_fabric(context.matter, &context.storage_path)
-        .map_err(|e| ApiError::sdk(format!("Failed to persist the fabric: {:?}", e)))?;
-
     let _ = fabric_index;
     Ok(MatterOutcome::Commissioned {
         node_id: result.node_id,
@@ -922,9 +919,6 @@ async fn commission_over_ble<C: Crypto + Clone>(
             }))
         }
     };
-
-    persist_fabric(context.matter, &context.storage_path)
-        .map_err(|e| ApiError::sdk(format!("Failed to persist the fabric: {:?}", e)))?;
 
     // No address is reported. The Bluetooth MAC is not an operational address,
     // and the caller stores what it gets here as the node's `ip_addresses` —

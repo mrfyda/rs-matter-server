@@ -83,6 +83,9 @@ struct WriterState {
 pub struct NodeStore {
     nodes: Mutex<BTreeMap<u64, StoredNode>>,
     path: Option<PathBuf>,
+    /// Held for a whole save: two at once would share the temporary file, and
+    /// the older snapshot could land last.
+    saving: Mutex<()>,
     writer: Mutex<WriterState>,
     wake: Condvar,
     /// How many times the file has been written, for tests and diagnostics.
@@ -95,6 +98,7 @@ impl Default for NodeStore {
         Self {
             nodes: Mutex::default(),
             path: None,
+            saving: Mutex::default(),
             writer: Mutex::default(),
             wake: Condvar::new(),
             writes: AtomicUsize::new(0),
@@ -116,7 +120,12 @@ impl NodeStore {
         let nodes = if path.exists() {
             let bytes = std::fs::read(&path)
                 .with_context(|| format!("reading node state {}", path.display()))?;
-            let snapshot: Snapshot = serde_json::from_slice(&bytes)
+            let mut json = serde_json::Deserializer::from_slice(&bytes);
+            // A device's value may nest deeper than serde_json reads by default,
+            // which it does not check when writing.
+            json.disable_recursion_limit();
+            let snapshot = Snapshot::deserialize(&mut json)
+                .and_then(|snapshot| json.end().map(|()| snapshot))
                 .with_context(|| format!("parsing node state {}", path.display()))?;
             snapshot
                 .nodes
@@ -129,6 +138,7 @@ impl NodeStore {
         Ok(Self {
             nodes: Mutex::new(nodes),
             path: Some(path),
+            saving: Mutex::default(),
             // Loading counts as a write, so the first burst after startup is
             // folded like any other rather than written the moment it starts.
             writer: Mutex::new(WriterState {
@@ -145,11 +155,13 @@ impl NodeStore {
     /// write cannot truncate the existing state.
     ///
     /// For changes that are rare and must not be lost. A change that arrives
-    /// in bursts goes through `save_soon` instead.
+    /// in bursts goes through `save_soon` instead. If the write fails, the
+    /// changes stay pending for the next save or `flush`.
     pub fn save(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        let _saving = self.saving.lock().unwrap();
         // Taken before the snapshot: a change made while the file is being
         // written stays dirty and is written next time.
         {
@@ -157,6 +169,14 @@ impl NodeStore {
             writer.dirty = false;
             writer.last_write = Some(Instant::now());
         }
+        let written = self.write_snapshot(path);
+        if written.is_err() {
+            self.writer.lock().unwrap().dirty = true;
+        }
+        written
+    }
+
+    fn write_snapshot(&self, path: &Path) -> Result<()> {
         let snapshot = Snapshot {
             nodes: self.nodes.lock().unwrap().values().cloned().collect(),
         };
@@ -847,6 +867,60 @@ mod tests {
         assert!(!store.is_dirty());
         assert_eq!(store.write_count(), 1);
         assert_eq!(NodeStore::load(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_save_stays_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.json");
+        let store = Arc::new(NodeStore::load(&path).unwrap());
+        store.upsert(StoredNode::new(MatterNodeData::new(7, "t".into())));
+
+        // A directory where the temporary file goes makes the write fail.
+        let obstacle = dir.path().join("nodes.tmp");
+        std::fs::create_dir(&obstacle).unwrap();
+        assert!(store.save().is_err());
+        assert!(store.is_dirty());
+
+        std::fs::remove_dir(&obstacle).unwrap();
+        store.flush().unwrap();
+        assert_eq!(NodeStore::load(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn saves_from_several_threads_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.json");
+        let store = NodeStore::load(&path).unwrap();
+
+        thread::scope(|scope| {
+            for thread in 0..4 {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 0..10 {
+                        let id = thread * 10 + i + 1;
+                        store.upsert(StoredNode::new(MatterNodeData::new(id, "t".into())));
+                        store.save().unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(NodeStore::load(&path).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn a_deeply_nested_value_does_not_make_the_file_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.json");
+        let store = NodeStore::load(&path).unwrap();
+        let mut node = StoredNode::new(MatterNodeData::new(1, "t".into()));
+        let nested = (0..800).fold(json!(1), |value, _| json!([value]));
+        node.data.attributes.insert("1/6/0".into(), nested.clone());
+        store.upsert(node);
+        store.save().unwrap();
+
+        let reloaded = NodeStore::load(&path).unwrap();
+        assert_eq!(reloaded.attribute(1, "1/6/0"), Some(nested));
     }
 
     #[test]

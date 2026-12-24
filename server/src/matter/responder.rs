@@ -51,7 +51,6 @@ use rs_matter::dm::clusters::ota_prov::{self, OtaBdxHandler, OtaProviderHandler}
 use rs_matter::dm::devices::DEV_TYPE_OTA_PROVIDER;
 use rs_matter::dm::{Async, Dataver, EmptyHandler, Endpoint, Node};
 use rs_matter::im::{InteractionModel, InteractionModelState, PROTO_ID_INTERACTION_MODEL};
-use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::{ChainedExchangeHandler, Responder};
 use rs_matter::sc::SecureChannel;
 use rs_matter::transport::MatterBuffers;
@@ -60,6 +59,7 @@ use rs_matter::Matter;
 use rs_matter::{clusters, devices};
 
 use crate::api::ServerContext;
+use crate::storage::blobs::PrivateBlobStore;
 
 use super::checkin::CheckInReceiver;
 use super::ota_provider::{self, ImageStore};
@@ -126,7 +126,7 @@ pub async fn run<'a, C: Crypto + Clone>(
 ) {
     let buffers: MatterBuffers<BUFFER_POOL> = MatterBuffers::new();
     let state: InteractionModelState<SUBSCRIPTIONS, EVENTS_BUFFER> = InteractionModelState::new();
-    let kv = matter.kv(DirKvBlobStore::new(storage_path));
+    let kv = matter.kv(PrivateBlobStore::new(storage_path));
 
     let reports = ReportReceiver::new(context.clone());
     let check_ins = CheckInReceiver::new(context.clone(), crypto.clone());
