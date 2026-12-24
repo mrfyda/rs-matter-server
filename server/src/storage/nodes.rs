@@ -120,7 +120,12 @@ impl NodeStore {
         let nodes = if path.exists() {
             let bytes = std::fs::read(&path)
                 .with_context(|| format!("reading node state {}", path.display()))?;
-            let snapshot: Snapshot = serde_json::from_slice(&bytes)
+            let mut json = serde_json::Deserializer::from_slice(&bytes);
+            // A device's value may nest deeper than serde_json reads by default,
+            // which it does not check when writing.
+            json.disable_recursion_limit();
+            let snapshot = Snapshot::deserialize(&mut json)
+                .and_then(|snapshot| json.end().map(|()| snapshot))
                 .with_context(|| format!("parsing node state {}", path.display()))?;
             snapshot
                 .nodes
@@ -901,6 +906,21 @@ mod tests {
             }
         });
         assert_eq!(NodeStore::load(&path).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn a_deeply_nested_value_does_not_make_the_file_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.json");
+        let store = NodeStore::load(&path).unwrap();
+        let mut node = StoredNode::new(MatterNodeData::new(1, "t".into()));
+        let nested = (0..800).fold(json!(1), |value, _| json!([value]));
+        node.data.attributes.insert("1/6/0".into(), nested.clone());
+        store.upsert(node);
+        store.save().unwrap();
+
+        let reloaded = NodeStore::load(&path).unwrap();
+        assert_eq!(reloaded.attribute(1, "1/6/0"), Some(nested));
     }
 
     #[test]
