@@ -186,8 +186,9 @@ What closing each one takes, and what it takes to prove closed, is in
    had to change: the monitor already marks the node unavailable and retries
    it, and that retry is now the one that gets through. Expect the operation
    in flight when the device went away to fail, and the node to come back on
-   the monitor's next attempt — within `offline_interval` (five minutes) of
-   being marked unavailable — rather than at the next restart.
+   one of the monitor's next attempts — 15 seconds after being marked
+   unavailable, then at doubling intervals up to `offline_interval` (five
+   minutes) — rather than at the next restart.
 
    That is read from rs-matter's source, not seen on a device; the run that
    proves it is in docs/HARDWARE-TESTING.md. It matters more than it looks:

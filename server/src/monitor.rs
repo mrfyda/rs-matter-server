@@ -54,9 +54,9 @@ const MAX_REPORT_INTERVAL_SECS: u16 = 300;
 pub struct MonitorConfig {
     /// How often a reachable node is re-read.
     pub interval: Duration,
-    /// How long to wait before retrying a node that did not answer. Sleepy and
+    /// The longest wait before retrying a node that does not answer. Sleepy and
     /// unplugged devices are the common case, and hammering them wastes radio
-    /// time that reachable nodes need.
+    /// time that reachable nodes need. See [`offline_retry_delay`].
     pub offline_interval: Duration,
     /// Pause between individual node polls, so a large fabric does not produce
     /// a burst of traffic every cycle.
@@ -73,9 +73,25 @@ impl Default for MonitorConfig {
     }
 }
 
+/// The monitor's last attempt at a node.
+struct Attempt {
+    at: Instant,
+    /// How many attempts in a row have failed.
+    misses: u32,
+}
+
+/// How long to leave a node alone after it has failed `misses` attempts in a
+/// row: 15 seconds, doubling up to `longest`. A sleepy or rebooting device is
+/// often back within the first minute.
+fn offline_retry_delay(misses: u32, longest: Duration) -> Duration {
+    const FIRST: Duration = Duration::from_secs(15);
+    let doublings = misses.saturating_sub(1).min(16);
+    (FIRST * (1 << doublings)).min(longest)
+}
+
 /// Poll every known node forever.
 pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
-    let mut last_polled: BTreeMap<u64, Instant> = BTreeMap::new();
+    let mut attempts: BTreeMap<u64, Attempt> = BTreeMap::new();
 
     loop {
         // A subscription that stopped reporting is dropped at the start of the
@@ -98,29 +114,39 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
                 continue;
             }
 
-            let due = match last_polled.get(&node.node_id) {
+            let misses = match attempts.get(&node.node_id) {
                 Some(last) => {
                     let interval = if node.available {
                         config.interval
                     } else {
-                        config.offline_interval
+                        offline_retry_delay(last.misses, config.offline_interval)
                     };
-                    last.elapsed() >= interval
+                    if last.at.elapsed() < interval {
+                        continue;
+                    }
+                    last.misses
                 }
-                None => true,
+                None => 0,
             };
-            if !due {
-                continue;
-            }
 
-            last_polled.insert(node.node_id, Instant::now());
+            let at = Instant::now();
             maintain_node(&context, node.node_id).await;
+            let answered = context
+                .nodes
+                .get(node.node_id)
+                .is_some_and(|node| node.available);
+            let misses = if answered {
+                0
+            } else {
+                misses.saturating_add(1)
+            };
+            attempts.insert(node.node_id, Attempt { at, misses });
             async_io::Timer::after(config.stagger).await;
         }
 
         // Forget nodes that have been removed, so the map cannot grow without
         // bound over a long run.
-        last_polled.retain(|node_id, _| context.nodes.contains(*node_id));
+        attempts.retain(|node_id, _| context.nodes.contains(*node_id));
         async_io::Timer::after(config.stagger.max(Duration::from_secs(1))).await;
     }
 }
@@ -499,5 +525,15 @@ mod tests {
     fn offline_nodes_are_polled_less_often() {
         let config = MonitorConfig::default();
         assert!(config.offline_interval > config.interval);
+    }
+
+    #[test]
+    fn a_silent_node_is_retried_soon_and_then_less_and_less() {
+        let delays = |longest| {
+            [1, 2, 3, 4, 5, 6, u32::MAX]
+                .map(|misses| offline_retry_delay(misses, Duration::from_secs(longest)).as_secs())
+        };
+        assert_eq!(delays(300), [15, 30, 60, 120, 240, 300, 300]);
+        assert_eq!(delays(10), [10; 7]);
     }
 }
