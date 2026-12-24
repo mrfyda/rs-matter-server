@@ -55,32 +55,21 @@ import re
 import sys
 from pathlib import Path
 
-# The closing brace is matched at any indentation: a cluster file's enums sit
-# at column zero, the globals module's one level in.
-ENUM_RE = re.compile(r"pub enum (\w+) \{(.*?)\n[ \t]*\}", re.S)
-VARIANT_RE = re.compile(r"^\s*(\w+) = (\d+),", re.M)
+# These match generated code as `read_source` returns it.
+ENUM_RE = re.compile(r"pub enum (\w+)\{([^{}]*)\}")
+VARIANT_RE = re.compile(r"(\w+)=(\d+)(?:,|$)")
 CLUSTER_ID_RE = re.compile(
-    r"pub const FULL_CLUSTER: crate::dm::Cluster<'static> = crate::dm::Cluster::new\(\s*(\d+),\s*(\d+),",
-    re.S,
+    r"pub const FULL_CLUSTER:crate::dm::Cluster<'static>=crate::dm::Cluster::new\((\d+),(\d+),"
 )
-
-# The return type is captured lazily, so the tail has to match every spelling
-# rustfmt produces: a one-line `Result<T, Error>` and the wrapped form, which
-# puts each parameter on its own line and leaves a trailing comma. Without the
-# optional comma the lazy group runs past the end of the accessor and pairs a
-# later field's type with this field's tag.
 ACCESSOR_RE = re.compile(
-    r"pub fn (\w+)\(\s*&self,?\s*\)\s*->\s*Result<\s*(.+?),\s*crate::error::Error,?\s*>"
-    r"\s*\{\s*self\.0\.read(_opt)?\((\d+)\)",
-    re.S,
+    r"pub fn (\w+)\(&self,?\)->Result<([^{}]+?),crate::(?:error::Error|tlv::TlvError),?>"
+    r"\{self\.0\.read(_opt)?\((\d+)\)"
 )
 
 # Codegen gives the handler trait a setter for each writable attribute and no
 # other, typed with what a write carries.
 SETTER_RE = re.compile(
-    r"fn set_(\w+)\(\s*&self,\s*ctx: impl crate::dm::WriteContext,"
-    r"\s*value:\s*(.+?),?\s*\)\s*->",
-    re.S,
+    r"fn set_(\w+)\(&self,ctx:impl crate::dm::WriteContext,value:([^{}]+?),?\)->"
 )
 # A list setter's type names the whole list first, then its element.
 ARRAY_WRITE_RE = re.compile(r"^crate::dm::ArrayAttributeWrite<(.+?>),")
@@ -102,6 +91,14 @@ IDL_EPOCH_ATTRIBUTE_RE = re.compile(
     r"(epoch_us|epoch_s)\s+(\w+)\s*=\s*(\d+)\s*;",
     re.M,
 )
+
+
+def read_source(path: Path) -> str:
+    """Generated code without comments, docs or any space that does not separate
+    two words, so nothing here depends on whether or how it was formatted."""
+    source = re.sub(r"^\s*//.*$", "", path.read_text(), flags=re.M)
+    source = re.sub(r'#\s*\[\s*doc\s*=\s*"(?:[^"\\]|\\.)*"\s*\]', "", source)
+    return re.sub(r"\s*([^\w\s])\s*", r"\1", re.sub(r"\s+", " ", source))
 
 
 def read_idl(codegen_dir: Path) -> str:
@@ -204,8 +201,7 @@ def classify_type(rust_type: str, structs: set[str]) -> str:
 
 
 COMMAND_RESPONSE_RE = re.compile(
-    r"Command::new\(\s*CommandId::(\w+) as _,\s*Some\(CommandResponseId::(\w+) as _\),",
-    re.S,
+    r"Command::new\(CommandId::(\w+) as _,Some\(CommandResponseId::(\w+) as _\),"
 )
 
 
@@ -226,18 +222,17 @@ def parse_field_types(source: str, type_name: str, structs: set[str]) -> dict[st
     The same shape serves a command's request struct and any struct nested
     inside it: both are a `TLVElement` newtype with one accessor per field.
     """
-    marker = f"impl<'a> {type_name}<'a> {{"
+    marker = f"impl<'a>{type_name}<'a>{{"
     start = source.find(marker)
     if start < 0:
         return {}
-    # The block ends at the brace that closes it: the first one at the impl's
-    # own indentation, which is column zero in a cluster file and one level in
-    # for the globals module. Any shallower search would run into the next
-    # struct's accessors and pair their types with this struct's tags.
-    line_start = source.rfind("\n", 0, start) + 1
-    indent = source[line_start:start]
-    end = source.find(f"\n{indent}}}", start)
-    block = source[start : end if end > 0 else len(source)]
+    # Stop at the brace that closes the block, or the next struct's accessors
+    # would pair their types with this struct's tags.
+    end, depth = start + len(marker), 1
+    while depth:
+        depth += {"{": 1, "}": -1}.get(source[end], 0)
+        end += 1
+    block = source[start:end]
     return {
         tag: classify_type(rust_type, structs)
         for _, rust_type, _, tag in ACCESSOR_RE.findall(block)
@@ -328,7 +323,7 @@ def read_globals(directory: Path) -> Scope:
     path = directory.parent / "clusters_generated.rs"
     if not path.is_file():
         sys.exit(f"{path} not found: expected codegen's root module beside {directory}")
-    source = path.read_text()
+    source = read_source(path)
     return source, parse_enums(source)
 
 
@@ -340,7 +335,7 @@ def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
     registry = {}
 
     for path in sorted(directory.glob("*.rs")):
-        source = path.read_text()
+        source = read_source(path)
         cluster_match = CLUSTER_ID_RE.search(source)
         if cluster_match is None:
             continue

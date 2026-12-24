@@ -21,8 +21,8 @@
 
 use std::sync::Arc;
 
-use rs_matter::dm::{ReportContext, ReportDataHandler};
 use rs_matter::im::{EventDataTimestamp, EventResp, IMStatusCode, ReportDataResp};
+use rs_matter::im::{ReportContext, ReportDataHandler};
 
 use crate::api::ServerContext;
 use crate::protocol::error::ApiError;

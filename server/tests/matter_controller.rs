@@ -39,6 +39,37 @@ fn the_configured_port_is_the_one_the_node_advertises() {
     assert_eq!(FabricConfig::default().port, 5540);
 }
 
+/// Replacing an unreadable fabric with a new one would orphan every device.
+#[test]
+fn an_unreadable_fabric_is_never_replaced() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let path = tmp.path().to_str().unwrap().to_string();
+    let config = FabricConfig::default();
+    drop(init_matter(&path, &config).expect("init_matter"));
+
+    let files = || -> Vec<_> {
+        let entries = std::fs::read_dir(tmp.path()).unwrap();
+        let mut files: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+        files.sort();
+        files
+    };
+    let key = tmp.path().join("controller-icac-key.bin");
+    for file in files().iter().filter(|file| **file != key) {
+        std::fs::write(file, b"not a fabric").unwrap();
+    }
+    let contents = || -> Vec<_> {
+        let files = files();
+        files
+            .into_iter()
+            .map(|file| (std::fs::read(&file).unwrap(), file))
+            .collect()
+    };
+    let before = contents();
+
+    assert!(init_matter(&path, &config).is_err());
+    assert_eq!(contents(), before);
+}
+
 /// Test 2: Reload an existing fabric from disk.
 #[test]
 fn test_reload_fabric() {

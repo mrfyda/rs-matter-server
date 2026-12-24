@@ -54,7 +54,7 @@ pub const VERSION: &str = match option_env!("RS_MATTER_SERVER_VERSION") {
 };
 
 /// The rs-matter version reported in `sdk_version`.
-const RS_MATTER_VERSION: &str = "0.4.1";
+const RS_MATTER_VERSION: &str = "0.5.1";
 
 /// Server capabilities and identity that do not change at runtime.
 #[derive(Clone, Debug)]

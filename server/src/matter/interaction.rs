@@ -13,8 +13,11 @@ use serde_json::{Map, Value};
 
 use rs_matter::crypto::Crypto;
 use rs_matter::error::ErrorCode;
-use rs_matter::im::client::{ImClient, SubscribeOutcome, TxOutcome};
-use rs_matter::im::{AttrPath, AttrResp, CmdResp, EventPath, IMStatusCode, ReportDataResp};
+use rs_matter::im::{
+    AttrPath, AttrResp, CmdResp, EventPath, IMStatusCode, ImClient, ReportDataResp,
+    SubscribeOutcome, TxOutcome,
+};
+use rs_matter::sc::ExchangeInitiator;
 use rs_matter::tlv::TLVTag;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::Matter;
@@ -58,8 +61,8 @@ fn reach_error(node_id: u64, error: rs_matter::error::Error) -> ApiError {
     }
 }
 
-fn im_error(context: &str, error: rs_matter::error::Error) -> ApiError {
-    ApiError::sdk(format!("{}: {:?}", context, error.code()))
+fn im_error(context: &str, error: impl Into<rs_matter::error::Error>) -> ApiError {
+    ApiError::sdk(format!("{}: {:?}", context, error.into().code()))
 }
 
 /// Map an Interaction Model status onto the protocol error surface.
@@ -360,7 +363,7 @@ pub async fn write_attribute<C: Crypto>(
                     .map_err(|e| im_error("write path", e))?
                     // The MRP layer may rebuild the request, so this closure
                     // must be deterministic; writing the same resolved node is.
-                    .data(|w| value.write(w, &TLVTag::Context(2)))
+                    .data(|w| Ok(value.write(w, &TLVTag::Context(2))?))
                     .map_err(|e| im_error("write value", e))?
                     .end()
                     .map_err(|e| im_error("write entry end", e))?
@@ -428,7 +431,7 @@ pub async fn invoke<C: Crypto>(
                     .map_err(|e| im_error("invoke entry", e))?
                     .path(endpoint, cluster, command)
                     .map_err(|e| im_error("invoke path", e))?
-                    .data(|w| payload.write(w, &TLVTag::Context(1)))
+                    .data(|w| Ok(payload.write(w, &TLVTag::Context(1))?))
                     .map_err(|e| im_error("invoke data", e))?
                     .end()
                     .map_err(|e| im_error("invoke entry end", e))?

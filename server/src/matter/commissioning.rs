@@ -103,7 +103,7 @@ pub fn parse_pairing_code(code: &str) -> Result<PairingInfo, ApiError> {
         })?;
         return Ok(PairingInfo {
             passcode: payload.passcode(),
-            filter: payload.commissionable_filter(),
+            filter: CommissionableFilter::for_qr_code(&payload),
         });
     }
 
@@ -120,7 +120,7 @@ pub fn parse_pairing_code(code: &str) -> Result<PairingInfo, ApiError> {
     })?;
     Ok(PairingInfo {
         passcode: payload.passcode(),
-        filter: payload.commissionable_filter(),
+        filter: CommissionableFilter::for_pairing_code(&payload),
     })
 }
 
@@ -177,7 +177,7 @@ pub async fn commission_at_address<C: Crypto>(
     };
 
     let phase1 = commissioner
-        .commission(peer_addr, passcode, &options, node_id, VALID_FOREVER)
+        .commission(peer_addr, passcode, &options, node_id, VALID_FOREVER, ())
         .await
         .map_err(|e| {
             ApiError::commission_failed(format!("Commissioning failed: {:?}", e.code()))
@@ -187,15 +187,24 @@ pub async fn commission_at_address<C: Crypto>(
     // AddNOC and CASE because the Matter spec puts it there: the fail-safe is
     // still armed and the PASE session is still the only way to talk.
     if let Some(credentials) = completion.credentials {
-        provision_network(matter, crypto, peer_addr, passcode, credentials).await?;
+        let session = phase1.pase_session_id;
+        if let Err(error) = provision_network(matter, crypto, session, credentials).await {
+            // The device takes no other session while it holds this one.
+            let _ = commissioner.disarm_fail_safe(session).await;
+            commissioner.end_pase(session);
+            return Err(error);
+        }
     }
 
-    commissioner.complete_via_case(&phase1).await.map_err(|e| {
-        ApiError::commission_failed(format!(
-            "Commissioning could not be completed over CASE: {:?}",
-            e.code()
-        ))
-    })?;
+    commissioner
+        .complete_via_case(&phase1, ())
+        .await
+        .map_err(|e| {
+            ApiError::commission_failed(format!(
+                "Commissioning could not be completed over CASE: {:?}",
+                e.code()
+            ))
+        })?;
 
     Ok(CommissionOutcome {
         node_id: phase1.device_node_id,
@@ -205,23 +214,19 @@ pub async fn commission_at_address<C: Crypto>(
 
 /// Hand a device its network credentials over the existing PASE session.
 ///
-/// `Exchange::initiate_pase` reuses the PASE session the commissioner already
-/// established with this peer — reuse is keyed by peer address — so each step
-/// here is another exchange on that session rather than a second SPAKE2+
-/// handshake. Each client view consumes its exchange, which is why there are
-/// three of them: one IM transaction each.
+/// Each client view consumes its exchange, which is why there are three of
+/// them: one IM transaction each.
 async fn provision_network<C: Crypto>(
     matter: &Matter<'_>,
     crypto: &C,
-    peer_addr: Address,
-    passcode: u32,
+    pase_session_id: u32,
     credentials: &NetworkCredentials,
 ) -> Result<(), ApiError> {
     // Which command the device accepts is a property of the device, not of
     // what happens to be stored here, so ask rather than assume. Getting it
     // wrong produces an obscure failure several steps later.
     let features = {
-        let exchange = pase_exchange(matter, crypto, peer_addr, passcode).await?;
+        let exchange = pase_exchange(matter, crypto, pase_session_id)?;
         let raw = exchange
             .network_commissioning()
             .feature_map_read(ROOT_ENDPOINT_ID)
@@ -238,7 +243,7 @@ async fn provision_network<C: Crypto>(
     // The device decides, not the store: a controller may hold both kinds.
     if features.contains(Feature::WI_FI_NETWORK_INTERFACE) {
         if let Some(wifi) = &credentials.wifi {
-            let exchange = pase_exchange(matter, crypto, peer_addr, passcode).await?;
+            let exchange = pase_exchange(matter, crypto, pase_session_id)?;
             let handle = exchange
                 .network_commissioning()
                 .add_or_update_wi_fi_network(ROOT_ENDPOINT_ID, |req| {
@@ -263,14 +268,13 @@ async fn provision_network<C: Crypto>(
             )?;
             let _ = handle.complete().await;
 
-            return connect_network(matter, crypto, peer_addr, passcode, wifi.ssid.as_bytes())
-                .await;
+            return connect_network(matter, crypto, pase_session_id, wifi.ssid.as_bytes()).await;
         }
     }
 
     if features.contains(Feature::THREAD_NETWORK_INTERFACE) {
         if let Some(thread) = &credentials.thread {
-            let exchange = pase_exchange(matter, crypto, peer_addr, passcode).await?;
+            let exchange = pase_exchange(matter, crypto, pase_session_id)?;
             let handle = exchange
                 .network_commissioning()
                 .add_or_update_thread_network(ROOT_ENDPOINT_ID, |req| {
@@ -294,7 +298,7 @@ async fn provision_network<C: Crypto>(
             )?;
             let _ = handle.complete().await;
 
-            return connect_network(matter, crypto, peer_addr, passcode, &thread.ext_pan_id).await;
+            return connect_network(matter, crypto, pase_session_id, &thread.ext_pan_id).await;
         }
     }
 
@@ -328,11 +332,10 @@ async fn provision_network<C: Crypto>(
 async fn connect_network<C: Crypto>(
     matter: &Matter<'_>,
     crypto: &C,
-    peer_addr: Address,
-    passcode: u32,
+    pase_session_id: u32,
     network_id: &[u8],
 ) -> Result<(), ApiError> {
-    let exchange = pase_exchange(matter, crypto, peer_addr, passcode).await?;
+    let exchange = pase_exchange(matter, crypto, pase_session_id)?;
     let handle = exchange
         .network_commissioning()
         .connect_network(ROOT_ENDPOINT_ID, |req| {
@@ -356,20 +359,17 @@ async fn connect_network<C: Crypto>(
     Ok(())
 }
 
-async fn pase_exchange<'a, C: Crypto>(
+fn pase_exchange<'a, C: Crypto>(
     matter: &'a Matter<'a>,
     crypto: &C,
-    peer_addr: Address,
-    passcode: u32,
+    pase_session_id: u32,
 ) -> Result<Exchange<'a>, ApiError> {
-    Exchange::initiate_pase(matter, crypto, peer_addr, passcode)
-        .await
-        .map_err(|e| {
-            ApiError::commission_failed(format!(
-                "Could not open an exchange on the PASE session: {:?}",
-                e.code()
-            ))
-        })
+    Exchange::initiate_for_session(matter.transport(), crypto, pase_session_id).map_err(|e| {
+        ApiError::commission_failed(format!(
+            "Could not open an exchange on the PASE session: {:?}",
+            e.code()
+        ))
+    })
 }
 
 /// Turn a `NetworkCommissioningStatus` into something an operator can act on.

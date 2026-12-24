@@ -36,10 +36,11 @@ use rs_matter::transport::network::mdns::builtin::{
     build_browse_query, build_resolve_query, parse_into_answer, Host, RespondMode,
 };
 use rs_matter::transport::network::mdns::{
-    CommissionableFilter, MDNS_IPV4_BROADCAST_ADDR, MDNS_IPV6_BROADCAST_ADDR, MDNS_PORT,
-    MDNS_SOCKET_DEFAULT_BIND_ADDR,
+    CommissionableFilter, MdnsBrowseQuery, MDNS_IPV4_BROADCAST_ADDR, MDNS_IPV6_BROADCAST_ADDR,
+    MDNS_PORT, MDNS_SOCKET_DEFAULT_BIND_ADDR,
 };
 use rs_matter::transport::network::{MatterLocalService, MatterRemoteService};
+use rs_matter::transport::MdnsResponder;
 use rs_matter::Matter;
 
 use crate::net::{self, MdnsInterface};
@@ -154,8 +155,9 @@ pub async fn run(matter: &Matter<'_>, setup: &MdnsSetup) {
 
     let mut broadcast = core::pin::pin!(broadcast_loop(matter, interfaces, hostname));
     let mut respond = core::pin::pin!(respond_loop(matter, interfaces, hostname));
-    let mut resolve = core::pin::pin!(resolve_loop(matter, interfaces));
-    let mut browse = core::pin::pin!(browse_loop(matter, interfaces));
+    let responder = matter.transport().mdns_responder();
+    let mut resolve = core::pin::pin!(resolve_loop(&responder, interfaces));
+    let mut browse = core::pin::pin!(browse_loop(&responder, interfaces));
 
     let result = match select4(&mut broadcast, &mut respond, &mut resolve, &mut browse).await {
         Either4::First(result)
@@ -168,20 +170,18 @@ pub async fn run(matter: &Matter<'_>, setup: &MdnsSetup) {
     }
 }
 
-/// Advertise the controller's services, re-broadcasting on change or every 30s,
-/// on every interface.
+/// Advertise the controller's services on every interface: at startup and when
+/// they change, twice, a second apart (RFC 6762 §8.3). Not periodically, which
+/// would keep waking sleeping devices.
 async fn broadcast_loop(
     matter: &Matter<'_>,
     interfaces: &[Interface],
     hostname: &str,
 ) -> Result<(), Error> {
     let mut services_cur: Vec<MatterLocalService> = Vec::new();
+    let mut repeat = true;
 
     loop {
-        let mut notification = core::pin::pin!(matter.transport().wait_mdns());
-        let mut timeout = core::pin::pin!(Timer::after(Duration::from_secs(30)));
-        embassy_futures::select::select(&mut notification, &mut timeout).await;
-
         let mut services_new: Vec<MatterLocalService> = Vec::new();
         matter.mdns_services(|service| {
             services_new.push(service);
@@ -204,6 +204,20 @@ async fn broadcast_loop(
         }
 
         services_cur = services_new;
+
+        let changed = async {
+            matter.transport().wait_mdns().await;
+            true
+        };
+        repeat = if repeat {
+            let next = async {
+                Timer::after(Duration::from_secs(1)).await;
+                false
+            };
+            futures_lite::future::or(changed, next).await
+        } else {
+            changed.await
+        };
     }
 }
 
@@ -364,9 +378,12 @@ async fn respond_one(
 }
 
 /// Service an operational-resolve request, querying every interface.
-async fn resolve_loop(matter: &Matter<'_>, interfaces: &[Interface]) -> Result<(), Error> {
+async fn resolve_loop(
+    responder: &MdnsResponder<'_>,
+    interfaces: &[Interface],
+) -> Result<(), Error> {
     loop {
-        let service = matter.transport().wait_mdns_resolve_request().await;
+        let service = responder.wait_resolve_request().await;
         rand_delay().await;
 
         let name = remote_service_name(&service)?;
@@ -379,13 +396,13 @@ async fn resolve_loop(matter: &Matter<'_>, interfaces: &[Interface]) -> Result<(
     }
 }
 
-/// Service a commissionable-browse request, querying every interface.
-async fn browse_loop(matter: &Matter<'_>, interfaces: &[Interface]) -> Result<(), Error> {
+/// Service a browse request, querying every interface.
+async fn browse_loop(responder: &MdnsResponder<'_>, interfaces: &[Interface]) -> Result<(), Error> {
     loop {
-        let filter = matter.transport().wait_mdns_browse_request().await;
+        let query = responder.wait_browse_request().await;
         rand_delay().await;
 
-        let name = browse_name(&filter)?;
+        let name = browse_name(&query)?;
         let mut buf = vec![0u8; 512];
         let len = build_browse_query(&name, &mut buf)?;
 
@@ -412,15 +429,20 @@ fn remote_service_name(service: &MatterRemoteService) -> Result<Name<Vec<u8>>, E
     parse_name(&name)
 }
 
-/// The browse target: the most-selective subtype under `_matterc._udp`, or the
+/// The browse target: the most-selective subtype under the service type, or the
 /// bare service type for an unfiltered browse.
-fn browse_name(filter: &CommissionableFilter) -> Result<Name<Vec<u8>>, Error> {
-    let name = if let Some(subtype) = browse_subtype(filter) {
-        format!("{subtype}._sub._matterc._udp.local")
-    } else {
-        "_matterc._udp.local".to_string()
+fn browse_name(query: &MdnsBrowseQuery) -> Result<Name<Vec<u8>>, Error> {
+    let subtype = match query {
+        MdnsBrowseQuery::Commissionable(filter) => browse_subtype(filter),
+        MdnsBrowseQuery::Operational {
+            compressed_fabric_id,
+        } => compressed_fabric_id.map(|id| format!("_I{id:016X}")),
     };
-    parse_name(&name)
+    let service = query.base_service_type();
+    parse_name(&match subtype {
+        Some(subtype) => format!("{subtype}._sub.{service}.local"),
+        None => format!("{service}.local"),
+    })
 }
 
 /// The single most-selective browse subtype a filter offers, in the priority

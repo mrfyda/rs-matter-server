@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use rs_matter::acl::{AclEntry, AuthMode, Target};
 use rs_matter::dm::clusters::ota_prov::{
-    OtaImageMeta, OtaImages, OtaImagesRegistry, OtaQueryOutcome,
+    OtaImageMeta, OtaImages, OtaImagesRegistry, OtaQueryOutcome, OtaRequestorId,
 };
 use rs_matter::dm::Privilege;
 use rs_matter::error::{Error, ErrorCode};
@@ -140,6 +140,7 @@ impl ImageStore {
 impl OtaImagesRegistry for ImageStore {
     async fn query<'b>(
         &self,
+        _requestor: OtaRequestorId,
         vendor_id: u16,
         product_id: u16,
         current_version: u32,
@@ -153,14 +154,11 @@ impl OtaImagesRegistry for ImageStore {
         else {
             return OtaQueryOutcome::NotAvailable;
         };
-        let size = self
-            .context
-            .ota
-            .image_size(vendor_id, product_id, image.software_version);
-
         let name = designator(vendor_id, product_id, image.software_version);
         let name = name.as_bytes();
-        if designator_buf.len() < name.len() + UPDATE_TOKEN_LEN {
+        let version = image.software_version_string.as_bytes();
+        let len = name.len() + UPDATE_TOKEN_LEN + version.len();
+        if designator_buf.len() < len {
             log::warn!(
                 "No room to name the image offered to {}/{}",
                 vendor_id,
@@ -169,20 +167,22 @@ impl OtaImagesRegistry for ImageStore {
             return OtaQueryOutcome::NotAvailable;
         }
 
-        // The designator and the token share the caller's buffer because both
-        // borrow from it for as long as the answer lives.
+        // These share the caller's buffer because they borrow from it for as long
+        // as the answer lives.
         designator_buf[..name.len()].copy_from_slice(name);
         designator_buf[name.len()..name.len() + UPDATE_TOKEN_LEN]
             .copy_from_slice(&image.software_version.to_be_bytes());
-        let written: &'b [u8] = &designator_buf[..name.len() + UPDATE_TOKEN_LEN];
-        let (name, update_token) = written.split_at(name.len());
+        designator_buf[name.len() + UPDATE_TOKEN_LEN..len].copy_from_slice(version);
+        let written: &'b [u8] = &designator_buf[..len];
+        let (name, rest) = written.split_at(name.len());
+        let (update_token, version_str) = rest.split_at(UPDATE_TOKEN_LEN);
 
         OtaQueryOutcome::Available(OtaImageMeta {
             version: image.software_version as u32,
-            // Written from a `String` above, so it is valid UTF-8.
+            // Both are written from a `String` above, so they are valid UTF-8.
+            version_str: std::str::from_utf8(version_str).unwrap_or_default(),
             file_designator: std::str::from_utf8(name).unwrap_or_default(),
             update_token,
-            size,
             // Consent is the client's business: a user asked for this update
             // through `update_node` before the device was ever told about it.
             user_consent_needed: false,

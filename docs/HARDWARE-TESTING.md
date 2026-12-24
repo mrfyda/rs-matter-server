@@ -117,9 +117,8 @@ case and separators, so `credentialType` resolves too.
 
 ### Discovery answers over IPv6
 
-Rig: any device; `all-clusters-app` on the same host is enough. Every
-hardware run so far predates the browser asking over IPv6, so every address
-it has ever reported was an IPv4 one.
+Rig: any device. rs-matter's example light already answers with its IPv6
+addresses; a real device has only ever been seen with its IPv4 one.
 
 ```bash
 tools/ws.py discover

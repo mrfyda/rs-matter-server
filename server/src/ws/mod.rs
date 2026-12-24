@@ -26,8 +26,9 @@ use rs_matter::dm::devices::test::DAC_PRIVKEY;
 use rs_matter::transport::network::btp::Btp;
 #[cfg(target_os = "macos")]
 use rs_matter::transport::network::mdns::astro::AstroMdns;
-use rs_matter::transport::network::tcp::TcpNetwork;
+use rs_matter::transport::network::tcp::{TcpCapability, TcpConfig, TcpNetwork, TcpNetworkBuffers};
 use rs_matter::transport::network::{Address, ChainedNetwork};
+use rs_matter::transport::MAX_RX_BUF_SIZE;
 
 use crate::api::{RuntimeInfo, ServerContext};
 use crate::matter::actor::{self, ActorContext};
@@ -83,10 +84,16 @@ pub async fn run(
     // The same port over TCP, which is what the operational record advertises
     // and what a peer uses for a payload MRP cannot carry: a camera's SDP
     // offer is several kilobytes against MRP's roughly one.
-    let matter_tcp = MatterTcp::new(
+    let tcp_listener =
         Async::<TcpListener>::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, matter_port, 0, 0))
-            .with_context(|| format!("binding the Matter port {} for TCP", matter_port))?,
-    );
+            .with_context(|| format!("binding the Matter port {} for TCP", matter_port))?;
+    let tcp_buffers = Box::new(TcpNetworkBuffers::new());
+    let matter_tcp = MatterTcp::new(tcp_listener, &tcp_buffers, &TcpConfig::new())
+        .map_err(|error| anyhow::anyhow!("setting up TCP: {:?}", error.code()))?;
+    // Advertised in mDNS, which is how a peer knows it may use TCP.
+    matter
+        .transport()
+        .set_tcp_capability(TcpCapability::ClientAndServer(MAX_RX_BUF_SIZE as u32));
     let crypto = default_crypto(UnwrapErr(getrandom::SysRng), DAC_PRIVKEY);
 
     let (handle, requests) = actor::channel();
@@ -163,8 +170,11 @@ pub async fn run(
     let network = futures_lite::future::or(
         run_transport(&matter, &crypto, &matter_socket, &matter_tcp, &ble),
         futures_lite::future::or(
-            run_mdns(&matter, &mdns),
-            responder::run(&matter, &crypto, responder_storage, context.clone()),
+            run_tcp(&matter_tcp),
+            futures_lite::future::or(
+                run_mdns(&matter, &mdns),
+                responder::run(&matter, &crypto, responder_storage, context.clone()),
+            ),
         ),
     );
     let work = futures_lite::future::or(
@@ -187,6 +197,13 @@ pub async fn run(
     Ok(())
 }
 
+/// Accept and open the TCP connections `run_transport` sends and receives over.
+async fn run_tcp(tcp: &MatterTcp<'_>) {
+    if let Err(error) = tcp.run().await {
+        log::error!("Matter over TCP stopped: {:?}", error);
+    }
+}
+
 /// Run the Matter transport with BTP and TCP chained in next to UDP.
 ///
 /// Chaining is what keeps everything above the transport transport-agnostic: a
@@ -200,7 +217,7 @@ async fn run_transport<C: Crypto>(
     matter: &rs_matter::Matter<'_>,
     crypto: &C,
     socket: &Async<UdpSocket>,
-    tcp: &MatterTcp,
+    tcp: &MatterTcp<'_>,
     ble: &BleSetup,
 ) {
     // Two chains rather than one: `run` takes send and receive separately, and
@@ -226,7 +243,7 @@ async fn run_transport<C: Crypto>(
     matter: &rs_matter::Matter<'_>,
     crypto: &C,
     socket: &Async<UdpSocket>,
-    tcp: &MatterTcp,
+    tcp: &MatterTcp<'_>,
     _ble: &BleSetup,
 ) {
     let send = ChainedNetwork::new(Address::is_tcp, tcp, socket);
@@ -242,7 +259,7 @@ async fn run_transport<C: Crypto>(
 /// A stream is opened per peer that needs one, and only for a payload too
 /// large for MRP — a camera's SDP, in practice. Four is more cameras than a
 /// home has and still a bounded amount of buffer.
-type MatterTcp = TcpNetwork<4>;
+type MatterTcp<'a> = TcpNetwork<'a, Async<TcpListener>>;
 
 /// What the Bluetooth transport needs before the run loop starts.
 ///

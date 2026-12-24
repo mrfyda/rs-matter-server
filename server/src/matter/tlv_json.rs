@@ -22,7 +22,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value};
 
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::tlv::{TLVElement, TLVTag, TLVValue, TLVWrite};
+use rs_matter::tlv::{TLVElement, TLVTag, TLVValue, TLVWrite, TlvError};
 
 use crate::protocol::error::ApiError;
 
@@ -151,7 +151,7 @@ pub enum TlvNode {
 }
 
 impl TlvNode {
-    pub fn write<W: TLVWrite>(&self, w: &mut W, tag: &TLVTag) -> Result<(), Error> {
+    pub fn write<W: TLVWrite>(&self, w: &mut W, tag: &TLVTag) -> Result<(), TlvError> {
         match self {
             Self::Null => w.null(tag),
             Self::Bool(value) => w.bool(tag, *value),
