@@ -5,7 +5,6 @@
 //! secrets are write-only: [`CredentialSummaries`] is the only view that leaves
 //! this module, and it carries no passwords or datasets.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -20,6 +19,7 @@ use crate::protocol::model::{
 pub const DEFAULT_CREDENTIAL_ID: &str = "default";
 const RESERVED_CREDENTIAL_IDS: &[&str] = &["default", "delete"];
 pub const DEFAULT_FABRIC_LABEL: &str = "HomeAssistant";
+/// In bytes, which is how rs-matter counts it.
 pub const MAX_FABRIC_LABEL_LEN: usize = 32;
 
 /// Reject a credential id, or canonicalise it to `default`.
@@ -163,8 +163,8 @@ impl ConfigStore {
         self.data.lock().unwrap().fabric_label.clone()
     }
 
-    /// matter.js requires a non-empty 1..=32 character label, so a null or
-    /// blank request falls back to the default rather than clearing it.
+    /// matter.js requires a non-empty label, so a null or blank request falls
+    /// back to the default rather than clearing it.
     pub fn normalize_fabric_label(label: Option<&str>) -> String {
         let trimmed = label.map(str::trim).unwrap_or("");
         let effective = if trimmed.is_empty() {
@@ -172,7 +172,8 @@ impl ConfigStore {
         } else {
             trimmed
         };
-        effective.chars().take(MAX_FABRIC_LABEL_LEN).collect()
+        let end = effective.floor_char_boundary(MAX_FABRIC_LABEL_LEN);
+        effective[..end].trim_end().to_string()
     }
 
     pub fn set_fabric_label(&self, label: &str) -> Result<String> {
@@ -348,19 +349,6 @@ impl ConfigStore {
 
     pub fn thread_credentials_set(&self) -> bool {
         self.data.lock().unwrap().thread_dataset.is_some()
-    }
-
-    /// Every stored dataset, for the Thread diagnostics registry.
-    pub fn all_thread_datasets(&self) -> BTreeMap<String, String> {
-        let data = self.data.lock().unwrap();
-        let mut all = BTreeMap::new();
-        if let Some(dataset) = &data.thread_dataset {
-            all.insert(DEFAULT_CREDENTIAL_ID.to_string(), dataset.clone());
-        }
-        for entry in &data.additional_thread {
-            all.insert(entry.id.clone(), entry.dataset.clone());
-        }
-        all
     }
 
     // -- ICD check-in registrations ----------------------------------------
@@ -608,6 +596,11 @@ mod tests {
         assert_eq!(
             ConfigStore::normalize_fabric_label(Some(&"x".repeat(64))).len(),
             MAX_FABRIC_LABEL_LEN
+        );
+        // Eighteen characters, thirty-four bytes.
+        assert_eq!(
+            ConfigStore::normalize_fabric_label(Some("Наш загородный дом")),
+            "Наш загородный до"
         );
     }
 

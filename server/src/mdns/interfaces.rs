@@ -106,12 +106,14 @@ fn is_bridge_port(name: &str) -> bool {
 }
 
 /// The interfaces the responder advertises on.
+#[cfg(not(target_os = "macos"))]
 pub fn responder_interfaces(names: Option<&[String]>) -> anyhow::Result<Vec<MdnsInterface>> {
     require_ipv6(usable_interfaces(names)?, names)
 }
 
 /// Keep the interfaces with IPv6, which Matter reaches devices over. Every one
 /// the operator named has to be among them.
+#[cfg(any(not(target_os = "macos"), test))]
 fn require_ipv6(
     mut interfaces: Vec<MdnsInterface>,
     names: Option<&[String]>,

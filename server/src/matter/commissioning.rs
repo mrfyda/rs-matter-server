@@ -63,12 +63,6 @@ pub struct ThreadCredentials {
     pub ext_pan_id: Vec<u8>,
 }
 
-impl NetworkCredentials {
-    pub fn is_empty(&self) -> bool {
-        self.wifi.is_none() && self.thread.is_none()
-    }
-}
-
 /// What happens after AddNOC is accepted.
 ///
 /// The two travel together because both answer the same question — how to

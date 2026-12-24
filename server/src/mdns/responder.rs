@@ -43,11 +43,16 @@ use rs_matter::transport::network::{MatterLocalService, MatterRemoteService};
 use rs_matter::transport::MdnsResponder;
 use rs_matter::Matter;
 
-use crate::net::{self, MdnsInterface};
+use crate::mdns::interfaces::{self, MdnsInterface};
+
+/// How often to look for a change in the host's interfaces and addresses.
+const REFRESH: Duration = Duration::from_secs(15);
 
 /// The responder and its per-interface sockets, ready to run.
 pub struct MdnsSetup {
     hostname: String,
+    /// What the host had, whether or not a socket could be bound on it.
+    candidates: Vec<MdnsInterface>,
     interfaces: Vec<Interface>,
 }
 
@@ -74,7 +79,7 @@ impl Interface {
 /// a startup error, as is losing one the operator named. By default the list
 /// takes in whatever the host has, so one that cannot be used is only skipped.
 pub fn prepare(names: Option<&[String]>) -> Result<MdnsSetup> {
-    let candidates = net::responder_interfaces(names).map_err(|error| {
+    let candidates = interfaces::responder_interfaces(names).map_err(|error| {
         anyhow::anyhow!(
             "Cannot start mDNS: {error}. Matter finds and reaches devices over mDNS on an \
              IPv6-capable interface, so the server cannot run without one. In a container this \
@@ -83,7 +88,7 @@ pub fn prepare(names: Option<&[String]>) -> Result<MdnsSetup> {
     })?;
 
     let mut interfaces = Vec::with_capacity(candidates.len());
-    for info in candidates {
+    for info in candidates.clone() {
         match bind_socket(&info) {
             Ok(socket) => {
                 log::info!("Using interface {info} for mDNS");
@@ -104,6 +109,7 @@ pub fn prepare(names: Option<&[String]>) -> Result<MdnsSetup> {
 
     Ok(MdnsSetup {
         hostname: std::env::var("HOSTNAME").unwrap_or_else(|_| "rs-matter-server".to_string()),
+        candidates,
         interfaces,
     })
 }
@@ -131,7 +137,7 @@ fn bind_socket(info: &MdnsInterface) -> anyhow::Result<Async<UdpSocket>> {
     }
     socket.bind(&MDNS_SOCKET_DEFAULT_BIND_ADDR.into())?;
 
-    let socket = Async::<UdpSocket>::new_nonblocking(socket.into())?;
+    let socket = Async::<UdpSocket>::new(socket.into())?;
     socket
         .get_ref()
         .join_multicast_v6(&MDNS_IPV6_BROADCAST_ADDR, info.index)?;
@@ -143,11 +149,46 @@ fn bind_socket(info: &MdnsInterface) -> anyhow::Result<Async<UdpSocket>> {
     Ok(socket)
 }
 
+/// Run mDNS until it fails, starting over whenever the host's interfaces or
+/// addresses change: a prefix is renumbered, a cable is plugged in, or the
+/// server started before the host had its routable addresses.
+pub async fn run(matter: &Matter<'_>, mut setup: MdnsSetup, names: Option<&[String]>) {
+    let responder = matter.transport().mdns_responder();
+    loop {
+        let failed = async {
+            serve(matter, &responder, &setup).await;
+            None
+        };
+        let changed = async { Some(wait_for_change(&setup, names).await) };
+        match futures_lite::future::or(failed, changed).await {
+            Some(changed) => setup = changed,
+            None => return,
+        }
+    }
+}
+
+/// Wait until the host's interfaces differ from the ones in use, and prepare
+/// for the new ones. While there are none to use, the old ones stay.
+async fn wait_for_change(setup: &MdnsSetup, names: Option<&[String]>) -> MdnsSetup {
+    loop {
+        Timer::after(REFRESH).await;
+        let same = interfaces::responder_interfaces(names).map(|found| found == setup.candidates);
+        if !matches!(same, Ok(false)) {
+            continue;
+        }
+        log::info!("The host's network interfaces or addresses changed");
+        match prepare(names) {
+            Ok(setup) => return setup,
+            Err(error) => log::warn!("{error}"),
+        }
+    }
+}
+
 /// Run the responder, querier, and browser until one of them ends.
 ///
 /// All four loops are long-lived; any of them returning ends mDNS and, with it,
 /// the server — which is what should happen if the radio stops.
-pub async fn run(matter: &Matter<'_>, setup: &MdnsSetup) {
+async fn serve(matter: &Matter<'_>, responder: &MdnsResponder<'_>, setup: &MdnsSetup) {
     use embassy_futures::select::{select4, Either4};
 
     let interfaces = &setup.interfaces;
@@ -155,9 +196,8 @@ pub async fn run(matter: &Matter<'_>, setup: &MdnsSetup) {
 
     let mut broadcast = core::pin::pin!(broadcast_loop(matter, interfaces, hostname));
     let mut respond = core::pin::pin!(respond_loop(matter, interfaces, hostname));
-    let responder = matter.transport().mdns_responder();
-    let mut resolve = core::pin::pin!(resolve_loop(&responder, interfaces));
-    let mut browse = core::pin::pin!(browse_loop(&responder, interfaces));
+    let mut resolve = core::pin::pin!(resolve_loop(responder, interfaces));
+    let mut browse = core::pin::pin!(browse_loop(responder, interfaces));
 
     let result = match select4(&mut broadcast, &mut respond, &mut resolve, &mut browse).await {
         Either4::First(result)

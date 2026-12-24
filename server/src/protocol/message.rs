@@ -5,7 +5,7 @@
 //! applies. Keeping that split here is what makes the command handlers
 //! testable without a socket.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::error::{ApiError, ApiResult};
 
@@ -42,7 +42,11 @@ impl Request {
 /// Render a handler result into the wire envelope.
 pub fn response_envelope(message_id: &Value, result: ApiResult) -> Value {
     match result {
-        Ok(result) => json!({ "message_id": message_id, "result": result }),
+        // Not `json!`, which would copy the result: it can be every node.
+        Ok(result) => Value::Object(Map::from_iter([
+            ("message_id".to_string(), message_id.clone()),
+            ("result".to_string(), result),
+        ])),
         Err(error) => json!({
             "message_id": message_id,
             "error_code": error.code.as_i64(),

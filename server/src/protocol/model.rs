@@ -561,12 +561,6 @@ pub struct ThreadCredentialSummary {
 /// `ping_node` reports reachability per resolved address.
 pub type NodePingResult = BTreeMap<String, bool>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LogLevelResponse {
-    pub console_loglevel: String,
-    pub file_loglevel: Option<String>,
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NetworkTopology {
     pub collected_at: i64,

@@ -9,7 +9,9 @@ use crate::protocol::model::{ServerInfo, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VE
 use crate::storage::config::ConfigStore;
 use crate::storage::thread_dataset;
 
-use super::{CallContext, ServerContext};
+use crate::state::ServerContext;
+
+use super::CallContext;
 
 /// Log levels the protocol reports, plus the matter.js aliases it accepts.
 const LOG_LEVELS: &[(&str, &str)] = &[

@@ -7,7 +7,7 @@
 //! receives them.
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::model::{MatterNodeData, MatterNodeEvent, NetworkTopology, ServerInfo};
 
@@ -29,14 +29,25 @@ pub enum EventClass {
 pub struct Event {
     pub class: EventClass,
     pub payload: Value,
+    text: String,
 }
 
 impl Event {
     fn new(class: EventClass, name: &str, data: Value) -> Self {
+        let payload = Value::Object(Map::from_iter([
+            ("event".to_string(), Value::from(name)),
+            ("data".to_string(), data),
+        ]));
         Self {
             class,
-            payload: json!({ "event": name, "data": data }),
+            text: payload.to_string(),
+            payload,
         }
+    }
+
+    /// The payload as it goes on the wire, encoded once for every client.
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     fn always(name: &str, data: Value) -> Self {

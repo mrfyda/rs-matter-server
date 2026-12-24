@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::matter::mdns_browser::{self, ServiceInstance};
+use crate::mdns::browser::{self, ServiceInstance};
 use crate::protocol::error::ApiResult;
 use crate::protocol::events::Event;
 use crate::protocol::message::Args;
@@ -25,8 +25,11 @@ use crate::protocol::model::{
 };
 use crate::protocol::paths::parse_path;
 
-use super::thread_diagnostics::{ThreadNetwork, FIRST_BATCH_WAIT};
-use super::{CallContext, ServerContext};
+use crate::state::events::EventReceiver;
+use crate::state::thread_diagnostics::{ThreadNetwork, FIRST_BATCH_WAIT};
+use crate::state::ServerContext;
+
+use super::CallContext;
 
 const THREAD_DIAGNOSTICS_CLUSTER: u32 = 53;
 const WIFI_DIAGNOSTICS_CLUSTER: u32 = 54;
@@ -103,7 +106,7 @@ pub async fn get_thread_border_routers(_args: &Args, context: CallContext<'_>) -
         return Ok(json!([]));
     }
 
-    let instances = match mdns_browser::browse(
+    let instances = match browser::browse(
         MESHCOP_SERVICE,
         BROWSE_TIMEOUT,
         context.server.runtime.mdns_interfaces.as_deref(),
@@ -223,7 +226,7 @@ pub async fn get_thread_diagnostics(args: &Args, context: CallContext<'_>) -> Ap
 /// Every Thread network a discovered Border Router claims to be on, with the
 /// Border Routers claiming it.
 async fn thread_networks(interfaces: Option<&[String]>) -> Vec<ThreadNetwork> {
-    let instances = match mdns_browser::browse(MESHCOP_SERVICE, BROWSE_TIMEOUT, interfaces).await {
+    let instances = match browser::browse(MESHCOP_SERVICE, BROWSE_TIMEOUT, interfaces).await {
         Ok(instances) => instances,
         Err(error) => {
             log::warn!("Could not browse for Thread Border Routers: {}", error);
@@ -294,18 +297,25 @@ pub async fn watch_topology(context: Arc<ServerContext>) {
 
 /// The loop itself, over a subscription the caller made — so a test can
 /// subscribe before it publishes anything and not race the watcher.
-async fn watch(context: Arc<ServerContext>, events: async_channel::Receiver<Event>) {
+async fn watch(context: Arc<ServerContext>, mut events: EventReceiver) {
     let mut published: Option<Value> = None;
 
-    while let Ok(event) = events.recv().await {
-        if !matches!(event.name(), "node_added" | "node_updated" | "node_removed") {
-            continue;
+    loop {
+        match events.recv().await {
+            Ok(event) => {
+                if !matches!(event.name(), "node_added" | "node_updated" | "node_removed") {
+                    continue;
+                }
+                // A poll publishes a node event per changed attribute, and an
+                // interview publishes one per endpoint. Draining what is already
+                // queued collapses that burst into a single rebuild — nothing is
+                // lost, because the rebuild reads the store rather than the events.
+                while events.try_recv().is_ok() {}
+            }
+            // The bus drops a subscriber that falls behind, and what it missed
+            // may have been a node.
+            Err(_) => events = context.events.subscribe(),
         }
-        // A poll publishes a node event per changed attribute, and an
-        // interview publishes one per endpoint. Draining what is already
-        // queued collapses that burst into a single rebuild — nothing is lost,
-        // because the rebuild reads the store rather than the events.
-        while events.try_recv().is_ok() {}
 
         let topology = build_topology(&context.nodes.all());
         let shape = topology_shape(&topology);
@@ -385,7 +395,7 @@ pub fn build_topology(nodes: &[MatterNodeData]) -> NetworkTopology {
     // index that first.
     let mut by_ext_address: Vec<(String, String)> = Vec::new();
     for node in nodes {
-        if let Some(ext) = thread_string(node, thread_attr::EXT_ADDRESS) {
+        if let Some(ext) = thread_attribute(node, thread_attr::EXT_ADDRESS).and_then(ext_address) {
             by_ext_address.push((ext, node.node_id.to_string()));
         }
     }
@@ -419,7 +429,7 @@ pub fn build_topology(nodes: &[MatterNodeData]) -> NetworkTopology {
             },
             available: Some(node.available),
             is_bridge: Some(node.is_bridge),
-            ext_address: thread_string(node, thread_attr::EXT_ADDRESS),
+            ext_address: thread_attribute(node, thread_attr::EXT_ADDRESS).and_then(ext_address),
             rloc16: thread_attribute(node, thread_attr::RLOC16)
                 .and_then(Value::as_u64)
                 .map(|value| value as u16),
@@ -493,8 +503,7 @@ pub fn build_topology(nodes: &[MatterNodeData]) -> NetworkTopology {
         for neighbour in neighbours {
             let Some(ext_address) = neighbour
                 .get(neighbor_tags::EXT_ADDRESS)
-                .and_then(Value::as_str)
-                .and_then(decode_ext_address)
+                .and_then(ext_address)
             else {
                 continue;
             };
@@ -544,11 +553,7 @@ pub fn build_topology(nodes: &[MatterNodeData]) -> NetworkTopology {
             .cloned()
             .unwrap_or_default();
         for route in routes {
-            let Some(ext_address) = route
-                .get(route_tags::EXT_ADDRESS)
-                .and_then(Value::as_str)
-                .and_then(decode_ext_address)
-            else {
+            let Some(ext_address) = route.get(route_tags::EXT_ADDRESS).and_then(ext_address) else {
                 continue;
             };
             let target =
@@ -720,21 +725,9 @@ fn wifi_attribute(node: &MatterNodeData, attribute: u32) -> Option<&Value> {
         .get(&format!("0/{}/{}", WIFI_DIAGNOSTICS_CLUSTER, attribute))
 }
 
-/// Extended addresses are octet strings, which arrive base64-encoded.
-fn thread_string(node: &MatterNodeData, attribute: u32) -> Option<String> {
-    thread_attribute(node, attribute)
-        .and_then(Value::as_str)
-        .and_then(decode_ext_address)
-}
-
-fn decode_ext_address(encoded: &str) -> Option<String> {
-    use base64::engine::general_purpose::STANDARD as BASE64;
-    use base64::Engine as _;
-    let bytes = BASE64.decode(encoded).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(bytes.iter().map(|byte| format!("{:02X}", byte)).collect())
+/// An extended address, which Matter carries as an integer.
+fn ext_address(value: &Value) -> Option<String> {
+    value.as_u64().map(|address| format!("{:016X}", address))
 }
 
 /// BSSIDs are 6-byte octet strings rendered as `AA:BB:CC:DD:EE:FF`.
@@ -773,7 +766,8 @@ mod tests {
             .insert("0/53/2".into(), json!("MyThreadNet"));
         node.attributes
             .insert("0/53/4".into(), json!(0x1122334455667788u64));
-        node.attributes.insert("0/53/63".into(), json!(base64(ext)));
+        node.attributes
+            .insert("0/53/63".into(), json!(u64::from_be_bytes(*ext)));
         node
     }
 
@@ -842,13 +836,43 @@ mod tests {
     }
 
     #[test]
+    fn a_watcher_that_fell_behind_carries_on() {
+        let context = Arc::new(test_context());
+        let watched = context.events.subscribe();
+        while context.events.subscriber_count() > 0 {
+            context.events.publish(Event::node_removed(9));
+        }
+        let seen = context.events.subscribe();
+
+        let driver = async {
+            for id in [1, 2] {
+                let node = thread_node(id, &[id as u8; 8], 6);
+                context
+                    .nodes
+                    .upsert(crate::storage::StoredNode::new(node.clone()));
+                context.events.publish(Event::node_added(&node));
+                while seen.recv().await.unwrap().name() != "network_topology_updated" {}
+            }
+        };
+        let timeout = async {
+            async_io::Timer::after(std::time::Duration::from_secs(5)).await;
+            panic!("the graph was not published");
+        };
+        let watcher = watch(context.clone(), watched);
+        block_on(futures_lite::future::or(
+            driver,
+            futures_lite::future::or(watcher, timeout),
+        ));
+    }
+
+    #[test]
     fn a_thread_mesh_becomes_nodes_and_edges() {
         let leader_ext = [0xAA; 8];
         let router_ext = [0xBB; 8];
         let mut leader = thread_node(1, &leader_ext, 6);
         leader.attributes.insert(
             "0/53/7".into(),
-            json!([{ "0": base64(&router_ext), "2": 4096, "5": 3, "6": -45 }]),
+            json!([{ "0": u64::from_be_bytes(router_ext), "2": 4096, "5": 3, "6": -45 }]),
         );
         let router = thread_node(2, &router_ext, 5);
 
@@ -879,7 +903,7 @@ mod tests {
         let mut node = thread_node(1, &[0xAA; 8], 6);
         node.attributes.insert(
             "0/53/7".into(),
-            json!([{ "0": base64(&[0xCC; 8]), "5": 1 }]),
+            json!([{ "0": u64::from_be_bytes([0xCC; 8]), "5": 1 }]),
         );
         let topology = build_topology(&[node]);
         assert_eq!(topology.nodes.len(), 2);
@@ -894,11 +918,15 @@ mod tests {
         let a_ext = [0xAA; 8];
         let b_ext = [0xBB; 8];
         let mut a = thread_node(1, &a_ext, 6);
-        a.attributes
-            .insert("0/53/7".into(), json!([{ "0": base64(&b_ext), "5": 2 }]));
+        a.attributes.insert(
+            "0/53/7".into(),
+            json!([{ "0": u64::from_be_bytes(b_ext), "5": 2 }]),
+        );
         let mut b = thread_node(2, &b_ext, 5);
-        b.attributes
-            .insert("0/53/7".into(), json!([{ "0": base64(&a_ext), "5": 3 }]));
+        b.attributes.insert(
+            "0/53/7".into(),
+            json!([{ "0": u64::from_be_bytes(a_ext), "5": 3 }]),
+        );
 
         let topology = build_topology(&[a, b]);
         assert_eq!(topology.connections.len(), 1);

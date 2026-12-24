@@ -23,15 +23,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::matter::mdns_browser::ServiceInstance;
-use crate::matter::otbr_rest::{self, Capability, Client};
+use crate::clients::otbr_rest::{self, Capability, Client};
+use crate::mdns::browser::ServiceInstance;
 use crate::protocol::events::Event;
 use crate::protocol::model::{
     ThreadDiagnosticsBatch, ThreadDiagnosticsNode, ThreadDiagnosticsPartial,
     ThreadDiagnosticsSource,
 };
 
-use super::EventBus;
+use super::events::EventBus;
 
 /// How long a complete batch is reused. The reference's own hour: a mesh does
 /// not change shape often, and collecting is slow enough to matter.
@@ -448,7 +448,7 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matter::otbr_rest::mock::MockBorderRouter;
+    use crate::clients::otbr_rest::mock::MockBorderRouter;
     use futures_lite::future::block_on;
     use serde_json::json;
     use std::collections::BTreeMap as Map;
@@ -490,7 +490,7 @@ mod tests {
         })
     }
 
-    fn drain(events: &async_channel::Receiver<Event>) -> Vec<Value> {
+    fn drain(events: &crate::state::events::EventReceiver) -> Vec<Value> {
         let mut out = Vec::new();
         while let Ok(event) = events.try_recv() {
             out.push(event.payload["data"].clone());

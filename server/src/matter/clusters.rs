@@ -19,15 +19,8 @@ const REGISTRY_JSON: &str = include_str!("clusters.json");
 
 #[derive(Debug, Deserialize)]
 struct RawCluster {
-    name: String,
-    #[allow(dead_code)]
-    revision: u32,
     #[serde(default)]
     commands: BTreeMap<String, RawCommand>,
-    #[serde(default)]
-    attributes: BTreeMap<String, u32>,
-    #[serde(default)]
-    events: BTreeMap<String, u32>,
     /// Struct definitions the commands above refer to by name.
     #[serde(default)]
     structs: BTreeMap<String, RawStruct>,
@@ -63,11 +56,7 @@ struct RawStruct {
 
 #[derive(Debug)]
 pub struct ClusterMeta {
-    pub id: u32,
-    pub name: String,
     commands: Vec<CommandMeta>,
-    attributes: Vec<(String, u32)>,
-    events: Vec<(String, u32)>,
     epoch: BTreeMap<u32, EpochUnit>,
     attr_kinds: BTreeMap<u32, FieldKind>,
 }
@@ -261,21 +250,6 @@ impl ClusterMeta {
         self.commands.iter().find(|command| command.id == id)
     }
 
-    pub fn attribute_id(&self, name: &str) -> Option<u32> {
-        let wanted = normalize(name);
-        self.attributes
-            .iter()
-            .find(|(attribute, _)| normalize(attribute) == wanted)
-            .map(|(_, id)| *id)
-    }
-
-    pub fn attribute_name(&self, id: u32) -> Option<&str> {
-        self.attributes
-            .iter()
-            .find(|(_, attribute_id)| *attribute_id == id)
-            .map(|(name, _)| name.as_str())
-    }
-
     /// The epoch unit an attribute is typed with, if any.
     pub fn attribute_epoch(&self, id: u32) -> Option<EpochUnit> {
         self.epoch.get(&id).copied()
@@ -284,13 +258,6 @@ impl ClusterMeta {
     /// The kind of value a write to an attribute carries, if it is writable.
     pub fn attribute_kind(&self, id: u32) -> Option<&FieldKind> {
         self.attr_kinds.get(&id)
-    }
-
-    pub fn event_name(&self, id: u32) -> Option<&str> {
-        self.events
-            .iter()
-            .find(|(_, event_id)| *event_id == id)
-            .map(|(name, _)| name.as_str())
     }
 }
 
@@ -302,10 +269,6 @@ impl CommandMeta {
             .iter()
             .find(|(name, _)| normalize(name) == wanted)
             .map(|(_, tag)| *tag)
-    }
-
-    pub fn has_response_fields(&self) -> bool {
-        !self.response_fields.is_empty()
     }
 
     pub fn request_kind(&self, tag: u32) -> &FieldKind {
@@ -365,11 +328,7 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                 Some((
                     cluster_id,
                     ClusterMeta {
-                        id: cluster_id,
-                        name: cluster.name,
                         commands,
-                        attributes: cluster.attributes.into_iter().collect(),
-                        events: cluster.events.into_iter().collect(),
                         epoch: cluster
                             .epoch
                             .into_iter()
@@ -403,23 +362,18 @@ pub fn cluster(cluster_id: u32) -> Option<&'static ClusterMeta> {
     registry().get(&cluster_id)
 }
 
-pub fn cluster_count() -> usize {
-    registry().len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn registry_loads_every_cluster() {
-        assert!(cluster_count() > 100, "got {}", cluster_count());
+        assert!(registry().len() > 100, "got {}", registry().len());
     }
 
     #[test]
     fn resolves_on_off_commands_by_wire_name() {
         let on_off = cluster(6).unwrap();
-        assert_eq!(on_off.name, "OnOff");
         assert_eq!(on_off.command("on").unwrap().id, 1);
         assert_eq!(on_off.command("off").unwrap().id, 0);
         assert_eq!(on_off.command("toggle").unwrap().id, 2);
@@ -442,7 +396,6 @@ mod tests {
     fn response_fields_are_indexed_by_tag() {
         let general_commissioning = cluster(48).unwrap();
         let command = general_commissioning.command("armFailSafe").unwrap();
-        assert!(command.has_response_fields());
         assert_eq!(command.response_fields.get(&0).unwrap(), "errorCode");
         assert_eq!(command.response_fields.get(&1).unwrap(), "debugText");
     }
@@ -517,12 +470,12 @@ mod tests {
     #[test]
     fn epoch_typed_attributes_are_labelled_with_their_unit() {
         let time_sync = cluster(56).unwrap();
-        let utc_time = time_sync.attribute_id("UTCTime").unwrap();
-        assert_eq!(time_sync.attribute_epoch(utc_time), Some(EpochUnit::Micros));
+        // UTCTime.
+        assert_eq!(time_sync.attribute_epoch(0), Some(EpochUnit::Micros));
 
         let evse = cluster(153).unwrap();
-        let next_start = evse.attribute_id("NextChargeStartTime").unwrap();
-        assert_eq!(evse.attribute_epoch(next_start), Some(EpochUnit::Seconds));
+        // NextChargeStartTime.
+        assert_eq!(evse.attribute_epoch(35), Some(EpochUnit::Seconds));
 
         // An ordinary integer attribute is not an epoch, and neither is an
         // attribute id that belongs to a different cluster.
@@ -535,13 +488,6 @@ mod tests {
         // 1970-01-01 to 2000-01-01 is 30 years with 7 leap days.
         assert_eq!(EpochUnit::Seconds.unix_offset(), 946_684_800);
         assert_eq!(EpochUnit::Micros.unix_offset(), 946_684_800_000_000);
-    }
-
-    #[test]
-    fn attributes_resolve_in_both_directions() {
-        let basic = cluster(40).unwrap();
-        assert_eq!(basic.attribute_id("VendorName"), Some(1));
-        assert_eq!(basic.attribute_name(5), Some("NodeLabel"));
     }
 
     #[test]

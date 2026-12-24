@@ -4,50 +4,65 @@ How the server is put together, and why. For what it implements against the
 matterjs-server contract, see [PARITY.md](../PARITY.md).
 
 ```
-WebSocket / HTTP client
+WebSocket / HTTP client                     a Matter device
+        |                                          |
+   ws            connections, OTA upload     responder    the exchanges a
+        |                                          |      device opens
+   api           one module per area               |
+        |                                          |
+        +------------- updates, state -------------+
+        |                      |
+   matter::actor           storage
+   the only way to         what survives
+   reach a device          a restart
         |
-   ws::connection      per-connection lifecycle, event gating, OTA upload
-        |
-   protocol            envelopes, wire models, events, attribute paths
-        |
-   api::*              one module per area of the protocol
-        |         \
-   matter::actor   storage      the only path to Matter; persistent state
-        |
-   rs-matter           transport, mDNS, commissioner, TLV
-        |
-   matter::responder   the other direction: the exchanges a device opens
+   rs-matter     transport, commissioner, TLV
         |
    a Matter device
 ```
 
 ## Modules
 
-- `server/src/protocol/` — the wire contract: envelopes, models, events, paths.
-  No Matter or transport types appear here, which is what lets the command
-  handlers be tested without a radio.
+A module only uses the ones below it in this list, and `protocol` uses none.
+
+- `server/src/server.rs` — startup and the run loop that owns the Matter stack:
+  the transport (UDP, TCP and, on Linux, BTP chained together), mDNS, the
+  responder, the actor and the listener, all as one future on one thread
+  because `Matter` is `!Send`. The background loops get a thread each. If any
+  of this ends on its own the process exits with an error, so that whatever
+  supervises it starts it again.
+- `server/src/ws/` — the listener, the WebSocket lifecycle and the HTTP
+  endpoints. A connection has its own thread, on which its requests run beside
+  each other and its events.
 - `server/src/api/` — command handlers, one module per area of the protocol,
   plus the registry and the per-connection call context.
+- `server/src/responder/` — the accept side: the exchanges a *device* opens,
+  answered by rs-matter's own Interaction Model, Secure Channel and BDX handlers
+  over a controller-shaped data model — one endpoint, hosting the OTA Provider
+  cluster a device must reach to be updated and the WebRTC Requestor a camera
+  answers to. Subscription reports and ICD check-ins arrive here too.
+- `server/src/monitor.rs`, `confirm.rs`, `time_sync.rs` — background loops:
+  keeping devices subscribed, or polled where they will not be; checking what a
+  command did; sending devices the time.
+- `server/src/updates.rs` — the one path by which a node's values are stored,
+  saved and announced, whether a report, a poll, an interview, a read or a write
+  brought them.
+- `server/src/state/` — what the server knows while it runs, and what the
+  modules above share: the context, the event bus, subscriptions, firmware
+  images, and Thread diagnostics.
 - `server/src/matter/` — the controller actor, commissioning, the Interaction
-  Model client, the TLV↔JSON codec, the cluster registry, the mDNS browser, the
-  SPAKE2+ verifier, the update-ledger client.
-- `server/src/ws/mod.rs` — listener, connection lifecycle, HTTP endpoints, and
-  the run loop that owns the Matter stack: the transport (UDP, TCP and, on
-  Linux, BTP chained together), mDNS, the responder and the actor, all as one
-  future on one thread because `Matter` is `!Send`.
-- `server/src/matter/responder.rs` — the accept side: the exchanges a *device*
-  opens, answered by rs-matter's own Interaction Model, Secure Channel and BDX
-  handlers over a controller-shaped data model — one endpoint, hosting the OTA
-  Provider cluster a device must reach to be updated. It runs on the Matter
-  thread beside the transport, because that responder is a single future
-  running several handlers concurrently and `Matter` is `!Send`.
-- `server/src/storage/` — nodes, credentials, fabric label, node-id counter.
+  Model client, the TLV↔JSON codec, the cluster registry, the SPAKE2+ verifier.
+- `server/src/clients/`, `server/src/mdns/` — the update ledger, the border
+  routers' REST API, and finding devices and being found.
 - `server/src/migrate/` — reading a matterjs-server storage directory into that
   state: `value` decodes matter.js's tagged JSON, `store` normalises its three
   storage drivers into one context/key map, `model` extracts the fabric,
   nodes and settings, and `mod` writes them. Read-only towards the source.
-- `server/src/monitor.rs` — attribute polling; the single place that changes if
-  rs-matter gains a client-side subscription receiver.
+- `server/src/storage/` — nodes, credentials, fabric label, node-id counter, and
+  the store rs-matter keeps the fabric in.
+- `server/src/protocol/` — the wire contract: envelopes, models, events, paths.
+  No Matter or transport types appear here, which is what lets the command
+  handlers be tested without a radio.
 
 ## Design decisions
 
@@ -63,8 +78,11 @@ cannot be read leaves nothing behind to clean up before retrying.
 
 **One actor owns Matter.** `Matter` is `!Send` — it holds a
 `dyn DeviceAttestation` and its transport state — so it stays on one executor
-thread. Connections reach it only through a channel, which also gives the
-Interaction Model the serialization it wants without a lock.
+thread, and everything else reaches it through a channel. Operations on
+different nodes are interleaved there, so one that waits for a device does not
+hold up the rest. Those on one node take turns, in order: rs-matter refuses more
+than five exchanges with a node, and two at once can arrive swapped.
+Nothing may block that thread: it also carries the transport and mDNS.
 
 **A small op set.** The actor exposes read, write, invoke, and the lifecycle
 operations that need the commissioner. Fabric lists, ACLs, bindings, ICD
@@ -84,8 +102,9 @@ clients index command payloads by exactly those names.
 fabric index the device assigned this controller are persisted but never
 serialized into a `MatterNodeData`.
 
-**Runtime.** async-std, with async-io for timers and sockets. tokio appears
-only in the test harness, for ergonomic async tests.
+**Runtime.** async-io for timers and sockets, a thread per connection, and
+`blocking` for HTTP requests. tokio appears only in the test harness, for
+ergonomic async tests.
 
 ## A known upstream flake
 

@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::matter::tlv_json::TlvNode;
-use crate::protocol::error::{ApiError, ApiResult};
+use crate::protocol::error::{ApiError, ApiResult, ErrorCode};
 use crate::protocol::message::Args;
-use crate::protocol::model::{IcdOperatingMode, IcdStateData};
+use crate::protocol::model::{AttributesData, IcdOperatingMode, IcdStateData};
 use crate::protocol::paths::parse_path;
 
 use super::{require_node, CallContext};
@@ -50,15 +50,33 @@ pub async fn get_icd_state(args: &Args, context: CallContext<'_>) -> ApiResult {
 async fn read_icd_state(node_id: u64, context: CallContext<'_>) -> Result<IcdStateData, ApiError> {
     let paths = vec![parse_path(&format!("0/{}/*", ICD_MANAGEMENT_CLUSTER))?.to_attr_path()];
 
-    // A node with no ICD Management cluster answers with a status rather than
-    // data; that is "not supported", not a failure.
-    let Ok(attributes) = context
+    let attributes = match context
         .server
         .matter
         .read_attributes(node_id, paths, false)
         .await
-    else {
-        return Ok(IcdStateData::unsupported());
+    {
+        Ok(attributes) => attributes,
+        // Asleep, which such a device is most of the time. What it last
+        // reported still stands.
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::NodeNotResolving | ErrorCode::NodeNotReady
+            ) =>
+        {
+            let known = context.server.nodes.get(node_id).map(|n| n.attributes);
+            let known = known.unwrap_or_default();
+            if known.is_empty() {
+                return Err(error);
+            }
+            let cluster = format!("0/{}/", ICD_MANAGEMENT_CLUSTER);
+            let icd = known.into_iter().filter(|(p, _)| p.starts_with(&cluster));
+            icd.collect()
+        }
+        // A node with no ICD Management cluster answers with a status rather
+        // than data; that is "not supported", not a failure.
+        Err(_) => AttributesData::new(),
     };
     if attributes.is_empty() {
         return Ok(IcdStateData::unsupported());
@@ -119,7 +137,7 @@ fn awake(last_check_in: Option<SystemTime>, active_ms: Option<u64>) -> Option<bo
 /// When the device is next due to check in: one idle period after the last
 /// one, in epoch milliseconds.
 fn next_expected_checkin(last_check_in: Option<SystemTime>, idle_secs: Option<u64>) -> Option<u64> {
-    let next = last_check_in? + Duration::from_secs(idle_secs?);
+    let next = last_check_in?.checked_add(Duration::from_secs(idle_secs?))?;
     next.duration_since(UNIX_EPOCH)
         .ok()
         .map(|since| since.as_millis() as u64)
@@ -142,6 +160,12 @@ pub async fn register_icd(args: &Args, context: CallContext<'_>) -> ApiResult {
         }
     }
 
+    register(node_id, context).await?;
+    let state = read_icd_state(node_id, context).await?;
+    Ok(serde_json::to_value(state).unwrap_or(Value::Null))
+}
+
+async fn register(node_id: u64, context: CallContext<'_>) -> Result<(), ApiError> {
     let fabric = context.server.fabric_info().await?;
     let mut key = vec![0u8; ICD_KEY_LEN];
     getrandom_key(&mut key);
@@ -174,45 +198,49 @@ pub async fn register_icd(args: &Args, context: CallContext<'_>) -> ApiResult {
             error
         );
     }
+    Ok(())
+}
 
-    let state = read_icd_state(node_id, context).await?;
-    Ok(serde_json::to_value(state).unwrap_or(Value::Null))
+async fn unregister(node_id: u64, context: CallContext<'_>) -> Result<(), ApiError> {
+    let fabric = context.server.fabric_info().await?;
+    context
+        .server
+        .matter
+        .invoke(
+            node_id,
+            0,
+            ICD_MANAGEMENT_CLUSTER,
+            UNREGISTER_CLIENT_COMMAND,
+            TlvNode::Struct(vec![(0, TlvNode::U64(fabric.node_id))]),
+            None,
+            BTreeMap::new(),
+        )
+        .await?;
+    forget_key(node_id, context);
+    Ok(())
+}
+
+fn forget_key(node_id: u64, context: CallContext<'_>) {
+    if let Err(error) = context.server.config.remove_icd_registration(node_id) {
+        log::warn!("Could not drop node {}'s check-in key: {}", node_id, error);
+    }
 }
 
 /// Drop this controller's registration.
 ///
-/// `force` skips the peer round-trip, for a device that is already gone.
+/// `force` skips the peer round-trip, for a device that is already gone. Until
+/// a device confirms it goes on checking in, so its key is still needed.
 pub async fn unregister_icd(args: &Args, context: CallContext<'_>) -> ApiResult {
     let node_id = require_node(args, context)?;
     let force = args.bool_or("force", false)?;
-    let fabric = context.server.fabric_info().await?;
-
-    // The key stops being useful the moment the device forgets it, and a
-    // forced unregistration means the device is gone; either way, keeping a
-    // secret nobody will ever send is worse than dropping it.
-    if let Err(error) = context.server.config.remove_icd_registration(node_id) {
-        log::warn!("Could not drop node {}'s check-in key: {}", node_id, error);
-    }
-
     if !force {
-        context
-            .server
-            .matter
-            .invoke(
-                node_id,
-                0,
-                ICD_MANAGEMENT_CLUSTER,
-                UNREGISTER_CLIENT_COMMAND,
-                TlvNode::Struct(vec![(0, TlvNode::U64(fabric.node_id))]),
-                None,
-                BTreeMap::new(),
-            )
-            .await?;
+        unregister(node_id, context).await?;
         let state = read_icd_state(node_id, context).await?;
         return Ok(serde_json::to_value(state).unwrap_or(Value::Null));
     }
 
     // Forced: report what is locally known without touching the peer.
+    forget_key(node_id, context);
     let available = context.server.nodes.get(node_id).map(|node| node.available);
     Ok(serde_json::to_value(IcdStateData {
         supported: true,
@@ -226,30 +254,19 @@ pub async fn unregister_icd(args: &Args, context: CallContext<'_>) -> ApiResult 
     .unwrap_or(Value::Null))
 }
 
-/// Drop the registration and reconnect.
+/// Register again, with a new key, and reconnect.
 ///
-/// This is the last resort for a LIT device that has stopped answering: the
-/// registration is removed and a fresh session is attempted, after which a LIT
-/// peer re-registers on its own once subscribed.
+/// This is the last resort for a LIT device that has stopped answering. One
+/// this controller never registered with is only reconnected to.
 pub async fn resync_icd(args: &Args, context: CallContext<'_>) -> ApiResult {
     let node_id = require_node(args, context)?;
-    let fabric = context.server.fabric_info().await?;
-
-    // Both steps are best effort: the point of a resync is that the peer is
-    // already misbehaving.
-    let _ = context
-        .server
-        .matter
-        .invoke(
-            node_id,
-            0,
-            ICD_MANAGEMENT_CLUSTER,
-            UNREGISTER_CLIENT_COMMAND,
-            TlvNode::Struct(vec![(0, TlvNode::U64(fabric.node_id))]),
-            None,
-            BTreeMap::new(),
-        )
-        .await;
+    let registrations = context.server.config.icd_registrations();
+    if registrations.iter().any(|(id, ..)| *id == node_id) {
+        // Best effort: the point of a resync is that the peer is already
+        // misbehaving, and registering replaces what it holds.
+        let _ = unregister(node_id, context).await;
+        register(node_id, context).await?;
+    }
     let _ = context.server.matter.ping(node_id).await;
     Ok(Value::Null)
 }
@@ -305,13 +322,14 @@ fn getrandom_key(key: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::tests_support::{call, test_context_with_fabric};
+    use crate::api::tests_support::{call, test_context_with_device, test_context_with_fabric};
+    use crate::matter::actor::{MatterOp, MatterOutcome};
     use crate::protocol::model::MatterNodeData;
     use crate::storage::StoredNode;
     use futures_lite::future::block_on;
     use serde_json::json;
 
-    fn context_with_node() -> crate::api::ServerContext {
+    fn context_with_node() -> crate::state::ServerContext {
         let context = test_context_with_fabric();
         context.nodes.upsert(StoredNode::new(MatterNodeData::new(
             1,
@@ -350,6 +368,7 @@ mod tests {
         );
         assert_eq!(next_expected_checkin(None, Some(3_600)), None);
         assert_eq!(next_expected_checkin(Some(last), None), None);
+        assert_eq!(next_expected_checkin(Some(last), Some(u64::MAX)), None);
     }
 
     #[test]
@@ -387,6 +406,70 @@ mod tests {
         let state = block_on(unregister_icd(&args, call(&context))).unwrap();
         assert_eq!(state["registered"], json!(false));
         assert_eq!(state["available"], json!(true));
+    }
+
+    const KEY: [u8; 16] = [7; 16];
+
+    fn holds_key(context: &crate::state::ServerContext) -> Option<Vec<u8>> {
+        let registrations = context.config.icd_registrations();
+        registrations.into_iter().next().map(|(_, key, _)| key)
+    }
+
+    #[test]
+    fn a_device_that_is_asleep_is_described_by_what_it_last_reported() {
+        let context = test_context_with_device(|_| Err(ApiError::node_not_resolving(1)));
+        let args = Args::new(json!({ "node_id": 1 }));
+        assert!(block_on(get_icd_state(&args, call(&context))).is_err());
+
+        // LongIdleTimeSupport, in LIT mode, with this controller registered.
+        for (path, value) in [
+            ("0/70/65532", json!(4)),
+            ("0/70/8", json!(1)),
+            ("0/70/3", json!([{ "1": 112233 }])),
+        ] {
+            context.nodes.set_attribute(1, path, value);
+        }
+        let state = block_on(get_icd_state(&args, call(&context))).unwrap();
+        assert_eq!(state["supported"], json!(true));
+        assert_eq!(state["lit_supported"], json!(true));
+        assert_eq!(state["registered"], json!(true));
+    }
+
+    #[test]
+    fn the_key_is_kept_until_the_device_has_forgotten_it() {
+        let args = Args::new(json!({ "node_id": 1 }));
+        let asleep = test_context_with_device(|_| Err(ApiError::node_not_resolving(1)));
+        asleep.config.set_icd_registration(1, &KEY).unwrap();
+        assert!(block_on(unregister_icd(&args, call(&asleep))).is_err());
+        assert_eq!(holds_key(&asleep), Some(KEY.to_vec()));
+
+        let awake = test_context_with_device(answers);
+        awake.config.set_icd_registration(1, &KEY).unwrap();
+        block_on(unregister_icd(&args, call(&awake))).unwrap();
+        assert_eq!(holds_key(&awake), None);
+    }
+
+    #[test]
+    fn a_resync_leaves_a_key_the_device_uses() {
+        let args = Args::new(json!({ "node_id": 1 }));
+        let context = test_context_with_device(answers);
+        block_on(resync_icd(&args, call(&context))).unwrap();
+        assert_eq!(holds_key(&context), None, "it was never registered");
+
+        context.config.set_icd_registration(1, &KEY).unwrap();
+        block_on(resync_icd(&args, call(&context))).unwrap();
+        assert!(holds_key(&context).is_some_and(|key| key != KEY));
+    }
+
+    fn answers(op: &MatterOp) -> Result<MatterOutcome, ApiError> {
+        Ok(match op {
+            MatterOp::Invoke { .. } => MatterOutcome::Invoked {
+                response: json!({}),
+                sent: std::time::Instant::now(),
+            },
+            MatterOp::ReadAttributes { .. } => MatterOutcome::Attributes(AttributesData::new()),
+            _ => MatterOutcome::Empty,
+        })
     }
 
     #[test]

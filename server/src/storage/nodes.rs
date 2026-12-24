@@ -271,6 +271,17 @@ impl NodeStore {
             .collect()
     }
 
+    /// Every node with a device behind it, and whether it is available.
+    pub fn devices(&self) -> Vec<(u64, bool)> {
+        self.nodes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|node| !node.data.is_test_node())
+            .map(|node| (node.data.node_id, node.data.available))
+            .collect()
+    }
+
     pub fn highest_node_id(&self) -> Option<u64> {
         self.nodes
             .lock()
@@ -301,15 +312,6 @@ impl NodeStore {
 
     pub fn remove(&self, node_id: u64) -> bool {
         self.nodes.lock().unwrap().remove(&node_id).is_some()
-    }
-
-    /// Apply a mutation to one node, returning the updated wire model so the
-    /// caller can publish a `node_updated` event without a second lookup.
-    pub fn update(&self, node_id: u64, f: impl FnOnce(&mut StoredNode)) -> Option<MatterNodeData> {
-        let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id)?;
-        f(node);
-        Some(node.data.clone())
     }
 
     /// Record availability, reporting whether it actually changed so callers
@@ -356,14 +358,6 @@ impl NodeStore {
                 changed.push((path.clone(), value.clone()));
             }
         }
-        let removed_paths: Vec<String> = node
-            .data
-            .attributes
-            .keys()
-            .filter(|path| !attributes.contains_key(*path))
-            .cloned()
-            .collect();
-
         node.data.attributes = attributes;
         node.data.last_interview = interviewed_at;
         node.data.interview_version += 1;
@@ -386,7 +380,6 @@ impl NodeStore {
         Some(InterviewDiff {
             node: node.data.clone(),
             changed_attributes: changed,
-            removed_attributes: removed_paths,
             endpoints_added,
             endpoints_removed,
         })
@@ -417,18 +410,6 @@ impl NodeStore {
                 changed.push((path.clone(), value.clone()));
             }
         }
-        let removed: Vec<String> = match coverage {
-            Coverage::Complete => node
-                .data
-                .attributes
-                .keys()
-                .filter(|path| !attributes.contains_key(*path))
-                .cloned()
-                .collect(),
-            // Nothing can be concluded from a path a delta does not mention.
-            Coverage::Partial => Vec::new(),
-        };
-
         match coverage {
             Coverage::Complete => node.data.attributes = attributes,
             Coverage::Partial => node.data.attributes.extend(attributes),
@@ -450,7 +431,6 @@ impl NodeStore {
                 .collect(),
             node: node.data.clone(),
             changed_attributes: changed,
-            removed_attributes: removed,
         })
     }
 
@@ -498,13 +478,10 @@ pub enum Coverage {
 pub struct InterviewDiff {
     pub node: MatterNodeData,
     pub changed_attributes: Vec<(String, Value)>,
-    pub removed_attributes: Vec<String>,
     pub endpoints_added: Vec<u16>,
     pub endpoints_removed: Vec<u16>,
 }
 
-/// A bridge exposes the Aggregator device type (0x000E) in some endpoint's
-/// Descriptor DeviceTypeList (cluster 29, attribute 0).
 /// The writer thread: write when dirty, no more often than `WRITE_INTERVAL`,
 /// and stand down after `WRITER_IDLE` with nothing to do.
 ///
@@ -559,6 +536,8 @@ impl Drop for NodeStore {
     }
 }
 
+/// A bridge exposes the Aggregator device type (0x000E) in some endpoint's
+/// Descriptor DeviceTypeList (cluster 29, attribute 0).
 fn detect_bridge(attributes: &AttributesData) -> bool {
     const AGGREGATOR_DEVICE_TYPE: u64 = 0x000E;
     attributes.iter().any(|(path, value)| {
@@ -659,7 +638,6 @@ mod tests {
         fewer.insert("1/6/0".into(), json!(true));
         let diff = store.apply_interview(1, fewer, "t2".into()).unwrap();
         assert_eq!(diff.endpoints_removed, vec![2]);
-        assert_eq!(diff.removed_attributes, vec!["2/6/0".to_string()]);
     }
 
     #[test]

@@ -51,12 +51,12 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `remove_matter_fabric` | ✅ | `RemoveFabric` invoke. |
 | `set_acl_entry` | ✅ | Writes the fabric-scoped ACL; returns the snake_case `AttributeWriteResult`. |
 | `set_node_binding` | ✅ | Writes the endpoint's binding list; a target must name a node or a group, not both. |
-| `get_icd_state` | ✅ | From `IcdManagement`; a node without the cluster reports `supported: false`. `awake` and `next_expected_checkin` are derived from the device's own check-ins, against `ActiveModeDuration` and `IdleModeDuration`; both are `null` until it has checked in since this server started. |
+| `get_icd_state` | ✅ | From `IcdManagement`, or what the device last reported when it is asleep; a node without the cluster reports `supported: false`. `awake` and `next_expected_checkin` are derived from the device's own check-ins, against `ActiveModeDuration` and `IdleModeDuration`; both are `null` until it has checked in since this server started. |
 | `register_icd` | ✅ | Rejects other-vendor administrators with error 100 and the vendor list unless `allow_multi_admin`. The check-in key is kept, with the other credentials, because it is the only thing that can read — or attribute — a check-in from that device. |
-| `unregister_icd` | ✅ | `force` skips the peer round-trip. The stored check-in key is dropped either way. |
-| `resync_icd` | ✅ | Unregisters and reconnects; answers `null`. |
+| `unregister_icd` | ✅ | `force` skips the peer round-trip. The stored check-in key is dropped once the device confirms, or at once with `force`. |
+| `resync_icd` | ✅ | Registers again with a new key, if this server was registered, and reconnects; answers `null`. |
 | `check_node_update` | ✅ | Locally uploaded images first, then the CSA Distributed Compliance Ledger (cached for an hour). Test vendor ids use the test ledger only with `--enable-test-net-dcl`. A version with no published image is not reported as an update. |
-| `update_node` | ⚠️ | Grants the node access to this server's OTA Provider cluster and invokes `AnnounceOTAProvider` on it; the device then queries, downloads over BDX, and applies on its own schedule — visible as `attribute_updated` on the requestor's `UpdateState`. An image uploaded here is served as is. One only the ledger knows about is fetched from the vendor URL the ledger publishes, checked against the ledger's SHA-256 digest and its own OTA header, and stored before the device is told — so the call takes as long as that download. A mismatch on either check is refused with error 11 and a reason. |
+| `update_node` | ⚠️ | Invokes `AnnounceOTAProvider` on the node; the device then queries this server's OTA Provider cluster, where it is offered the version asked for and no other, downloads over BDX, and applies on its own schedule — visible as `attribute_updated` on the requestor's `UpdateState`. An image uploaded here is served as is. One only the ledger knows about is fetched from the vendor URL the ledger publishes, checked against the ledger's SHA-256 digest and its own OTA header, and stored before the device is told — so the call takes as long as that download. A mismatch on either check is refused with error 11 and a reason. |
 | `initiate_ota_upload` | ✅ | Single-use, client-bound, expiring ticket; the HTTP endpoint parses the OTA header and stores the image. |
 | `get_thread_border_routers` | ✅ | Passive `_meshcop._udp` browse reporting extended address, extended PAN id, network name, host name, addresses and vendor/model. |
 | `get_thread_diagnostics` | ⚠️ | Both forms answer in the reference's shape: `ext_pan_id` starts or joins that network's collection, waits up to 5 s, and returns the batch as it stands (or `null` when no discovered Border Router claims the network); the bare form returns the cache for every known network at once and refreshes behind it. Collection is over a Border Router's OpenThread REST API on port 8081, task by task, streaming `in_progress` batches as `thread_diagnostics_updated` and a complete one at the end; both the task API and the older one-shot `GET /diagnostics` are spoken. `force` bypasses the cache and re-probes, and only a *complete* batch is ever a cache hit. A network with no REST Border Router answers `source: "none"`, `partialReason: "no_credentials"`, as the reference does with neither source — MeshCoP is not spoken here. Unverified against a real Border Router: see the gaps below. |
@@ -121,7 +121,7 @@ not:
 | the `config` namespace | `config.json` | ✅ Fabric label, node-id counter, and the Wi-Fi and Thread credential lists. |
 | the cached attribute values | — | ⚠️ Not copied, by decision. matter.js stores them decoded into its own object model; each node is re-read instead, on its first poll after startup, and reports unavailable with no attributes until then — a window of one poll interval on the first boot after the import, and nothing after. Not worth teaching this importer matter.js's object model. |
 | sessions and CASE resumption records | — | ❌ Dropped; a fresh CASE handshake replaces them. |
-| subscription state | — | ❌ Dropped; this server polls (gap 1 below). |
+| subscription state | — | ❌ Dropped; this server subscribes again. |
 
 The `wal`, `file` and `json` storage drivers are read; `sqlite` is not, and is
 reported with the command that converts it. The source directory is never
@@ -142,7 +142,7 @@ What closing each one takes, and what it takes to prove closed, is in
 
 1. **Subscriptions run; node events do not.** Every node is subscribed to — a
    wildcard subscription over attributes *and* events, established by
-   `crate::monitor`, its reports consumed by `matter::reports`. The attribute
+   `crate::monitor`, its reports consumed by `responder::reports`. The attribute
    half is proven on hardware: the plug accepts the subscription and a change
    made at the device arrives as `attribute_updated` with no poll involved.
 
@@ -236,7 +236,7 @@ What closing each one takes, and what it takes to prove closed, is in
    dependency decision — CoAP over DTLS — before it is a coding one; the
    roadmap has the options.
 6. **No update has run against a device.** The whole provider side is built —
-   `matter::responder` hosts the OTA Software Update Provider cluster,
+   `responder` hosts the OTA Software Update Provider cluster,
    `update_node` grants the device access and announces this server to it,
    and the image goes out over BDX — for an image uploaded here through
    `POST /ota-upload/<id>` and, now, for one the CSA ledger publishes: it is
@@ -261,10 +261,11 @@ What closing each one takes, and what it takes to prove closed, is in
    rare; connectedhomeip's `camera-app` is what this should be verified
    against.
 
-   Two things are known to be untested rather than merely unverified. The
-   payloads large enough to need the TCP transport (an SDP is kilobytes, MRP
-   carries about one) are exercised only by a handshake in the test suite, not
-   by a real offer. And the node id on a callback is resolved by asking the
+   One thing is known not to work: an offer the size of a real SDP. It is
+   kilobytes, `send_webrtc_provider_command` goes over UDP, which carries about
+   one, and rs-matter's message buffers are no larger here. It needs
+   `TransportPreference::LargePayload` and a `large-buffers-*` feature, and a
+   camera to try it with. And the node id on a callback is resolved by asking the
    accessor to match each known node, because rs-matter exposes no peer
    identity on an invoke; a camera whose node id is not in the store would
    report `null` there.

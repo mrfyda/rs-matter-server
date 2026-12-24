@@ -25,9 +25,9 @@
 //! The source directory is only ever read. A user who wants to go back to
 //! matterjs-server points it at the same directory and finds it untouched.
 
-pub mod model;
-pub mod store;
-pub mod value;
+pub(crate) mod model;
+pub(crate) mod store;
+pub(crate) mod value;
 
 use std::path::Path;
 
@@ -293,7 +293,7 @@ fn commissioned_at(millis: Option<u64>) -> String {
         // The same spelling `now_iso` produces, so an imported date and a
         // freshly commissioned one are indistinguishable on the wire.
         .map(|time| format!("{time:.3}"))
-        .unwrap_or_else(crate::api::now_iso)
+        .unwrap_or_else(crate::protocol::now_iso)
 }
 
 #[cfg(test)]

@@ -24,14 +24,14 @@ use std::sync::Arc;
 use rs_matter::im::{EventDataTimestamp, EventResp, IMStatusCode, ReportDataResp};
 use rs_matter::im::{ReportContext, ReportDataHandler};
 
-use crate::api::ServerContext;
 use crate::protocol::error::ApiError;
 use crate::protocol::model::{AttributesData, MatterNodeEvent};
+use crate::state::ServerContext;
 use crate::storage::nodes::{Coverage, NodeStore};
 
-use super::interaction::collect_attributes;
-use super::subscriptions::Registry;
-use super::tlv_json;
+use crate::matter::interaction::collect_attributes;
+use crate::matter::tlv_json;
+use crate::state::subscriptions::Registry;
 
 /// `timestamp` counts milliseconds since the device booted.
 const TIMESTAMP_SYSTEM: u8 = 0;
@@ -111,7 +111,7 @@ impl ReportDataHandler for ReportReceiver {
 
         if !attributes.is_empty() {
             // A report carries only what changed, never the whole node.
-            crate::monitor::publish_changes(&self.context, node_id, attributes, Coverage::Partial);
+            crate::updates::reported(&self.context, node_id, attributes, Coverage::Partial);
         }
 
         for event in node_events(node_id, report) {
@@ -271,6 +271,33 @@ mod tests {
 
     /// Descriptor's PartsList on endpoint 0.
     const PARTS_LIST: &str = "0/29/3";
+
+    /// Some devices cut a string in the middle of a character.
+    #[test]
+    fn a_value_that_cannot_be_read_costs_no_other() {
+        let mut buf = [0u8; 256];
+        let mut wb = WriteBuf::new(&mut buf);
+        wb.start_struct(&TLVTag::Anonymous).unwrap();
+        wb.start_array(&TLVTag::Context(ReportDataRespTag::AttributeReports as u8))
+            .unwrap();
+        // An anonymous UTF-8 string of three bytes, and `true`.
+        for (attribute, value) in [(3, &[0x0C, 3, b'a', b'b', 0xC3][..]), (5, &[0x09][..])] {
+            let path = AttrPath::from_gp(&GenericPath::new(Some(0), Some(40), Some(attribute)));
+            let data = AttrData::new(Some(1), path, TLVElement::new(value));
+            AttrResp::Data(data)
+                .to_tlv(&TLVTag::Anonymous, &mut wb)
+                .unwrap();
+        }
+        wb.end_container().unwrap();
+        wb.end_container().unwrap();
+        let len = wb.get_tail();
+
+        let element = TLVElement::new(&buf[..len]);
+        let report = ReportDataResp::from_tlv(&element).unwrap();
+        let attributes = report_attributes(&NodeStore::new(), 1, &report).unwrap();
+        assert_eq!(attributes.len(), 1);
+        assert_eq!(attributes["0/40/5"], json!(true));
+    }
 
     enum Entry {
         Whole(&'static [u8]),

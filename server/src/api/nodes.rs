@@ -5,15 +5,17 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
+use crate::mdns::browser;
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::events::Event;
 use crate::protocol::message::Args;
-use crate::protocol::model::{AttributesData, MatterNodeData, NodePingResult, TEST_NODE_START};
+use crate::protocol::model::{MatterNodeData, NodePingResult, TEST_NODE_START};
+use crate::protocol::now_iso;
+use crate::state::ServerContext;
 use crate::storage::StoredNode;
+use crate::updates;
 
-use crate::matter::mdns_browser;
-
-use super::{now_iso, require_node, CallContext, ServerContext};
+use super::{fabrics, require_node, CallContext};
 
 /// Vendor names, keyed by decimal vendor id exactly as the reference reports
 /// them. Lifted from the reference's own static table.
@@ -27,7 +29,6 @@ const OPERATIONAL_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// OperationalCredentials cluster: the fabric index the *node* assigned to us.
 const OPERATIONAL_CREDENTIALS_CLUSTER: u32 = 62;
 const CURRENT_FABRIC_INDEX_ATTRIBUTE: u32 = 5;
-const REMOVE_FABRIC_COMMAND: u32 = 10;
 
 pub async fn start_listening(_args: &Args, context: CallContext<'_>) -> ApiResult {
     // The connection is marked as listening by the connection loop; the
@@ -96,7 +97,7 @@ pub async fn resolve_addresses(context: &ServerContext, node_id: u64) -> Option<
         return None;
     }
     let fabric = context.fabric_info().await.ok()?;
-    let addresses = mdns_browser::resolve_operational(
+    let addresses = browser::resolve_operational(
         fabric.compressed_fabric_id,
         node_id,
         OPERATIONAL_RESOLVE_TIMEOUT,
@@ -181,6 +182,9 @@ pub async fn remove_node(args: &Args, context: CallContext<'_>) -> ApiResult {
     }
 
     context.server.nodes.remove(node_id);
+    if let Err(error) = context.server.config.remove_icd_registration(node_id) {
+        log::warn!("Could not drop node {}'s check-in key: {}", node_id, error);
+    }
     context
         .server
         .nodes
@@ -225,23 +229,7 @@ async fn remove_our_fabric(
         ApiError::sdk("The fabric index this controller holds on the node is unknown")
     })?;
 
-    context
-        .server
-        .matter
-        .invoke(
-            node_id,
-            0,
-            OPERATIONAL_CREDENTIALS_CLUSTER,
-            REMOVE_FABRIC_COMMAND,
-            crate::matter::tlv_json::TlvNode::Struct(vec![(
-                0,
-                crate::matter::tlv_json::TlvNode::U64(fabric_index as u64),
-            )]),
-            None,
-            BTreeMap::new(),
-        )
-        .await
-        .map(|_| ())
+    fabrics::remove_fabric(context, node_id, fabric_index).await
 }
 
 pub async fn interview_node(args: &Args, context: CallContext<'_>) -> ApiResult {
@@ -258,46 +246,8 @@ pub async fn interview_node(args: &Args, context: CallContext<'_>) -> ApiResult 
         return Ok(Value::Null);
     }
     let attributes = context.server.matter.interview(node_id).await?;
-    apply_interview(context.server, node_id, attributes)?;
+    updates::interviewed(context.server, node_id, attributes)?;
     Ok(Value::Null)
-}
-
-/// Merge interview results into the store and publish everything that changed.
-///
-/// The event fan-out is what makes a client's cached view converge without a
-/// full refetch, so each individual attribute change is reported, not just the
-/// node as a whole.
-pub fn apply_interview(
-    context: &ServerContext,
-    node_id: u64,
-    attributes: AttributesData,
-) -> Result<MatterNodeData, ApiError> {
-    let diff = context
-        .nodes
-        .apply_interview(node_id, attributes, now_iso())
-        .ok_or_else(|| ApiError::node_not_exists(node_id))?;
-    context
-        .nodes
-        .save()
-        .map_err(|e| ApiError::sdk(format!("Failed to persist the interview: {}", e)))?;
-
-    for endpoint in &diff.endpoints_added {
-        context
-            .events
-            .publish(Event::endpoint_added(node_id, *endpoint));
-    }
-    for endpoint in &diff.endpoints_removed {
-        context
-            .events
-            .publish(Event::endpoint_removed(node_id, *endpoint));
-    }
-    for (path, value) in &diff.changed_attributes {
-        context
-            .events
-            .publish(Event::attribute_updated(node_id, path, value.clone()));
-    }
-    context.events.publish(Event::node_updated(&diff.node));
-    Ok(diff.node)
 }
 
 /// Import nodes from a Home Assistant diagnostics dump.
@@ -410,7 +360,7 @@ pub async fn get_vendor_names(args: &Args, context: CallContext<'_>) -> ApiResul
         // nameable — and an id nobody holds is simply absent from the answer,
         // exactly as it is today.
         if let Ok(vendor_id) = u16::try_from(vendor_id) {
-            if let Some(name) = context.server.vendor_name_from_dcl(vendor_id) {
+            if let Some(name) = context.server.vendor_name_from_dcl(vendor_id).await {
                 result.insert(key, name);
             }
         }
@@ -434,6 +384,7 @@ fn vendors() -> &'static BTreeMap<String, String> {
 mod tests {
     use super::*;
     use crate::api::tests_support::{call, test_context};
+    use crate::protocol::model::AttributesData;
     use futures_lite::future::block_on;
 
     fn seed_node(context: &ServerContext, node_id: u64) {
@@ -529,16 +480,25 @@ mod tests {
         let mut attributes = AttributesData::new();
         attributes.insert("0/40/1".into(), json!("ACME"));
         attributes.insert("1/6/0".into(), json!(true));
-        apply_interview(&context, 1, attributes).unwrap();
+        updates::interviewed(&context, 1, attributes.clone()).unwrap();
 
-        let mut seen = Vec::new();
-        while let Ok(event) = receiver.try_recv() {
-            seen.push(event.name().to_string());
-        }
+        let seen = || -> Vec<String> {
+            std::iter::from_fn(|| receiver.try_recv().ok())
+                .map(|event| event.name().to_string())
+                .collect()
+        };
         assert_eq!(
-            seen,
-            vec![
-                "endpoint_added",
+            seen(),
+            ["node_updated"],
+            "all of a node read for the first time"
+        );
+
+        attributes.insert("1/6/0".into(), json!(false));
+        attributes.insert("2/6/0".into(), json!(true));
+        updates::interviewed(&context, 1, attributes).unwrap();
+        assert_eq!(
+            seen(),
+            [
                 "endpoint_added",
                 "attribute_updated",
                 "attribute_updated",

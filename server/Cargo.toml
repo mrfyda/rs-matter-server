@@ -6,6 +6,8 @@ name = "rs-matter-server"
 # and releases" in README.md.
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.91"
+publish = false
 
 [[bin]]
 name = "rs-matter-server"
@@ -17,9 +19,12 @@ path = "src/main.rs"
 async-io = "2"
 futures-lite = "2"
 embassy-futures = "0.1"
+# Runs blocking HTTP without holding up the connection that asked for it.
+blocking = "1"
 # Use a self-contained timer queue; the default integrated queue expects an
 # executor-provided timer-queue symbol that a plain async-std binary does not define.
-embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
+# It holds one entry per operation waiting for a device, and spins when full.
+embassy-time = { version = "0.5", features = ["std", "generic-queue-128"] }
 
 # WebSocket server
 async-tungstenite = "0.35"
@@ -73,6 +78,8 @@ async-channel = "2"
 # over `bluer` because it is pure Rust and a much smaller tree.
 [features]
 bluetooth = ["rs-matter/zbus"]
+# The server the integration tests talk to.
+test-support = []
 
 # rs-matter's mDNS backend is platform-specific. macOS routes mDNS through the
 # system Bonjour daemon (`astro-dnssd`); everywhere else — including the Pi 5
@@ -85,6 +92,7 @@ rs-matter = { version = "0.5.1", features = ["std", "async-io", "astro-dnssd", "
 rs-matter = { version = "0.5.1", features = ["std", "async-io", "max-sessions-32", "max-fabrics-8"] }
 
 [dev-dependencies]
+rs-matter-server = { path = ".", features = ["test-support"] }
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.30"
 futures-util = "0.3"

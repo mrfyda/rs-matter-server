@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use rs_matter::crypto::Crypto;
 use rs_matter::error::ErrorCode;
 use rs_matter::im::{
-    AttrPath, AttrResp, CmdResp, EventPath, IMStatusCode, ImClient, ReportDataResp,
+    AttrPath, AttrResp, CmdResp, EventPath, GenericPath, IMStatusCode, ImClient, ReportDataResp,
     SubscribeOutcome, TxOutcome,
 };
 use rs_matter::sc::ExchangeInitiator;
@@ -24,7 +24,7 @@ use rs_matter::Matter;
 
 use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
 use crate::protocol::model::AttributesData;
-use crate::protocol::paths::format_path;
+use crate::protocol::paths::{format_path, ParsedPath};
 
 use super::tlv_json::{self, TlvNode};
 
@@ -61,6 +61,15 @@ fn reach_error(node_id: u64, error: rs_matter::error::Error) -> ApiError {
     }
 }
 
+/// The error for a request on a session that was there already. If it was never
+/// answered the node has gone since, or gone to sleep.
+fn no_answer(node_id: u64, context: &str, error: rs_matter::error::Error) -> ApiError {
+    match error.code() {
+        ErrorCode::RxTimeout | ErrorCode::TxTimeout => ApiError::node_not_resolving(node_id),
+        _ => im_error(context, error),
+    }
+}
+
 fn im_error(context: &str, error: impl Into<rs_matter::error::Error>) -> ApiError {
     ApiError::sdk(format!("{}: {:?}", context, error.into().code()))
 }
@@ -91,7 +100,11 @@ pub async fn read_attributes<C: Crypto>(
         .await
         .map_err(|e| im_error("read exchange", e))?;
     let mut chunk = loop {
-        match sender.tx().await.map_err(|e| im_error("read request", e))? {
+        match sender
+            .tx()
+            .await
+            .map_err(|e| no_answer(node_id, "read request", e))?
+        {
             TxOutcome::BuildRequest(builder) => {
                 sender = builder
                     .attr_requests_from(&paths)
@@ -172,7 +185,7 @@ pub async fn subscribe<C: Crypto>(
         match sender
             .tx()
             .await
-            .map_err(|e| im_error("subscribe request", e))?
+            .map_err(|e| no_answer(node_id, "subscribe request", e))?
         {
             TxOutcome::BuildRequest(builder) => {
                 sender = builder
@@ -227,6 +240,8 @@ pub async fn subscribe<C: Crypto>(
 /// reports the responder receives, because all three carry the same shape and
 /// must decode it the same way — epoch conversion included.
 ///
+/// A value that cannot be decoded is left out, and costs none of the others.
+///
 /// A node may split a list across the messages of one report. A read passes the
 /// same `attributes` for all of them; an ongoing report's messages are each
 /// collected on their own, so `cached` supplies the list a later one adds to.
@@ -245,8 +260,18 @@ pub fn collect_attributes(
                 let cluster = data.path.cluster.unwrap_or(0);
                 let attribute = data.path.attr.unwrap_or(0);
                 let path = format_path(data.path.endpoint.unwrap_or(0), cluster, attribute);
-                let value = tlv_json::attribute_to_json(cluster, attribute, &data.data)
-                    .map_err(|e| im_error("attribute value", e))?;
+                let value = match tlv_json::attribute_to_json(cluster, attribute, &data.data) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        log::warn!(
+                            "Skipping {}, which cannot be read: {:?}",
+                            path,
+                            error.code()
+                        );
+                        first_status.get_or_insert(IMStatusCode::Failure);
+                        continue;
+                    }
+                };
                 let list_index = data
                     .path
                     .list_index
@@ -557,6 +582,16 @@ pub fn event_paths() -> Vec<EventPath> {
     vec![EventPath::from_gp(&rs_matter::im::GenericPath::new(
         None, None, None,
     ))]
+}
+
+impl ParsedPath {
+    pub fn to_attr_path(self) -> AttrPath {
+        AttrPath::from_gp(&GenericPath::new(
+            self.endpoint,
+            self.cluster,
+            self.attribute,
+        ))
+    }
 }
 
 pub fn interview_paths() -> Vec<AttrPath> {

@@ -12,6 +12,7 @@
 //! verifier is `w0 (32 bytes) || L (65 bytes, uncompressed)`.
 
 use rs_matter::crypto::{Crypto, CryptoSensitive, CryptoSensitiveRef, EcPoint, EcScalar, PbKdf};
+use rs_matter::pairing::{SPAKE2P_ITERATIONS_MAX, SPAKE2P_ITERATIONS_MIN};
 
 use crate::protocol::error::ApiError;
 
@@ -27,7 +28,7 @@ const POINT_LEN: usize = 65;
 pub const VERIFIER_LEN: usize = SCALAR_LEN + POINT_LEN;
 
 /// The spec's minimum, and what the reference uses.
-pub const DEFAULT_ITERATIONS: u32 = 1000;
+pub const DEFAULT_ITERATIONS: u32 = SPAKE2P_ITERATIONS_MIN;
 /// The spec's salt length bounds.
 pub const MIN_SALT_LEN: usize = 16;
 pub const MAX_SALT_LEN: usize = 32;
@@ -45,10 +46,10 @@ pub fn compute_verifier<C: Crypto>(
             MIN_SALT_LEN, MAX_SALT_LEN
         )));
     }
-    if iterations < DEFAULT_ITERATIONS {
+    if !(SPAKE2P_ITERATIONS_MIN..=SPAKE2P_ITERATIONS_MAX).contains(&iterations) {
         return Err(ApiError::invalid_args(format!(
-            "PAKE iteration count must be at least {}",
-            DEFAULT_ITERATIONS
+            "PAKE iteration count must be {}..={}",
+            SPAKE2P_ITERATIONS_MIN, SPAKE2P_ITERATIONS_MAX
         )));
     }
 
@@ -134,5 +135,6 @@ mod tests {
         let crypto = test_only_crypto();
         assert!(compute_verifier(&crypto, 1, b"short", 1000).is_err());
         assert!(compute_verifier(&crypto, 1, TEST_SALT, 999).is_err());
+        assert!(compute_verifier(&crypto, 1, TEST_SALT, 100_001).is_err());
     }
 }

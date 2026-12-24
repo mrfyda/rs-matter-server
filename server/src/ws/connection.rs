@@ -1,22 +1,38 @@
 //! One client connection: the WebSocket lifecycle and the OTA upload endpoint.
 
+use std::future::{pending, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_tungstenite::tungstenite::Message;
+use futures_lite::future::{or, poll_once};
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures_lite::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde_json::{json, Value};
 
-use crate::api::{self, CallContext, ServerContext};
+use crate::api::{self, CallContext};
 use crate::protocol::events::{Event, EventSubscriptions};
 use crate::protocol::message::{response_envelope, Request};
+use crate::state::firmware::{parse_ota_header, StoredImage, MAX_UPLOAD_SIZE};
+use crate::state::ServerContext;
 
 use super::http::{self, Prefixed, RequestHead};
 
 /// Connection ids only have to be unique within a run; they scope fabric-label
 /// ownership and appear in logs.
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// How long a client has to send its request head.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to go on reading a request that has been answered.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// How many of one client's requests may wait for a device at once. Past that
+/// its next request is not read until one finishes.
+const MAX_RUNNING_REQUESTS: usize = 32;
 
 pub fn next_connection_id() -> u64 {
     NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
@@ -28,7 +44,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut stream = stream;
-    let (head, raw) = match http::read_head(&mut stream).await {
+    let timeout = async {
+        async_io::Timer::after(HEAD_TIMEOUT).await;
+        Err(std::io::ErrorKind::TimedOut.into())
+    };
+    let head = or(http::read_head(&mut stream), timeout).await;
+    let (head, raw) = match head {
         Ok(parsed) => parsed,
         Err(error) => {
             log::debug!("{}: could not read the request head: {}", peer, error);
@@ -80,14 +101,35 @@ where
         }
     }
 
-    loop {
-        let incoming = async { Incoming::Client(websocket.next().await) };
-        let outgoing = async { Incoming::Event(events.recv().await.ok()) };
+    // Requests run beside the event stream and each other: one may wait minutes
+    // for a device.
+    let mut running = FuturesUnordered::new();
 
-        match futures_lite::future::or(incoming, outgoing).await {
-            Incoming::Client(Some(Ok(message))) => {
+    loop {
+        let has_room = running.len() < MAX_RUNNING_REQUESTS;
+        let finished = async {
+            match running.next().await {
+                Some(response) => Next::Response(response),
+                None => pending().await,
+            }
+        };
+        let incoming = async {
+            if has_room {
+                Next::Client(websocket.next().await)
+            } else {
+                pending().await
+            }
+        };
+        let outgoing = async { Next::Event(events.recv().await.ok()) };
+
+        let text = match or(finished, or(incoming, outgoing)).await {
+            Next::Client(Some(Ok(message))) => {
                 if message.is_close() {
                     break;
+                }
+                // The WebSocket layer answers a ping itself.
+                if message.is_ping() || message.is_pong() {
+                    continue;
                 }
                 let Ok(text) = message.into_text() else {
                     continue;
@@ -95,94 +137,118 @@ where
                 if text.trim().is_empty() {
                     continue;
                 }
-                let response =
-                    handle_request(&text, &context, connection_id, &peer, &mut subscriptions).await;
-                let encoded = serde_json::to_string(&response).unwrap_or_default();
-                if websocket.send(Message::text(encoded)).await.is_err() {
-                    break;
+                let mut request = Box::pin(handle_request(
+                    &text,
+                    &context,
+                    connection_id,
+                    &peer,
+                    &mut subscriptions,
+                ));
+                // Most requests need no device and finish here, which answers
+                // them in the order they arrived.
+                match poll_once(&mut request).await {
+                    Some(response) => response.to_string(),
+                    None => {
+                        running.push(request);
+                        continue;
+                    }
                 }
             }
-            Incoming::Client(Some(Err(error))) => {
+            Next::Client(Some(Err(error))) => {
                 log::debug!("{}: connection closed: {}", peer, error);
                 break;
             }
-            Incoming::Client(None) => break,
-            Incoming::Event(Some(event)) => {
+            Next::Client(None) => break,
+            Next::Response(response) => response.to_string(),
+            Next::Event(Some(event)) => {
                 if !subscriptions.accepts(&event) {
                     continue;
                 }
-                let encoded = serde_json::to_string(&event.payload).unwrap_or_default();
-                if websocket.send(Message::text(encoded)).await.is_err() {
-                    break;
-                }
+                event.text().to_string()
             }
             // The event bus dropped this connection, which happens when it
             // could not keep up. Its view is stale, so end the connection and
             // let the client reconnect and re-sync.
-            Incoming::Event(None) => {
+            Next::Event(None) => {
                 log::warn!(
                     "{}: dropped from the event stream; closing so the client can re-sync",
                     peer
                 );
                 break;
             }
+        };
+        if websocket.send(Message::text(text)).await.is_err() {
+            break;
         }
     }
 
     context.release_fabric_label(connection_id);
     log::info!("{}: connection {} closed", peer, connection_id);
+
+    // What a client started is finished without it: a device that has joined
+    // still has to be recorded.
+    drop(websocket);
+    drop(events);
+    while running.next().await.is_some() {}
 }
 
-enum Incoming {
+enum Next {
     Client(Option<Result<Message, async_tungstenite::tungstenite::Error>>),
-    Event(Option<Event>),
+    Event(Option<Arc<Event>>),
+    Response(Value),
 }
 
-/// Parse, dispatch, and envelope one request.
-async fn handle_request(
+/// Parse and envelope one request. What it opts the connection into takes
+/// effect at once; the command runs as the returned future is polled.
+fn handle_request<'a>(
     text: &str,
-    context: &Arc<ServerContext>,
+    context: &'a ServerContext,
     connection_id: u64,
-    peer: &str,
+    peer: &'a str,
     subscriptions: &mut EventSubscriptions,
-) -> Value {
-    let Ok(raw) = serde_json::from_str::<Value>(text) else {
-        // There is no message id to correlate a malformed frame with, so the
-        // error is reported against the empty id the protocol uses.
-        return json!({
-            "message_id": "",
-            "error_code": crate::protocol::ErrorCode::InvalidArguments.as_i64(),
-            "details": "Invalid JSON",
-        });
-    };
-
-    let request = Request::from_value(&raw);
-    let Some(command) = request.command.clone() else {
-        return response_envelope(
-            &request.message_id,
-            Err(crate::protocol::ApiError::new(
-                crate::protocol::ErrorCode::InvalidCommand,
-                "Missing command",
-            )),
-        );
-    };
-
+) -> impl Future<Output = Value> + 'a {
+    let request = serde_json::from_str::<Value>(text)
+        .ok()
+        .map(|raw| Request::from_value(&raw));
     // Opt-ins latch on the attempt, not on success: issuing the command is
     // what proves the client understands the event family.
-    subscriptions.observe_command(&command);
-
-    log::debug!("{}: request {} ({})", peer, command, request.message_id);
-
-    let call = CallContext {
-        server: context,
-        connection_id,
-        peer,
-    };
-    let result = api::dispatch(&command, &request.args, call).await;
-    if let Err(error) = &result {
-        log::info!("{}: {} failed: {}", peer, command, error);
+    if let Some(command) = request.as_ref().and_then(|r| r.command.as_ref()) {
+        subscriptions.observe_command(command);
     }
-    response_envelope(&request.message_id, result)
+
+    async move {
+        let Some(request) = request else {
+            // There is no message id to correlate a malformed frame with, so the
+            // error is reported against the empty id the protocol uses.
+            return json!({
+                "message_id": "",
+                "error_code": crate::protocol::ErrorCode::InvalidArguments.as_i64(),
+                "details": "Invalid JSON",
+            });
+        };
+        let Some(command) = request.command else {
+            return response_envelope(
+                &request.message_id,
+                Err(crate::protocol::ApiError::new(
+                    crate::protocol::ErrorCode::InvalidCommand,
+                    "Missing command",
+                )),
+            );
+        };
+
+        log::debug!("{}: request {} ({})", peer, command, request.message_id);
+
+        let call = CallContext {
+            server: context,
+            connection_id,
+            peer,
+        };
+        let result = api::dispatch(&command, &request.args, call).await;
+        if let Err(error) = &result {
+            log::info!("{}: {} failed: {}", peer, command, error);
+        }
+        response_envelope(&request.message_id, result)
+    }
 }
 
 /// The OTA upload endpoint, plus the errors for everything else.
@@ -239,7 +305,18 @@ where
     };
 
     let _ = stream.write_all(&response).await;
-    let _ = stream.flush().await;
+    let _ = stream.close().await;
+
+    // Leaving a refused upload unread resets the connection, and the client may
+    // never see why.
+    let rest = async {
+        let mut chunk = vec![0u8; 64 * 1024];
+        while matches!(stream.read(&mut chunk).await, Ok(read) if read > 0) {}
+    };
+    let enough = async {
+        async_io::Timer::after(LINGER).await;
+    };
+    or(rest, enough).await;
 }
 
 /// `/ota-upload/<id>` where the id is the 32 hex characters `initiate_ota_upload`
@@ -264,58 +341,48 @@ async fn handle_ota_upload<S>(
 where
     S: AsyncRead + Unpin,
 {
+    let refuse = |message: String| {
+        let error_code = crate::protocol::ErrorCode::OtaUploadError.as_i64();
+        let body = json!({ "error_code": error_code, "message": message });
+        http::json_response(400, "Bad Request", &body.to_string())
+    };
+
     // Refuse an oversized upload before reading it: the point of the limit is
     // not to buffer the body at all.
-    if let Some(length) = head.content_length() {
-        if length > api::ota::MAX_UPLOAD_SIZE {
+    let expected = match head.content_length() {
+        Some(length) if length > MAX_UPLOAD_SIZE => {
             return http::json_response(
                 413,
                 "Payload Too Large",
                 &json!({ "error": "The image exceeds the server's upload size limit" }).to_string(),
             );
         }
-    }
+        Some(length) => length as usize,
+        None => return refuse("The upload needs a Content-Length".into()),
+    };
 
     if let Err(error) = context.ota.redeem(upload_id, peer) {
-        return http::json_response(
-            400,
-            "Bad Request",
-            &json!({ "error_code": error.code.as_i64(), "message": error.details }).to_string(),
-        );
+        return refuse(error.details);
     }
 
     let mut body = head.body_prefix.clone();
-    let expected = head.content_length().unwrap_or(0) as usize;
     let mut chunk = vec![0u8; 64 * 1024];
     while body.len() < expected {
         match stream.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(read) => {
-                body.extend_from_slice(&chunk[..read]);
-                if body.len() as u64 > api::ota::MAX_UPLOAD_SIZE {
-                    return http::json_response(
-                        413,
-                        "Payload Too Large",
-                        &json!({ "error": "The image exceeds the server's upload size limit" })
-                            .to_string(),
-                    );
-                }
+            Ok(0) => {
+                return refuse(format!(
+                    "The upload ended after {} of {} bytes",
+                    body.len(),
+                    expected
+                ))
             }
-            Err(error) => {
-                return http::json_response(
-                    400,
-                    "Bad Request",
-                    &json!({
-                        "error_code": crate::protocol::ErrorCode::OtaUploadError.as_i64(),
-                        "message": format!("The upload could not be read: {}", error),
-                    })
-                    .to_string(),
-                )
-            }
+            Ok(read) => body.extend_from_slice(&chunk[..read]),
+            Err(error) => return refuse(format!("The upload could not be read: {}", error)),
         }
     }
+    body.truncate(expected);
 
-    match api::ota::parse_ota_header(&body) {
+    match parse_ota_header(&body) {
         Ok(version) => {
             log::info!(
                 "Stored OTA image for vendor 0x{:04x} product 0x{:04x} version {}",
@@ -323,7 +390,7 @@ where
                 version.pid,
                 version.software_version
             );
-            context.ota.store(api::ota::StoredImage {
+            context.ota.store(StoredImage {
                 version: version.clone(),
                 bytes: body,
             });
@@ -333,11 +400,7 @@ where
                 &serde_json::to_string(&version).unwrap_or_default(),
             )
         }
-        Err(error) => http::json_response(
-            400,
-            "Bad Request",
-            &json!({ "error_code": error.code.as_i64(), "message": error.details }).to_string(),
-        ),
+        Err(error) => refuse(error.details),
     }
 }
 

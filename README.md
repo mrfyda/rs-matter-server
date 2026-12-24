@@ -299,9 +299,10 @@ larger than Docker Desktop's default; CI is the fallback for that one.
 The layout and the reasoning behind it are in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Briefly: `protocol/` is the wire
 contract with no Matter types in it, `api/` is one module per area of the
-protocol, `matter/` owns everything rs-matter touches behind a single-threaded
-actor, `storage/` is the persistent state, and `ws/` is the listener and
-connection lifecycle.
+protocol, `matter/` reaches devices through a single-threaded actor,
+`responder/` answers them, `state/` is what those share, `storage/` is the
+persistent state, and `ws/` is the listener and connection lifecycle. A module
+only uses the ones below it.
 
 `server/src/matter/clusters.json` is generated — regenerate it with
 `tools/build_registry.py` after upgrading rs-matter.

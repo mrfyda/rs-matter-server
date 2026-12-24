@@ -3,7 +3,7 @@
 //! One half of a camera negotiation: the client's request goes out to the
 //! camera's WebRTC Transport Provider cluster from here. The camera's reply
 //! comes back the other way, as an invoke on the WebRTC Transport Requestor
-//! cluster `matter::webrtc` hosts, and reaches the client as a
+//! cluster `responder::webrtc` hosts, and reaches the client as a
 //! `webrtc_callback` event.
 //!
 //! Only `SolicitOffer` and `ProvideOffer` are accepted, as the reference
@@ -79,7 +79,7 @@ mod tests {
     use futures_lite::future::block_on;
     use serde_json::json;
 
-    fn context_with_node() -> crate::api::ServerContext {
+    fn context_with_node() -> crate::state::ServerContext {
         let context = test_context();
         context.nodes.upsert(StoredNode::new(MatterNodeData::new(
             1,

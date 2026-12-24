@@ -36,10 +36,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::api::ServerContext;
 use crate::matter::tlv_json::TlvNode;
 use crate::protocol::events::Event;
 use crate::protocol::model::MatterNodeData;
+use crate::state::ServerContext;
 
 /// The Time Synchronization cluster.
 pub const TIME_SYNC_CLUSTER: u32 = 0x0038;

@@ -8,99 +8,25 @@
 //!
 //! So a subscribed node is given [`REPORT_WITHIN`] to report, and is read only
 //! if it does not. A node without a subscription is read at once. Either way it
-//! happens off the request path, because a connection serves one request at a
-//! time.
+//! happens off the request path, so that the command is answered first.
 
-use std::collections::BTreeMap;
-use std::future::Future;
-use std::sync::{Arc, Condvar, Mutex};
+use std::future::{pending, Future};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::api::interaction::publish_attribute_changes;
-use crate::api::{CallContext, ServerContext};
+use futures_lite::future::or;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+
 use crate::protocol::error::ApiError;
 use crate::protocol::model::AttributesData;
 use crate::protocol::paths::parse_path;
+use crate::state::confirmations::Confirmation;
+use crate::state::ServerContext;
+use crate::updates;
 
 /// How long a subscribed node has to report a command's effect. Over Thread a
 /// report arrives within a second, even with a retransmission or two.
 pub const REPORT_WITHIN: Duration = Duration::from_secs(2);
-
-/// Endpoints waiting to be confirmed.
-///
-/// One entry per endpoint, for the newest command sent to it: a burst of
-/// commands (a slider being dragged) is confirmed once, after the last.
-#[derive(Default)]
-pub struct Queue {
-    pending: Mutex<BTreeMap<(u64, u16), Due>>,
-    wake: Condvar,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Due {
-    /// When the command was sent.
-    sent: Instant,
-    /// When to look.
-    at: Instant,
-}
-
-/// One endpoint to confirm.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Confirmation {
-    pub node_id: u64,
-    pub endpoint: u16,
-    /// When the newest command to the endpoint was sent.
-    pub sent: Instant,
-}
-
-impl Queue {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Ask for `endpoint` of `node_id` to be confirmed `after` the command
-    /// sent at `sent`. A newer request replaces an older one.
-    pub fn request(&self, node_id: u64, endpoint: u16, sent: Instant, after: Duration) {
-        let due = Due {
-            sent,
-            at: sent + after,
-        };
-        let mut pending = self.pending.lock().unwrap();
-        let entry = pending.entry((node_id, endpoint)).or_insert(due);
-        if due.sent >= entry.sent {
-            *entry = due;
-        }
-        drop(pending);
-        self.wake.notify_one();
-    }
-
-    /// Wait until at least one confirmation is due, and take every one that is.
-    pub fn take_due(&self) -> Vec<Confirmation> {
-        let mut pending = self.pending.lock().unwrap();
-        loop {
-            let now = Instant::now();
-            let due: Vec<_> = pending
-                .iter()
-                .filter(|(_, due)| due.at <= now)
-                .map(|(&(node_id, endpoint), due)| Confirmation {
-                    node_id,
-                    endpoint,
-                    sent: due.sent,
-                })
-                .collect();
-            if !due.is_empty() {
-                for c in &due {
-                    pending.remove(&(c.node_id, c.endpoint));
-                }
-                return due;
-            }
-            pending = match pending.values().map(|due| due.at).min() {
-                Some(next) => self.wake.wait_timeout(pending, next - now).unwrap().0,
-                None => self.wake.wait(pending).unwrap(),
-            };
-        }
-    }
-}
 
 /// What confirming a command came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,12 +72,7 @@ where
     if subscriptions.reported_since(c.node_id, reading) {
         return Outcome::ReportedDuringRead;
     }
-    let call = CallContext {
-        server: context,
-        connection_id: 0,
-        peer: "",
-    };
-    if !publish_attribute_changes(call, c.node_id, &attributes) {
+    if !updates::accessed(context, c.node_id, attributes) {
         return Outcome::Unchanged;
     }
     if subscribed {
@@ -167,20 +88,26 @@ where
     }
 }
 
-/// Confirm commands forever. Blocks; run it on a thread of its own.
-pub fn run(context: Arc<ServerContext>) {
+/// Confirm commands forever, each on its own so that a device that does not
+/// answer holds up no other.
+pub async fn run(context: Arc<ServerContext>) {
+    let mut running = FuturesUnordered::new();
     loop {
-        for c in context.confirmations.take_due() {
+        let due = async { context.confirmations.take_due().await };
+        let finished = async {
+            while running.next().await.is_some() {}
+            pending().await
+        };
+        for c in or(due, finished).await {
             // The whole endpoint is read because commands routinely change
             // another cluster: `moveToLevelWithOnOff` moves LevelControl *and*
             // OnOff.
             let Ok(path) = parse_path(&format!("{}/*/*", c.endpoint)) else {
                 continue;
             };
-            futures_lite::future::block_on(confirm(&context, c, || {
-                context
-                    .matter
-                    .read_attributes(c.node_id, vec![path.to_attr_path()], false)
+            let matter = &context.matter;
+            running.push(confirm(&context, c, move || {
+                matter.read_in_background(c.node_id, vec![path.to_attr_path()])
             }));
         }
     }
@@ -308,33 +235,27 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_confirms_the_newest_command_once_it_is_due() {
-        let queue = Queue::new();
-        let first = Instant::now();
-        queue.request(1, 1, first, Duration::from_millis(30));
-        let second = first + Duration::from_millis(10);
-        queue.request(1, 1, second, Duration::from_millis(30));
-        // An older command arriving late does not pull the confirmation back.
-        queue.request(1, 1, first, Duration::from_millis(30));
-        queue.request(2, 1, first, Duration::ZERO);
+    fn a_device_that_does_not_answer_holds_up_no_other() {
+        let (matter, requests) = crate::matter::actor::channel();
+        let mut context = context_with_light_on();
+        context.matter = matter;
+        let context = Arc::new(context);
+        for node_id in [1, 2] {
+            context
+                .confirmations
+                .request(node_id, 1, Instant::now(), Duration::ZERO);
+        }
 
-        assert_eq!(
-            queue.take_due(),
-            vec![Confirmation {
-                node_id: 2,
-                endpoint: 1,
-                sent: first
-            }]
-        );
-        let due = queue.take_due();
-        assert!(Instant::now() >= second + Duration::from_millis(30));
-        assert_eq!(
-            due,
-            vec![Confirmation {
-                node_id: 1,
-                endpoint: 1,
-                sent: second
-            }]
-        );
+        let asked = async {
+            let mut waiting = Vec::new();
+            for _ in 0..2 {
+                waiting.push(requests.recv().await.unwrap());
+            }
+        };
+        let late = async {
+            async_io::Timer::after(Duration::from_secs(1)).await;
+            panic!("one read waited for the other");
+        };
+        block_on(or(asked, or(run(context), late)));
     }
 }
