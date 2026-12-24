@@ -39,14 +39,6 @@ Verifying REST against a real border router is in docs/HARDWARE-TESTING.md.
 
 ## Deferred
 
-**Recovering a node whose device rebooted.** A device that reboots forgets its
-CASE session; rs-matter keeps its side and never removes it, so every later
-operation — including the monitor's retries, which fire correctly — goes out
-on a session the device will not answer. The node stays unreachable until this
-server restarts. No per-peer eviction exists in rs-matter's public API, so the
-fix belongs upstream: mark a session expired once its MRP has given up.
-PARITY.md's gap 2 carries the trace.
-
 **Bluetooth commissioning connects to nothing.** The scan matches the device
 and the handshake is composed, but no connection is ever issued at the HCI
 level while the backend's own discovery restarts every ten seconds. Upstream,

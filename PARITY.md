@@ -102,7 +102,10 @@ not, so they stay with `device_command` and are never overwritten. And nothing
 is sent while the kernel reports the host clock unsynchronized, because a
 wrong time pushed to every device is worse than none. A synchronized clock is
 offered at millisecond granularity, and one whose state cannot be read at
-second granularity. Unverified against a device: see docs/HARDWARE-TESTING.md.
+second granularity.
+
+An IKEA ALPSTUGA has been seen to take the time after a server start. The other
+triggers are unproven on hardware: see docs/HARDWARE-TESTING.md.
 
 ## Migration
 
@@ -335,7 +338,7 @@ it cannot map to one release.
 cargo test --manifest-path server/Cargo.toml
 ```
 
-367 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
+387 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
 wire-naming registry, the SPAKE2+ verifier against the Matter test vector, the
 mDNS browser's message parsing, the update-ledger rules, storage and restart
 recovery, every command handler, 7 matterjs-server import tests that build a

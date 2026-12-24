@@ -164,9 +164,34 @@ tools/ws.py --listen ping_node node_id=1
 A pass is `false` for every address, and a `node_updated` with
 `available: false`. The ping reads one attribute over the session rather than
 trusting that a session exists, so the rebooted device — which has forgotten
-the session this server still holds — no longer pings as reachable. The node
-itself stays unreachable until this server restarts; that is PARITY.md's gap
-2, upstream, and not what this proves.
+the session this server still holds — no longer pings as reachable.
+
+### A rebooted device comes back without a server restart
+
+Rig: as above. This is PARITY.md's gap 2. Restart the app and leave this
+server running:
+
+```bash
+tools/ws.py --listen ping_node node_id=1
+```
+
+rs-matter logs `Peer did not acknowledge; marking the session as expired`, and
+the node goes `available: false`. A pass is a `node_updated` with
+`available: true` within five minutes of that, the interval at which the
+monitor retries an unavailable node.
+
+### Devices are sent the time
+
+Hardware: a device with a Time Synchronization cluster, such as the IKEA
+ALPSTUGA. Run the server with `--enable-time-sync` on a host whose clock is
+NTP-synchronized. About 30 seconds after startup, a pass is one line:
+
+```
+Set the time on node 1 (endpoint 0)
+```
+
+What is left to show is the rest of the triggers: power-cycle the device, and
+the same line should follow its return to `available: true`.
 
 ### A quiet subscription is logged and re-established
 

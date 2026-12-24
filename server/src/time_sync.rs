@@ -161,11 +161,18 @@ async fn sync(
             for node in nodes {
                 let asked = wanted.contains(&node.node_id);
                 let endpoints = time_sync_endpoints(&node);
-                if !needs_sync(&node, &endpoints, last_synced.get(&node.node_id), asked) {
-                    continue;
+                match next_step(&node, &endpoints, last_synced.get(&node.node_id), asked) {
+                    Step::Skip => continue,
+                    Step::Wait => {
+                        due.lock().unwrap().insert(node.node_id);
+                        continue;
+                    }
+                    Step::Send => {}
                 }
                 if sync_node(&context, &node, &endpoints, granularity).await {
                     last_synced.insert(node.node_id, Instant::now());
+                } else {
+                    due.lock().unwrap().insert(node.node_id);
                 }
                 async_io::Timer::after(STAGGER).await;
             }
@@ -189,8 +196,7 @@ async fn sync(
 /// Returns whether the node is done with for now: it took the time, or it
 /// answered and declined it. A device that declines — `TIME_NOT_ACCEPTED`
 /// because it holds a better source — would decline again a minute later, so
-/// only a node that could not be *reached* is left to be retried, and its
-/// return is what retries it.
+/// only a node that could not be *reached* stays due.
 async fn sync_node(
     context: &Arc<ServerContext>,
     node: &MatterNodeData,
@@ -247,21 +253,31 @@ fn is_unreachable(error: &crate::protocol::error::ApiError) -> bool {
     )
 }
 
-/// Whether a node should be sent the time on this pass.
-fn needs_sync(
+/// What a pass does about one node.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Send,
+    /// It asked within [`MIN_RESYNC_GAP`] of its last sync, so it stays due.
+    Wait,
+    Skip,
+}
+
+fn next_step(
     node: &MatterNodeData,
     endpoints: &[u16],
     last_synced: Option<&Instant>,
     asked: bool,
-) -> bool {
+) -> Step {
     if node.is_test_node() || !node.available || endpoints.is_empty() {
-        return false;
+        return Step::Skip;
     }
     match last_synced {
         // Not since this process started: a restart is a reconnect too.
-        None => true,
-        Some(at) if at.elapsed() < MIN_RESYNC_GAP => false,
-        Some(at) => asked || at.elapsed() >= RESYNC_INTERVAL,
+        None => Step::Send,
+        Some(at) if at.elapsed() >= RESYNC_INTERVAL => Step::Send,
+        Some(_) if !asked => Step::Skip,
+        Some(at) if at.elapsed() < MIN_RESYNC_GAP => Step::Wait,
+        Some(_) => Step::Send,
     }
 }
 
@@ -362,6 +378,7 @@ fn lost_its_time(path: &str, value: &Value) -> bool {
 
 /// What the kernel says about the host's own clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum HostClock {
     /// An NTP client (chrony, systemd-timesyncd, ntpd) is disciplining it.
     Synchronized,
@@ -463,38 +480,38 @@ mod tests {
     #[test]
     fn a_node_is_synced_once_per_run_then_daily_or_when_it_asks() {
         let alpstuga = node(1, true, &["0/56/0"]);
-        let endpoints = [0];
+        let step = |last_synced: Option<Instant>, asked| {
+            next_step(&alpstuga, &[0], last_synced.as_ref(), asked)
+        };
 
-        assert!(
-            needs_sync(&alpstuga, &endpoints, None, false),
-            "first sight"
-        );
-        let just_now = Instant::now();
-        assert!(!needs_sync(&alpstuga, &endpoints, Some(&just_now), false));
-        assert!(
-            !needs_sync(&alpstuga, &endpoints, Some(&just_now), true),
-            "a request straight after a sync waits out the gap"
-        );
+        assert_eq!(step(None, false), Step::Send, "first sight");
+        assert_eq!(step(Some(Instant::now()), false), Step::Skip);
         if let Some(a_while_ago) = Instant::now().checked_sub(MIN_RESYNC_GAP * 2) {
-            assert!(needs_sync(&alpstuga, &endpoints, Some(&a_while_ago), true));
-            assert!(!needs_sync(
-                &alpstuga,
-                &endpoints,
-                Some(&a_while_ago),
-                false
-            ));
+            assert_eq!(step(Some(a_while_ago), true), Step::Send);
+            assert_eq!(step(Some(a_while_ago), false), Step::Skip);
         }
         if let Some(yesterday) = Instant::now().checked_sub(RESYNC_INTERVAL) {
-            assert!(needs_sync(&alpstuga, &endpoints, Some(&yesterday), false));
+            assert_eq!(step(Some(yesterday), false), Step::Send);
         }
     }
 
     #[test]
+    fn a_request_straight_after_a_sync_is_kept_for_later() {
+        let alpstuga = node(1, true, &["0/56/0"]);
+        assert_eq!(
+            next_step(&alpstuga, &[0], Some(&Instant::now()), true),
+            Step::Wait
+        );
+    }
+
+    #[test]
     fn unreachable_and_clockless_nodes_are_left_alone() {
-        assert!(!needs_sync(&node(1, false, &["0/56/0"]), &[0], None, true));
-        assert!(!needs_sync(&node(2, true, &["1/6/0"]), &[], None, true));
+        let unreachable = node(1, false, &["0/56/0"]);
+        let clockless = node(2, true, &["1/6/0"]);
         let test_node = node(0xFFFF_FFFE_0000_0001, true, &["0/56/0"]);
-        assert!(!needs_sync(&test_node, &[0], None, true));
+        assert_eq!(next_step(&unreachable, &[0], None, true), Step::Skip);
+        assert_eq!(next_step(&clockless, &[], None, true), Step::Skip);
+        assert_eq!(next_step(&test_node, &[0], None, true), Step::Skip);
     }
 
     #[test]
