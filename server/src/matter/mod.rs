@@ -3,10 +3,10 @@ pub mod actor;
 // Linux.
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
 pub mod ble;
-pub mod clusters;
-pub mod commissioning;
+pub(crate) mod clusters;
+pub(crate) mod commissioning;
 pub mod controller;
-pub mod interaction;
-pub mod spake2p_verifier;
-pub mod tlv_json;
-pub mod wire_naming;
+pub(crate) mod interaction;
+pub(crate) mod spake2p_verifier;
+pub(crate) mod tlv_json;
+pub(crate) mod wire_naming;

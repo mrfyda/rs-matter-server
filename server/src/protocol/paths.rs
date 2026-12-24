@@ -17,12 +17,6 @@ pub struct ParsedPath {
     pub attribute: Option<u32>,
 }
 
-impl ParsedPath {
-    pub fn has_wildcard(self) -> bool {
-        self.endpoint.is_none() || self.cluster.is_none() || self.attribute.is_none()
-    }
-}
-
 /// Render a concrete path back into wire form.
 pub fn format_path(endpoint: u16, cluster: u32, attribute: u32) -> String {
     format!("{}/{}/{}", endpoint, cluster, attribute)
@@ -122,7 +116,6 @@ mod tests {
         let wildcard = parse_path("*/6/*").unwrap();
         assert_eq!(wildcard.endpoint, None);
         assert_eq!(wildcard.cluster, Some(6));
-        assert!(wildcard.has_wildcard());
     }
 
     #[test]

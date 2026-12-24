@@ -3,11 +3,11 @@
 //! The API, the responder and the background loops all hold a [`ServerContext`]
 //! and meet nowhere else. What has to survive a restart is in `storage`.
 
-pub mod confirmations;
-pub mod events;
+pub(crate) mod confirmations;
+pub(crate) mod events;
 pub mod firmware;
-pub mod subscriptions;
-pub mod thread_diagnostics;
+pub(crate) mod subscriptions;
+pub(crate) mod thread_diagnostics;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};

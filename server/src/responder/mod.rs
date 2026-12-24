@@ -39,10 +39,10 @@
 //!   an ICD's check-in.
 //!
 
-pub mod checkin;
-pub mod ota_provider;
-pub mod reports;
-pub mod webrtc;
+pub(crate) mod checkin;
+pub(crate) mod ota_provider;
+pub(crate) mod reports;
+pub(crate) mod webrtc;
 
 use std::num::NonZeroU8;
 use std::path::PathBuf;

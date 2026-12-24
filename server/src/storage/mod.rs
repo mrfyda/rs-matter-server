@@ -4,10 +4,10 @@
 //! protocol promises to survive a restart — nodes, interview results,
 //! credentials, the node-id counter, the fabric label — lives here.
 
-pub mod blobs;
+pub(crate) mod blobs;
 pub mod config;
 pub mod nodes;
-pub mod thread_dataset;
+pub(crate) mod thread_dataset;
 
 pub use config::ConfigStore;
 pub use nodes::{InterviewDiff, NodeStore, StoredNode};

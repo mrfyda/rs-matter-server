@@ -121,7 +121,7 @@ not:
 | the `config` namespace | `config.json` | ✅ Fabric label, node-id counter, and the Wi-Fi and Thread credential lists. |
 | the cached attribute values | — | ⚠️ Not copied, by decision. matter.js stores them decoded into its own object model; each node is re-read instead, on its first poll after startup, and reports unavailable with no attributes until then — a window of one poll interval on the first boot after the import, and nothing after. Not worth teaching this importer matter.js's object model. |
 | sessions and CASE resumption records | — | ❌ Dropped; a fresh CASE handshake replaces them. |
-| subscription state | — | ❌ Dropped; this server polls (gap 1 below). |
+| subscription state | — | ❌ Dropped; this server subscribes again. |
 
 The `wal`, `file` and `json` storage drivers are read; `sqlite` is not, and is
 reported with the command that converts it. The source directory is never
@@ -142,7 +142,7 @@ What closing each one takes, and what it takes to prove closed, is in
 
 1. **Subscriptions run; node events do not.** Every node is subscribed to — a
    wildcard subscription over attributes *and* events, established by
-   `crate::monitor`, its reports consumed by `matter::reports`. The attribute
+   `crate::monitor`, its reports consumed by `responder::reports`. The attribute
    half is proven on hardware: the plug accepts the subscription and a change
    made at the device arrives as `attribute_updated` with no poll involved.
 
@@ -236,7 +236,7 @@ What closing each one takes, and what it takes to prove closed, is in
    dependency decision — CoAP over DTLS — before it is a coding one; the
    roadmap has the options.
 6. **No update has run against a device.** The whole provider side is built —
-   `matter::responder` hosts the OTA Software Update Provider cluster,
+   `responder` hosts the OTA Software Update Provider cluster,
    `update_node` grants the device access and announces this server to it,
    and the image goes out over BDX — for an image uploaded here through
    `POST /ota-upload/<id>` and, now, for one the CSA ledger publishes: it is

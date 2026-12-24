@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use rs_matter_server::api::COMMANDS;
 use rs_matter_server::protocol::model::MatterNodeData;
 use rs_matter_server::storage::StoredNode;
-use rs_matter_server::ws::{test_start, test_start_with, TestServer};
+use rs_matter_server::ws::testing::{test_start, test_start_with, TestServer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::{connect_async, tungstenite as ws_lib, MaybeTlsStream, WebSocketStream};

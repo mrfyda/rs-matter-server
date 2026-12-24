@@ -25,9 +25,9 @@
 //! The source directory is only ever read. A user who wants to go back to
 //! matterjs-server points it at the same directory and finds it untouched.
 
-pub mod model;
-pub mod store;
-pub mod value;
+pub(crate) mod model;
+pub(crate) mod store;
+pub(crate) mod value;
 
 use std::path::Path;
 

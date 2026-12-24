@@ -15,7 +15,7 @@
 //! behind one of those cannot be collected this way.
 //!
 //! Everything here blocks — it is `ureq` — and runs on the collection thread
-//! `api::thread_diagnostics` spawns, never on the Matter executor. The names
+//! `state::thread_diagnostics` spawns, never on the Matter executor. The names
 //! of the types asked for and the keys read back are ot-br-posix's own
 //! (`src/rest/names.hpp` and `diagnostic_types.hpp`), not the reference's,
 //! where the two disagree.
@@ -176,10 +176,6 @@ impl Client {
             base_url: base_url.trim_end_matches('/').to_string(),
             agent: ureq::AgentBuilder::new().build(),
         }
-    }
-
-    pub fn base_url(&self) -> &str {
-        &self.base_url
     }
 
     /// Whether this is a border router's REST API, and which one.
@@ -884,7 +880,7 @@ fn normalize_key(key: &str) -> String {
 }
 
 /// A border router that answers scripted responses, for the tests here and
-/// in `api::thread_diagnostics`.
+/// in `state::thread_diagnostics`.
 #[cfg(test)]
 pub mod mock {
     use std::io::{BufRead, BufReader, Read, Write};

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use rs_matter_server::ws::test_start;
+use rs_matter_server::ws::testing::test_start;
 use socket2::{Domain, Socket, Type};
 
 /// Both tests count this process's descriptors.

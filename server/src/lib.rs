@@ -16,10 +16,10 @@
 //! - `protocol`  — the wire contract: envelopes, models, events, paths
 
 pub mod api;
-pub mod clients;
-pub mod confirm;
+mod clients;
+mod confirm;
 pub mod matter;
-pub mod mdns;
+mod mdns;
 pub mod migrate;
 pub mod monitor;
 pub mod protocol;
@@ -27,9 +27,12 @@ pub mod responder;
 pub mod server;
 pub mod state;
 pub mod storage;
-pub mod time_sync;
+mod time_sync;
 pub mod updates;
+#[cfg(feature = "test-support")]
 pub mod ws;
+#[cfg(not(feature = "test-support"))]
+mod ws;
 
 /// The version this build reports, over `--version` and in `sdk_version`.
 ///

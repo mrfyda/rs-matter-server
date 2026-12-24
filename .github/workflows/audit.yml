@@ -1,0 +1,24 @@
+name: Audit
+
+# Apart from CI, because passing CI on main is what releases a commit: a new
+# advisory about a dependency must not hold up a fix.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  pull_request:
+    paths: ['server/Cargo.lock']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install --locked cargo-audit
+      # Fails on a vulnerability; an unmaintained crate is only reported.
+      - run: cargo audit --file server/Cargo.lock

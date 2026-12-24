@@ -21,7 +21,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde_json::{Map, Value};
 
-use rs_matter::error::{Error, ErrorCode};
+use rs_matter::error::Error;
 use rs_matter::tlv::{TLVElement, TLVTag, TLVValue, TLVWrite, TlvError};
 
 use crate::protocol::error::ApiError;
@@ -318,14 +318,6 @@ pub fn attribute_value_from_json(
         .and_then(|cluster| cluster.attribute_kind(attribute_id))
         .unwrap_or(&FieldKind::Other);
     from_json(value, kind)
-}
-
-/// Map a TLV write failure onto the protocol's SDK error.
-pub fn write_error(error: Error) -> ApiError {
-    if error.code() == ErrorCode::NoSpace {
-        return ApiError::invalid_args("Payload is too large to encode");
-    }
-    ApiError::sdk(format!("Failed to encode payload: {:?}", error))
 }
 
 #[cfg(test)]

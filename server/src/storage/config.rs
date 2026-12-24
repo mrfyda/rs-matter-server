@@ -5,7 +5,6 @@
 //! secrets are write-only: [`CredentialSummaries`] is the only view that leaves
 //! this module, and it carries no passwords or datasets.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -350,19 +349,6 @@ impl ConfigStore {
 
     pub fn thread_credentials_set(&self) -> bool {
         self.data.lock().unwrap().thread_dataset.is_some()
-    }
-
-    /// Every stored dataset, for the Thread diagnostics registry.
-    pub fn all_thread_datasets(&self) -> BTreeMap<String, String> {
-        let data = self.data.lock().unwrap();
-        let mut all = BTreeMap::new();
-        if let Some(dataset) = &data.thread_dataset {
-            all.insert(DEFAULT_CREDENTIAL_ID.to_string(), dataset.clone());
-        }
-        for entry in &data.additional_thread {
-            all.insert(entry.id.clone(), entry.dataset.clone());
-        }
-        all
     }
 
     // -- ICD check-in registrations ----------------------------------------

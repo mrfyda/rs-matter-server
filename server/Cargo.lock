@@ -2440,6 +2440,7 @@ dependencies = [
  "nix",
  "rand_core",
  "rs-matter",
+ "rs-matter-server",
  "serde",
  "serde_json",
  "sha2",

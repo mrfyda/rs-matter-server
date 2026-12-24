@@ -6,15 +6,15 @@
 //! rs-matter. That is what lets the whole command surface be exercised by the
 //! contract tests without a radio.
 
-pub mod commissioning;
-pub mod fabrics;
-pub mod icd;
-pub mod interaction;
-pub mod network;
-pub mod nodes;
-pub mod ota;
+pub(crate) mod commissioning;
+pub(crate) mod fabrics;
+pub(crate) mod icd;
+pub(crate) mod interaction;
+pub(crate) mod network;
+pub(crate) mod nodes;
+pub(crate) mod ota;
 pub mod server_info;
-pub mod webrtc;
+pub(crate) mod webrtc;
 
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::message::Args;

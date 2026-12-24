@@ -13,7 +13,7 @@
 //! **Why an SDP needs the TCP transport.** An offer or answer carries a
 //! session description of several kilobytes, and MRP's payload is about one.
 //! A peer only sends the large form to a node that advertises TCP support,
-//! which is why `ws::run` binds a TCP listener beside the UDP socket and
+//! which is why `server::run` binds a TCP listener beside the UDP socket and
 //! advertises it.
 
 use std::sync::Arc;

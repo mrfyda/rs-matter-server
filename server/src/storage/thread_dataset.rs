@@ -25,11 +25,6 @@ pub struct OperationalDataset {
 }
 
 impl OperationalDataset {
-    /// MeshCoP diagnostics need both secrets to petition the Border Router.
-    pub fn supports_meshcop(&self) -> bool {
-        self.has_pskc && self.has_network_key
-    }
-
     /// The extended PAN id as raw bytes.
     ///
     /// `ConnectNetwork` identifies a Thread network by these bytes, where a
@@ -129,7 +124,6 @@ mod tests {
         let dataset = decode(&sample()).unwrap();
         assert_eq!(dataset.network_name.as_deref(), Some("MyThreadNet"));
         assert_eq!(dataset.ext_pan_id.as_deref(), Some("1122334455667788"));
-        assert!(dataset.supports_meshcop());
     }
 
     #[test]
@@ -139,7 +133,6 @@ mod tests {
                 .unwrap();
         assert!(!dataset.has_pskc);
         assert!(dataset.has_network_key);
-        assert!(!dataset.supports_meshcop());
     }
 
     #[test]
