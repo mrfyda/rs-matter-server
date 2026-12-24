@@ -152,8 +152,10 @@ What closing each one takes, and what it takes to prove closed, is in
 
    Polling remains for the two cases where it is the answer: a node that will
    not subscribe, and a subscription silent for twice its `max_interval`.
-   Changes this controller *caused* are read back from the target endpoint as
-   soon as the command returns, which beats waiting for the device's report.
+   Changes this controller *caused* are left to the device's own report, and
+   read back only if none comes within two seconds. Reading back at once raced
+   the report, and a stale answer that landed last stayed. A node without a
+   subscription is still read back at once.
 
    What the first hardware run cost, recorded because it is the argument for
    doing this sooner: a report carries only what changed and was being applied
@@ -184,8 +186,9 @@ What closing each one takes, and what it takes to prove closed, is in
    had to change: the monitor already marks the node unavailable and retries
    it, and that retry is now the one that gets through. Expect the operation
    in flight when the device went away to fail, and the node to come back on
-   the monitor's next attempt — within `offline_interval` (five minutes) of
-   being marked unavailable — rather than at the next restart.
+   one of the monitor's next attempts — 15 seconds after being marked
+   unavailable, then at doubling intervals up to `offline_interval` (five
+   minutes) — rather than at the next restart.
 
    That is read from rs-matter's source, not seen on a device; the run that
    proves it is in docs/HARDWARE-TESTING.md. It matters more than it looks:

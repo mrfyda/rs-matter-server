@@ -11,9 +11,11 @@
 //! that moves an attribute used to serialise and fsync the whole store, some
 //! 4 ms per report on a Pi's SD card and growing with node count, and a busy
 //! fabric reports far more often than that is worth. A writer thread folds
-//! everything that changed within a couple of seconds into one write, and
-//! the store is flushed on the way out so nothing pending is lost to a clean
-//! shutdown.
+//! everything that changed within a few minutes into one write, and the store
+//! is flushed on the way out so nothing pending is lost to a clean shutdown.
+//!
+//! So `save_soon` is only for what the devices hold and are read for again
+//! after a restart: attribute values, reachability, addresses.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -59,9 +61,9 @@ struct Snapshot {
     nodes: Vec<StoredNode>,
 }
 
-/// How often coalesced writes go to disk at most. Long enough to fold a
-/// burst of reports into one write, short enough that a crash loses little.
-const WRITE_INTERVAL: Duration = Duration::from_secs(2);
+/// How often coalesced writes go to disk at most. Each one rewrites the whole
+/// store, which every couple of seconds is gigabytes a day on an SD card.
+const WRITE_INTERVAL: Duration = Duration::from_secs(300);
 /// How long the writer thread waits for more work before it stands down; a
 /// quiet fabric should not keep a thread for nothing.
 const WRITER_IDLE: Duration = Duration::from_secs(60);
@@ -78,7 +80,6 @@ struct WriterState {
 }
 
 /// Thread-safe, optionally file-backed node store.
-#[derive(Default)]
 pub struct NodeStore {
     nodes: Mutex<BTreeMap<u64, StoredNode>>,
     path: Option<PathBuf>,
@@ -86,6 +87,20 @@ pub struct NodeStore {
     wake: Condvar,
     /// How many times the file has been written, for tests and diagnostics.
     writes: AtomicUsize,
+    write_interval: Duration,
+}
+
+impl Default for NodeStore {
+    fn default() -> Self {
+        Self {
+            nodes: Mutex::default(),
+            path: None,
+            writer: Mutex::default(),
+            wake: Condvar::new(),
+            writes: AtomicUsize::new(0),
+            write_interval: WRITE_INTERVAL,
+        }
+    }
 }
 
 impl NodeStore {
@@ -122,6 +137,7 @@ impl NodeStore {
             }),
             wake: Condvar::new(),
             writes: AtomicUsize::new(0),
+            write_interval: WRITE_INTERVAL,
         })
     }
 
@@ -418,6 +434,11 @@ impl NodeStore {
         })
     }
 
+    pub fn attribute(&self, node_id: u64, path: &str) -> Option<Value> {
+        let nodes = self.nodes.lock().unwrap();
+        nodes.get(&node_id)?.data.attributes.get(path).cloned()
+    }
+
     /// Record a single attribute value, reporting the node only when the value
     /// actually changed.
     pub fn set_attribute(&self, node_id: u64, path: &str, value: Value) -> Option<MatterNodeData> {
@@ -486,7 +507,7 @@ fn writer_loop(weak_store: Weak<NodeStore>) {
         // Not sooner than the interval after the last write, whoever wrote.
         let due = writer
             .last_write
-            .map(|last| last + WRITE_INTERVAL)
+            .map(|last| last + store.write_interval)
             .unwrap_or_else(Instant::now);
         drop(writer);
         // Do not keep the store alive while waiting for the write interval.
@@ -751,13 +772,20 @@ mod tests {
         assert_eq!(reloaded.highest_node_id(), Some(5));
     }
 
+    /// A store whose write interval a test can wait out.
+    fn quick_store(path: &Path) -> Arc<NodeStore> {
+        let mut store = NodeStore::load(path).unwrap();
+        store.write_interval = Duration::from_secs(1);
+        Arc::new(store)
+    }
+
     /// A burst of changes is one write, not one per change — and the write
     /// happens, without anyone asking for it again.
     #[test]
     fn a_burst_of_soon_saves_is_one_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nodes.json");
-        let store = Arc::new(NodeStore::load(&path).unwrap());
+        let store = quick_store(&path);
         store.upsert(StoredNode::new(MatterNodeData::new(1, "t".into())));
 
         for i in 0..50 {
@@ -786,7 +814,7 @@ mod tests {
     #[test]
     fn soon_saves_are_paced_by_the_last_write() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(NodeStore::load(dir.path().join("nodes.json")).unwrap());
+        let store = quick_store(&dir.path().join("nodes.json"));
         store.upsert(StoredNode::new(MatterNodeData::new(1, "t".into())));
 
         // An immediate save counts as the last write, so the soon-save that

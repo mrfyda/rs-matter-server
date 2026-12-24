@@ -280,17 +280,49 @@ fn main() -> anyhow::Result<()> {
     // thread's size is fixed by the time this runs. Nothing crosses into it
     // but `Args` — the Matter stack is not `Send`, so it is built over there.
     const SERVER_STACK_SIZE: usize = 64 * 1024 * 1024;
+    let stop = stop_on_signal()?;
     std::thread::Builder::new()
         .name("rs-matter-server".into())
         .stack_size(SERVER_STACK_SIZE)
-        .spawn(move || serve(args))
+        .spawn(move || serve(args, stop))
         .map_err(|error| anyhow::anyhow!("starting the server thread: {}", error))?
         .join()
         .map_err(|_| anyhow::anyhow!("the server thread panicked"))?
 }
 
+/// Turn the first SIGTERM or SIGINT into a stop request, and exit at once on a
+/// second.
+///
+/// A container's first process ignores a signal it does not handle, so without
+/// this `docker stop` waits out its grace period and then kills the server.
+///
+/// Must run before any other thread starts: a thread inherits its signal mask
+/// from the one that spawns it, and a thread without this one takes the signal
+/// the default way.
+fn stop_on_signal() -> anyhow::Result<async_channel::Receiver<()>> {
+    use nix::sys::signal::{SigSet, Signal};
+
+    let signals = SigSet::from_iter([Signal::SIGTERM, Signal::SIGINT]);
+    signals.thread_block()?;
+
+    let (request, stop) = async_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            if let Ok(signal) = signals.wait() {
+                log::info!("{} received; shutting down", signal);
+                let _ = request.send_blocking(());
+            }
+            if let Ok(signal) = signals.wait() {
+                log::warn!("{} received again; exiting at once", signal);
+                std::process::exit(1);
+            }
+        })?;
+    Ok(stop)
+}
+
 /// Everything from the fabric onwards, on the server thread.
-fn serve(args: Args) -> anyhow::Result<()> {
+fn serve(args: Args, stop: async_channel::Receiver<()>) -> anyhow::Result<()> {
     // Read the source before touching our own storage: a source that cannot be
     // imported must not leave a freshly created fabric of our own behind,
     // because that is the state a retry would then refuse to import into.
@@ -363,5 +395,5 @@ fn serve(args: Args) -> anyhow::Result<()> {
         },
     };
 
-    async_std::task::block_on(ws::run(server, controller, nodes, config))
+    async_std::task::block_on(ws::run(server, controller, nodes, config, stop))
 }

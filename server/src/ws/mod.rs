@@ -45,12 +45,13 @@ pub struct ServerConfig {
     pub monitor: MonitorConfig,
 }
 
-/// Start the server and run until the Matter transport stops.
+/// Start the server and run until the Matter transport stops or `stop` says to.
 pub async fn run(
     config: ServerConfig,
     controller: MatterController,
     nodes: Arc<NodeStore>,
     store: Arc<ConfigStore>,
+    stop: async_channel::Receiver<()>,
 ) -> Result<()> {
     let listener = TcpListener::bind(config.listen)?;
     listener.set_nonblocking(true)?;
@@ -103,6 +104,11 @@ pub async fn run(
     {
         let context = context.clone();
         thread::spawn(move || block_on(monitor::run(context, monitor_config)));
+    }
+
+    {
+        let context = context.clone();
+        thread::spawn(move || crate::confirm::run(context));
     }
 
     // Time synchronization, when asked for, is driven by the event stream and
@@ -165,7 +171,10 @@ pub async fn run(
         actor::run(actor_context, requests),
         accept_loop(listener, shutdown.clone(), context.clone()),
     );
-    futures_lite::future::or(network, work).await;
+    let stopped = async {
+        let _ = stop.recv().await;
+    };
+    futures_lite::future::or(stopped, futures_lite::future::or(network, work)).await;
 
     // Tell every listening client before the socket goes away; a client that
     // sees this reconnects instead of waiting for a timeout.

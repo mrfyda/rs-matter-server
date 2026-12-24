@@ -177,8 +177,8 @@ tools/ws.py --listen ping_node node_id=1
 
 rs-matter logs `Peer did not acknowledge; marking the session as expired`, and
 the node goes `available: false`. A pass is a `node_updated` with
-`available: true` within five minutes of that, the interval at which the
-monitor retries an unavailable node.
+`available: true` on one of the monitor's next attempts, which come after 15
+seconds and then at doubling intervals up to five minutes.
 
 ### Devices are sent the time
 
