@@ -16,14 +16,14 @@ use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV6};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use serde_json::Value;
 
 use rs_matter::crypto::{CanonPkcSecretKey, Crypto};
 use rs_matter::im::AttrPath;
-use rs_matter::transport::network::mdns::CommissionableFilter;
+use rs_matter::transport::network::mdns::{CommissionableFilter, MdnsBrowseMatch, MdnsBrowseQuery};
 use rs_matter::transport::network::Address;
 use rs_matter::Matter;
 
@@ -711,8 +711,6 @@ fn read_fabric_info(matter: &Matter<'_>) -> Result<FabricInfo, ApiError> {
 
 /// Browse for commissionable devices.
 ///
-/// rs-matter's browse is a rendezvous that yields one match at a time, so
-/// enumerating means asking repeatedly while excluding the ids already seen.
 /// The TXT record details the protocol can carry (vendor, product, device name)
 /// are not surfaced by that API, so entries report what discovery does give:
 /// the instance id and the address it answered on.
@@ -723,38 +721,79 @@ async fn discover(
     limit: usize,
 ) -> Result<MatterOutcome, ApiError> {
     let mut found = Vec::new();
-    let mut seen: Vec<u64> = Vec::new();
-
-    while found.len() < limit {
-        match matter
-            .transport()
-            .browse_commissionable(&filter, &seen, timeout_ms)
-            .await
-        {
-            Ok((address, instance_id)) => {
-                let (ip, port) = match address {
-                    Address::Udp(socket) => (socket.ip().to_string(), socket.port()),
-                    other => (format!("{:?}", other), 0),
-                };
-                found.push(CommissionableNodeData {
-                    instance_name: Some(format!("{:016X}", instance_id)),
-                    port: Some(port),
-                    addresses: Some(vec![ip]),
-                    long_discriminator: filter.discriminator,
-                    vendor_id: filter.vendor_id,
-                    product_id: filter.product_id,
-                    device_type: filter.device_type,
-                    ..CommissionableNodeData::default()
-                });
-                seen.push(instance_id);
-            }
-            // Nothing further matched within the browse window: the
-            // enumeration is complete, not failed.
-            Err(_) => break,
+    for instance_id in browse(matter, &filter, timeout_ms).await {
+        if found.len() == limit {
+            break;
         }
+        let Some(address) = resolve(matter, instance_id).await else {
+            continue;
+        };
+        let (ip, port) = match address {
+            Address::Udp(socket) => (socket.ip().to_string(), socket.port()),
+            other => (format!("{:?}", other), 0),
+        };
+        found.push(CommissionableNodeData {
+            instance_name: Some(format!("{:016X}", instance_id)),
+            port: Some(port),
+            addresses: Some(vec![ip]),
+            long_discriminator: filter.discriminator,
+            vendor_id: filter.vendor_id,
+            product_id: filter.product_id,
+            device_type: filter.device_type,
+            ..CommissionableNodeData::default()
+        });
     }
 
     Ok(MatterOutcome::Discovered(found))
+}
+
+/// The instance ids of the commissionable devices that answer within `window_ms`.
+async fn browse(matter: &Matter<'_>, filter: &CommissionableFilter, window_ms: u32) -> Vec<u64> {
+    let query = MdnsBrowseQuery::Commissionable(filter.clone());
+    let mut ids = Vec::new();
+    let browsed = matter
+        .transport()
+        .browse(&query, window_ms, |found| {
+            if let MdnsBrowseMatch::Commissionable { id } = found {
+                ids.push(id);
+            }
+        })
+        .await;
+    if let Err(error) = browsed {
+        log::warn!("Could not browse for devices: {:?}", error.code());
+    }
+    ids
+}
+
+/// The best address of a device [`browse`] found.
+async fn resolve(matter: &Matter<'_>, instance_id: u64) -> Option<Address> {
+    let addresses = matter
+        .transport()
+        .resolve_commissionable_addrs(instance_id)
+        .await;
+    addresses.ok()?.first().copied()
+}
+
+/// Find one device matching a filter.
+async fn find_commissionable(
+    matter: &Matter<'_>,
+    filter: &CommissionableFilter,
+    timeout_ms: u32,
+) -> Option<Address> {
+    // A browse reports nothing until its window ends, so each one is short.
+    const WINDOW_MS: u32 = 1_000;
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+    loop {
+        for instance_id in browse(matter, filter, WINDOW_MS).await {
+            if let Some(address) = resolve(matter, instance_id).await {
+                return Some(address);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+    }
 }
 
 async fn commission<C: Crypto + Clone>(
@@ -782,17 +821,13 @@ async fn commission<C: Crypto + Clone>(
         }
         CommissionTarget::Address { address } => parse_address(&address)?,
         CommissionTarget::Discovered { filter, timeout_ms } => {
-            let (address, _) = context
-                .matter
-                .transport()
-                .browse_commissionable(&filter, &[], timeout_ms)
+            find_commissionable(context.matter, &filter, timeout_ms)
                 .await
-                .map_err(|_| {
+                .ok_or_else(|| {
                     ApiError::commission_failed(
-                        "No commissionable device matching the pairing code was found on the network",
-                    )
-                })?;
-            address
+                "No commissionable device matching the pairing code was found on the network",
+            )
+                })?
         }
     };
 

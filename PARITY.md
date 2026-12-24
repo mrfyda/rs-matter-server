@@ -166,33 +166,20 @@ What closing each one takes, and what it takes to prove closed, is in
    mean different things depending on where the values came from; see
    `storage::nodes::Coverage`.
 
-2. **A device that reboots should be reached again without a restart —
-   fixed upstream, not yet shown on hardware.** A rebooted device forgets its
-   CASE session. Under rs-matter 0.3 the controller kept its side, MRP giving
-   up (`Too many retransmissions`) cleared only that exchange's state, and
-   `Exchange::initiate` went on reusing the session, so every later operation
-   went out on a session the device would not answer — until this server
-   restarted and the in-memory session table went with it.
-
-   Measured then: the device rebooted at 22:24:08 by its own uptime attribute
-   and pinged in 5 ms throughout; every read failed with a 45 s timeout for
-   the ten minutes it was tried; a restart established fresh CASE in 3 s.
-
-   rs-matter 0.4.1 makes the change this gap asked of it. When MRP gives up
-   on a message sent over a CASE session, the session is marked expired
+2. **A device that reboots is reached again without a restart, but not yet
+   seen on hardware.** A rebooted device forgets its CASE session. When MRP
+   gives up on a message sent over one, rs-matter marks the session expired
    (`Peer did not acknowledge; marking the session as expired`, logged at
-   `warn`), and `Transport::initiate` skips an expired session, so the next
-   operation re-resolves the device and establishes fresh CASE. Nothing here
-   had to change: the monitor already marks the node unavailable and retries
-   it, and that retry is now the one that gets through. Expect the operation
-   in flight when the device went away to fail, and the node to come back on
-   one of the monitor's next attempts — 15 seconds after being marked
-   unavailable, then at doubling intervals up to `offline_interval` (five
-   minutes) — rather than at the next restart.
+   `warn`), and the next operation resolves the device again and establishes a
+   fresh one. Expect the operation in flight when the device went away to fail,
+   and the node to come back on one of the monitor's next attempts: 15 seconds
+   after being marked unavailable, then at doubling intervals up to
+   `offline_interval` (five minutes).
 
-   That is read from rs-matter's source, not seen on a device; the run that
-   proves it is in docs/HARDWARE-TESTING.md. It matters more than it looks:
-   every firmware update ends in a reboot, and so does every power cut.
+   Seen with rs-matter's example light, restarted under a running server:
+   controllable again after 10 s. The run that proves it on a device is in
+   docs/HARDWARE-TESTING.md. It matters more than it looks: every firmware
+   update ends in a reboot, and so does every power cut.
 
    `ping_node` still reads one attribute over the session rather than
    trusting that the session exists, so a node that has gone away answers
@@ -223,17 +210,12 @@ What closing each one takes, and what it takes to prove closed, is in
    and macOS remains out of reach because the BTP Central backends are
    `target_os = "linux"`.
 
-4. **The IPv6 leg of the mDNS browser is unverified.** The one-shot browser
-   now asks over both families — the IPv4 group, and `ff02::fb` once per
-   interface that holds an IPv6 address, with the interface as the scope id —
-   and folds both sets of answers into one instance map. Each send is best
-   effort, so a network with one family only loses nothing. But every
-   hardware run so far predates it: `discover` and `get_node_ip_addresses`
-   have only ever been seen returning the IPv4 address, and whether a real
-   device's AAAA answer now arrives, and arrives first, is what the next rig
-   has to show. A Thread device has no IPv4 address at all and is only found
-   through its border router's advertisement, so this is also the first
-   chance of finding one on an IPv6-only network.
+4. **The mDNS browser has not found a device over IPv6 on hardware.** It asks
+   over both families, and `discover` returns the IPv4, unique local and
+   link-local addresses of rs-matter's example light. Every hardware run so far
+   saw IPv4 addresses alone, because on Linux the IPv6 socket could not be
+   opened. A Thread device has no IPv4 address at all and is only found through
+   its border router's advertisement, so that is the run left to do.
 5. **Thread diagnostics have not met a Border Router.** Collection over the
    OpenThread REST API is built — probe `/node` on each Border Router's
    routable addresses, refresh the device directory, one

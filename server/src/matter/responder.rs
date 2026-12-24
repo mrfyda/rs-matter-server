@@ -47,17 +47,14 @@ use rs_matter::bdx::{Bdx, BdxBuffer, PROTO_ID_BDX};
 use rs_matter::crypto::Crypto;
 use rs_matter::dm::clusters::app::webrtc_req;
 use rs_matter::dm::clusters::desc::{ClusterHandler as _, DescHandler};
-use rs_matter::dm::clusters::net_comm::NetworkType;
 use rs_matter::dm::clusters::ota_prov::{self, OtaBdxHandler, OtaProviderHandler};
 use rs_matter::dm::devices::DEV_TYPE_OTA_PROVIDER;
-use rs_matter::dm::networks::eth::EthNetwork;
-use rs_matter::dm::networks::wireless::NoopWirelessNetCtl;
 use rs_matter::dm::{Async, Dataver, EmptyHandler, Endpoint, Node};
 use rs_matter::im::{InteractionModel, InteractionModelState, PROTO_ID_INTERACTION_MODEL};
 use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::{ChainedExchangeHandler, Responder};
 use rs_matter::sc::SecureChannel;
-use rs_matter::transport::exchange::MatterBuffers;
+use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::storage::pooled::PooledBuffers;
 use rs_matter::Matter;
 use rs_matter::{clusters, devices};
@@ -128,8 +125,7 @@ pub async fn run<'a, C: Crypto + Clone>(
     context: Arc<ServerContext>,
 ) {
     let buffers: MatterBuffers<BUFFER_POOL> = MatterBuffers::new();
-    let state: InteractionModelState<EthNetwork<'_>, SUBSCRIPTIONS, EVENTS_BUFFER> =
-        InteractionModelState::new(EthNetwork::new_default());
+    let state: InteractionModelState<SUBSCRIPTIONS, EVENTS_BUFFER> = InteractionModelState::new();
     let kv = matter.kv(DirKvBlobStore::new(storage_path));
 
     let reports = ReportReceiver::new(context.clone());
@@ -154,6 +150,7 @@ pub async fn run<'a, C: Crypto + Clone>(
             },
             OtaProviderHandler::new(
                 Dataver::new_rand(&mut UnwrapErr(getrandom::SysRng)),
+                matter,
                 &images,
             )
             .adapt(),
@@ -165,6 +162,7 @@ pub async fn run<'a, C: Crypto + Clone>(
             },
             WebRtcRequestor::new(
                 webrtc_context,
+                matter,
                 Dataver::new_rand(&mut UnwrapErr(getrandom::SysRng)),
             )
             .adapt(),
@@ -176,10 +174,6 @@ pub async fn run<'a, C: Crypto + Clone>(
         &buffers,
         (CONTROLLER_NODE, handlers),
         &kv,
-        // A controller does not commission itself onto a network, so the
-        // NetworkCommissioning side of the Interaction Model has nothing to
-        // drive.
-        NoopWirelessNetCtl::new(NetworkType::Ethernet),
         &reports,
         &state,
     );
@@ -194,7 +188,7 @@ pub async fn run<'a, C: Crypto + Clone>(
     let handler = ChainedExchangeHandler::new(
         PROTO_ID_INTERACTION_MODEL,
         &data_model,
-        SecureChannel::new_with_handler(crypto, &data_model, check_ins),
+        SecureChannel::new_with_handler(matter, crypto, &data_model, check_ins),
     )
     .chain(
         PROTO_ID_BDX,

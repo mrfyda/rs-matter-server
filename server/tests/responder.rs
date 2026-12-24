@@ -32,7 +32,7 @@ use rs_matter::dm::devices::test::DAC_PRIVKEY;
 use rs_matter::sc::{GeneralCode, OpCode, StatusReport, PROTO_ID_SECURE_CHANNEL};
 use rs_matter::tlv::{TLVTag, TLVWrite};
 use rs_matter::transport::exchange::Exchange;
-use rs_matter::transport::network::tcp::TcpNetwork;
+use rs_matter::transport::network::tcp::{TcpConfig, TcpNetwork, TcpNetworkBuffers};
 use rs_matter::transport::network::{Address, ChainedNetwork};
 use rs_matter::utils::storage::ReadBuf;
 use rs_matter_server::api::{RuntimeInfo, ServerContext};
@@ -100,7 +100,9 @@ fn serve(storage: String, socket: UdpSocket, listener: TcpListener) {
         )
         .expect("a fabric");
         let socket = Async::new(socket).expect("a non-blocking socket");
-        let tcp = TcpNetwork::<2>::new(Async::new(listener).expect("a non-blocking listener"));
+        let listener = Async::new(listener).expect("a non-blocking listener");
+        let buffers: Box<TcpNetworkBuffers> = Box::default();
+        let tcp = TcpNetwork::new(listener, &buffers, &TcpConfig::new()).expect("unused buffers");
         let crypto = default_crypto(UnwrapErr(getrandom::SysRng), DAC_PRIVKEY);
         let send = ChainedNetwork::new(Address::is_tcp, &tcp, &socket);
         let recv = ChainedNetwork::new(Address::is_tcp, &tcp, &socket);
@@ -108,7 +110,12 @@ fn serve(storage: String, socket: UdpSocket, listener: TcpListener) {
             async {
                 let _ = matter.run(&crypto, send, recv, &socket).await;
             },
-            responder::run(&matter, &crypto, PathBuf::from(&storage), context()),
+            or(
+                async {
+                    let _ = tcp.run().await;
+                },
+                responder::run(&matter, &crypto, PathBuf::from(&storage), context()),
+            ),
         ));
     });
     // Let the transport reach its first poll before anything is sent to it.
@@ -142,14 +149,16 @@ fn probe_over(address: impl Fn(u16) -> Address) {
     let client_matter = init_matter(&client_storage, &FabricConfig::default()).expect("a fabric");
     let (client_socket, client_listener, _) = matter_sockets();
     let client_socket = Async::new(client_socket).expect("a non-blocking socket");
-    let client_tcp =
-        TcpNetwork::<2>::new(Async::new(client_listener).expect("a non-blocking listener"));
+    let client_listener = Async::new(client_listener).expect("a non-blocking listener");
+    let client_buffers: Box<TcpNetworkBuffers> = Box::default();
+    let client_tcp = TcpNetwork::new(client_listener, &client_buffers, &TcpConfig::new())
+        .expect("unused buffers");
 
     let crypto = default_crypto(UnwrapErr(getrandom::SysRng), DAC_PRIVKEY);
     let peer = address(port);
 
     let probe = async {
-        let mut exchange = Exchange::initiate_plaintext(&client_matter, &crypto, peer)
+        let mut exchange = Exchange::initiate_plaintext(client_matter.transport(), &crypto, peer)
             .await
             .expect("open an exchange to the server");
 
@@ -207,6 +216,11 @@ fn probe_over(address: impl Fn(u16) -> Address) {
             let recv = ChainedNetwork::new(Address::is_tcp, &client_tcp, &client_socket);
             let _ = client_matter.run(&crypto, send, recv, &client_socket).await;
         },
-        or(probe, timeout),
+        or(
+            async {
+                let _ = client_tcp.run().await;
+            },
+            or(probe, timeout),
+        ),
     ));
 }

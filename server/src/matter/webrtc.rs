@@ -13,8 +13,8 @@
 //! **Why an SDP needs the TCP transport.** An offer or answer carries a
 //! session description of several kilobytes, and MRP's payload is about one.
 //! A peer only sends the large form to a node that advertises TCP support,
-//! which is why `CONTROLLER_DEV_DET` sets `tcp_supported` and `ws::run` binds
-//! a TCP listener beside the UDP socket.
+//! which is why `ws::run` binds a TCP listener beside the UDP socket and
+//! advertises it.
 
 use std::sync::Arc;
 
@@ -33,6 +33,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::ServerContext;
 use crate::protocol::events::Event;
+use rs_matter::{Matter, Transaction};
 
 /// The endpoint this server hosts the requestor cluster on.
 ///
@@ -41,14 +42,19 @@ use crate::protocol::events::Event;
 pub const WEBRTC_REQUESTOR_ENDPOINT: u16 = 0;
 
 /// The camera-facing side of a WebRTC session, as this node hosts it.
-pub struct WebRtcRequestor {
+pub struct WebRtcRequestor<'a> {
     context: Arc<ServerContext>,
+    matter: &'a Matter<'a>,
     dataver: Dataver,
 }
 
-impl WebRtcRequestor {
-    pub fn new(context: Arc<ServerContext>, dataver: Dataver) -> Self {
-        Self { context, dataver }
+impl<'a> WebRtcRequestor<'a> {
+    pub fn new(context: Arc<ServerContext>, matter: &'a Matter<'a>, dataver: Dataver) -> Self {
+        Self {
+            context,
+            matter,
+            dataver,
+        }
     }
 
     /// Adapt this to the generic `AsyncHandler` the data model dispatches on,
@@ -76,27 +82,14 @@ impl WebRtcRequestor {
         })));
     }
 
-    /// Which node invoked this.
-    ///
-    /// The accessor knows the subject that authenticated, but only offers to
-    /// *match* it — so every node this server knows is offered to it, and the
-    /// one it recognises is the caller. A camera that is not a commissioned
-    /// node cannot have got this far, so a miss means the node list and the
-    /// fabric disagree; the event still goes out, naming no node, because a
+    /// Which node invoked this. The event goes out even if none is known: a
     /// client that sees the session id can still act on it.
     fn caller(&self, ctx: &impl InvokeContext) -> Option<u64> {
-        let accessor = ctx.accessor().ok()?;
-        let subjects = accessor.subjects();
-        self.context
-            .nodes
-            .all()
-            .into_iter()
-            .map(|node| node.node_id)
-            .find(|node_id| subjects.matches(*node_id))
+        ctx.transaction_id().peer_node_id(self.matter).ok()?
     }
 }
 
-impl ClusterAsyncHandler for WebRtcRequestor {
+impl ClusterAsyncHandler for WebRtcRequestor<'_> {
     const CLUSTER: Cluster<'static> = FULL_CLUSTER.with_attrs(with!(required));
 
     fn dataver(&self) -> u32 {
