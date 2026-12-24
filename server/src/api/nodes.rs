@@ -14,7 +14,7 @@ use crate::updates;
 
 use crate::matter::mdns_browser;
 
-use super::{now_iso, require_node, CallContext, ServerContext};
+use super::{fabrics, now_iso, require_node, CallContext, ServerContext};
 
 /// Vendor names, keyed by decimal vendor id exactly as the reference reports
 /// them. Lifted from the reference's own static table.
@@ -28,7 +28,6 @@ const OPERATIONAL_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// OperationalCredentials cluster: the fabric index the *node* assigned to us.
 const OPERATIONAL_CREDENTIALS_CLUSTER: u32 = 62;
 const CURRENT_FABRIC_INDEX_ATTRIBUTE: u32 = 5;
-const REMOVE_FABRIC_COMMAND: u32 = 10;
 
 pub async fn start_listening(_args: &Args, context: CallContext<'_>) -> ApiResult {
     // The connection is marked as listening by the connection loop; the
@@ -182,6 +181,9 @@ pub async fn remove_node(args: &Args, context: CallContext<'_>) -> ApiResult {
     }
 
     context.server.nodes.remove(node_id);
+    if let Err(error) = context.server.config.remove_icd_registration(node_id) {
+        log::warn!("Could not drop node {}'s check-in key: {}", node_id, error);
+    }
     context
         .server
         .nodes
@@ -226,23 +228,7 @@ async fn remove_our_fabric(
         ApiError::sdk("The fabric index this controller holds on the node is unknown")
     })?;
 
-    context
-        .server
-        .matter
-        .invoke(
-            node_id,
-            0,
-            OPERATIONAL_CREDENTIALS_CLUSTER,
-            REMOVE_FABRIC_COMMAND,
-            crate::matter::tlv_json::TlvNode::Struct(vec![(
-                0,
-                crate::matter::tlv_json::TlvNode::U64(fabric_index as u64),
-            )]),
-            None,
-            BTreeMap::new(),
-        )
-        .await
-        .map(|_| ())
+    fabrics::remove_fabric(context, node_id, fabric_index).await
 }
 
 pub async fn interview_node(args: &Args, context: CallContext<'_>) -> ApiResult {

@@ -665,6 +665,24 @@ pub mod tests_support {
         context
     }
 
+    /// A context with node 1, whose device answers with `device`.
+    pub fn test_context_with_device(
+        device: impl Fn(&actor::MatterOp) -> Result<actor::MatterOutcome, ApiError> + Send + 'static,
+    ) -> ServerContext {
+        let (handle, requests) = actor::channel();
+        std::thread::spawn(move || {
+            while let Ok(request) = requests.recv_blocking() {
+                let outcome = device(request.op());
+                request.answer(outcome);
+            }
+        });
+        let mut context = test_context_with_fabric();
+        context.matter = handle;
+        let node = crate::protocol::model::MatterNodeData::new(1, "t".into());
+        context.nodes.upsert(crate::storage::StoredNode::new(node));
+        context
+    }
+
     pub fn call(context: &ServerContext) -> CallContext<'_> {
         CallContext {
             server: context,

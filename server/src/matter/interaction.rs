@@ -227,6 +227,8 @@ pub async fn subscribe<C: Crypto>(
 /// reports the responder receives, because all three carry the same shape and
 /// must decode it the same way — epoch conversion included.
 ///
+/// A value that cannot be decoded is left out, and costs none of the others.
+///
 /// A node may split a list across the messages of one report. A read passes the
 /// same `attributes` for all of them; an ongoing report's messages are each
 /// collected on their own, so `cached` supplies the list a later one adds to.
@@ -245,8 +247,18 @@ pub fn collect_attributes(
                 let cluster = data.path.cluster.unwrap_or(0);
                 let attribute = data.path.attr.unwrap_or(0);
                 let path = format_path(data.path.endpoint.unwrap_or(0), cluster, attribute);
-                let value = tlv_json::attribute_to_json(cluster, attribute, &data.data)
-                    .map_err(|e| im_error("attribute value", e))?;
+                let value = match tlv_json::attribute_to_json(cluster, attribute, &data.data) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        log::warn!(
+                            "Skipping {}, which cannot be read: {:?}",
+                            path,
+                            error.code()
+                        );
+                        first_status.get_or_insert(IMStatusCode::Failure);
+                        continue;
+                    }
+                };
                 let list_index = data
                     .path
                     .list_index

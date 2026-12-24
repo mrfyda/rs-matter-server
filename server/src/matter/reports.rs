@@ -272,6 +272,33 @@ mod tests {
     /// Descriptor's PartsList on endpoint 0.
     const PARTS_LIST: &str = "0/29/3";
 
+    /// Some devices cut a string in the middle of a character.
+    #[test]
+    fn a_value_that_cannot_be_read_costs_no_other() {
+        let mut buf = [0u8; 256];
+        let mut wb = WriteBuf::new(&mut buf);
+        wb.start_struct(&TLVTag::Anonymous).unwrap();
+        wb.start_array(&TLVTag::Context(ReportDataRespTag::AttributeReports as u8))
+            .unwrap();
+        // An anonymous UTF-8 string of three bytes, and `true`.
+        for (attribute, value) in [(3, &[0x0C, 3, b'a', b'b', 0xC3][..]), (5, &[0x09][..])] {
+            let path = AttrPath::from_gp(&GenericPath::new(Some(0), Some(40), Some(attribute)));
+            let data = AttrData::new(Some(1), path, TLVElement::new(value));
+            AttrResp::Data(data)
+                .to_tlv(&TLVTag::Anonymous, &mut wb)
+                .unwrap();
+        }
+        wb.end_container().unwrap();
+        wb.end_container().unwrap();
+        let len = wb.get_tail();
+
+        let element = TLVElement::new(&buf[..len]);
+        let report = ReportDataResp::from_tlv(&element).unwrap();
+        let attributes = report_attributes(&NodeStore::new(), 1, &report).unwrap();
+        assert_eq!(attributes.len(), 1);
+        assert_eq!(attributes["0/40/5"], json!(true));
+    }
+
     enum Entry {
         Whole(&'static [u8]),
         Append(u8),

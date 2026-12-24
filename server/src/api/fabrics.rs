@@ -98,7 +98,17 @@ pub async fn remove_matter_fabric(args: &Args, context: CallContext<'_>) -> ApiR
         return Err(ApiError::invalid_args("fabric_index must be 1..=255"));
     }
 
-    context
+    remove_fabric(context, node_id, fabric_index as u8).await?;
+    Ok(json!({}))
+}
+
+/// Remove one fabric from a node, this server's own included.
+pub async fn remove_fabric(
+    context: CallContext<'_>,
+    node_id: u64,
+    fabric_index: u8,
+) -> Result<(), ApiError> {
+    let response = context
         .server
         .matter
         .invoke(
@@ -106,15 +116,22 @@ pub async fn remove_matter_fabric(args: &Args, context: CallContext<'_>) -> ApiR
             0,
             OPERATIONAL_CREDENTIALS_CLUSTER,
             REMOVE_FABRIC_COMMAND,
-            TlvNode::Struct(vec![(0, TlvNode::U64(fabric_index))]),
+            TlvNode::Struct(vec![(0, TlvNode::U64(fabric_index as u64))]),
             None,
             BTreeMap::new(),
         )
         .await?;
-    Ok(json!({}))
+
+    match noc_status(&response) {
+        NOC_STATUS_OK => Ok(()),
+        status => Err(ApiError::sdk(format!(
+            "the device refused to remove fabric {} with status {}",
+            fabric_index, status
+        ))),
+    }
 }
 
-/// `NOCResponse.StatusCode`. The invoke below passes no response names, so the
+/// `NOCResponse.StatusCode`. The invokes here pass no response names, so the
 /// reply decodes tag-based and the status arrives under its numeric tag.
 const NOC_RESPONSE_STATUS_TAG: &str = "0";
 /// `NodeOperationalCertStatusEnum`, the two values that matter here.
@@ -155,18 +172,23 @@ pub async fn push_fabric_label(
     noc_response_result(&response, label)
 }
 
-/// Read the status out of an `NOCResponse` and say whether the device agreed.
+/// The status in an `NOCResponse`.
+///
+/// A response with no status is not an error: a device that answers the
+/// invoke without the field has still accepted the command.
+fn noc_status(response: &Value) -> u64 {
+    response
+        .get(NOC_RESPONSE_STATUS_TAG)
+        .and_then(Value::as_u64)
+        .unwrap_or(NOC_STATUS_OK)
+}
+
+/// Say whether the device accepted a label.
 ///
 /// Separate from the invoke so the decision can be tested: the invoke needs a
 /// device, and this is the part that was wrong.
 fn noc_response_result(response: &Value, label: &str) -> Result<(), ApiError> {
-    // A response with no status is not an error: a device that answers the
-    // invoke without the field has still accepted the command.
-    let status = response
-        .get(NOC_RESPONSE_STATUS_TAG)
-        .and_then(Value::as_u64)
-        .unwrap_or(NOC_STATUS_OK);
-
+    let status = noc_status(response);
     if status == NOC_STATUS_OK {
         return Ok(());
     }
@@ -501,5 +523,23 @@ mod tests {
             .unwrap_err()
             .details
             .contains("Missing bindings"));
+    }
+
+    #[test]
+    fn a_fabric_the_device_will_not_remove_is_an_error() {
+        use crate::api::tests_support::{call, test_context_with_device};
+        use crate::matter::actor::{MatterOp, MatterOutcome};
+        use futures_lite::future::block_on;
+
+        // `InvalidFabricIndex`, and what is left of a success.
+        for (status, removed) in [(11, false), (0, true)] {
+            let context = test_context_with_device(move |op| match op {
+                MatterOp::Invoke { .. } => Ok(MatterOutcome::Json(json!({ "0": status }))),
+                other => panic!("unexpected {other:?}"),
+            });
+            let args = Args::new(json!({ "node_id": 1, "fabric_index": 3 }));
+            let result = block_on(remove_matter_fabric(&args, call(&context)));
+            assert_eq!(result.is_ok(), removed, "{result:?}");
+        }
     }
 }
