@@ -27,6 +27,8 @@ use std::time::Duration;
 
 use async_io::Async;
 
+use crate::net::MdnsInterface;
+
 /// The mDNS groups and port.
 const MDNS_GROUP_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const MDNS_GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
@@ -91,15 +93,23 @@ impl ServiceInstance {
 /// Answers are aggregated across every response received in the window, since
 /// a responder may split the PTR, SRV, TXT and address records across packets.
 ///
-/// One query goes out over IPv4 and one over IPv6 on every interface that has
-/// an IPv6 address. Each send is best effort — a network with only one family
-/// refuses the other's send, and that is not a failure of the browse — and
-/// only a query that could go out on neither is an error.
-pub async fn browse(service: &str, timeout: Duration) -> std::io::Result<Vec<ServiceInstance>> {
+/// One query goes out over IPv4 and one over IPv6 on every selected interface.
+/// Each send is best effort — an interface with only one family refuses the
+/// other's send, and that is not a failure of the browse — and only a query
+/// that could go out on no interface at all is an error.
+pub async fn browse(
+    service: &str,
+    timeout: Duration,
+    interfaces: &[MdnsInterface],
+) -> std::io::Result<Vec<ServiceInstance>> {
     let query = build_query(service);
     let mut sent = 0usize;
     let mut last_error: Option<std::io::Error> = None;
 
+    // One wildcard socket per family, reused across interfaces: IPv6 sends name
+    // their link by scope id, and IPv4 sends set the multicast interface before
+    // each send, so replies — unicast to our ephemeral port — all arrive on the
+    // same socket regardless of which interface they came in on.
     let socket_v4 = match bind_v4() {
         Ok(socket) => Some(socket),
         Err(error) => {
@@ -109,14 +119,31 @@ pub async fn browse(service: &str, timeout: Duration) -> std::io::Result<Vec<Ser
         }
     };
     if let Some(socket) = &socket_v4 {
-        match socket
-            .send_to(&query, SocketAddr::from((MDNS_GROUP_V4, MDNS_PORT)))
-            .await
-        {
-            Ok(_) => sent += 1,
-            Err(error) => {
-                log::debug!("The IPv4 mDNS query could not be sent: {}", error);
+        for interface in interfaces {
+            let Some(ipv4) = interface.ipv4 else { continue };
+            if let Err(error) = socket2::SockRef::from(socket.get_ref()).set_multicast_if_v4(&ipv4)
+            {
+                log::debug!(
+                    "Could not configure the IPv4 mDNS query on {}: {}",
+                    interface.name,
+                    error
+                );
                 last_error = Some(error);
+                continue;
+            }
+            match socket
+                .send_to(&query, SocketAddr::from((MDNS_GROUP_V4, MDNS_PORT)))
+                .await
+            {
+                Ok(_) => sent += 1,
+                Err(error) => {
+                    log::debug!(
+                        "The IPv4 mDNS query could not be sent on {}: {}",
+                        interface.name,
+                        error
+                    );
+                    last_error = Some(error);
+                }
             }
         }
     }
@@ -130,7 +157,8 @@ pub async fn browse(service: &str, timeout: Duration) -> std::io::Result<Vec<Ser
         }
     };
     if let Some(socket) = &socket_v6 {
-        for target in ipv6_targets(ipv6_interfaces()) {
+        for interface in interfaces {
+            let target = SocketAddrV6::new(MDNS_GROUP_V6, MDNS_PORT, 0, interface.index);
             match socket.send_to(&query, SocketAddr::V6(target)).await {
                 Ok(_) => sent += 1,
                 Err(error) => {
@@ -229,62 +257,6 @@ fn bind_v6() -> std::io::Result<Async<UdpSocket>> {
     Async::new(socket)
 }
 
-/// The interfaces an IPv6 query goes out on: up, multicast-capable, neither
-/// loopback nor point-to-point, and holding an IPv6 address.
-///
-/// `ff02::fb` is link-local, so the kernel cannot route a packet to it
-/// without being told which link — hence one send per interface, and hence
-/// the indices rather than the addresses. `getifaddrs` lists one entry per
-/// address, so an interface with several appears once here.
-fn ipv6_interfaces() -> Vec<u32> {
-    use nix::net::if_::{if_nametoindex, InterfaceFlags};
-
-    let entries = match nix::ifaddrs::getifaddrs() {
-        Ok(entries) => entries,
-        Err(error) => {
-            log::debug!(
-                "Could not list interfaces for the IPv6 mDNS query: {}",
-                error
-            );
-            return Vec::new();
-        }
-    };
-    let mut indices = Vec::new();
-    for entry in entries {
-        if !entry
-            .flags
-            .contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_MULTICAST)
-            || entry
-                .flags
-                .intersects(InterfaceFlags::IFF_LOOPBACK | InterfaceFlags::IFF_POINTOPOINT)
-        {
-            continue;
-        }
-        let has_ipv6 = entry
-            .address
-            .as_ref()
-            .and_then(|address| address.as_sockaddr_in6())
-            .is_some();
-        if !has_ipv6 {
-            continue;
-        }
-        if let Ok(index) = if_nametoindex(entry.interface_name.as_str()) {
-            if !indices.contains(&index) {
-                indices.push(index);
-            }
-        }
-    }
-    indices
-}
-
-/// The IPv6 group, once per interface, with the interface as the scope id —
-/// which is how a link-local destination names its link.
-fn ipv6_targets(interfaces: impl IntoIterator<Item = u32>) -> impl Iterator<Item = SocketAddrV6> {
-    interfaces
-        .into_iter()
-        .map(|index| SocketAddrV6::new(MDNS_GROUP_V6, MDNS_PORT, 0, index))
-}
-
 /// The service a commissioned node announces itself on.
 pub const OPERATIONAL_SERVICE: &str = "_matter._tcp.local";
 
@@ -308,9 +280,10 @@ pub async fn resolve_operational(
     compressed_fabric_id: u64,
     node_id: u64,
     timeout: Duration,
+    interfaces: &[MdnsInterface],
 ) -> std::io::Result<Vec<IpAddr>> {
     let wanted = operational_instance_name(compressed_fabric_id, node_id);
-    let instances = browse(OPERATIONAL_SERVICE, timeout).await?;
+    let instances = browse(OPERATIONAL_SERVICE, timeout, interfaces).await?;
     Ok(operational_addresses(instances, &wanted))
 }
 
@@ -765,18 +738,6 @@ mod tests {
                 "fe80::1".parse::<IpAddr>().unwrap()
             ]
         );
-    }
-
-    #[test]
-    fn the_ipv6_query_is_scoped_to_each_interface() {
-        let targets: Vec<SocketAddrV6> = ipv6_targets([2, 5]).collect();
-        assert_eq!(targets.len(), 2);
-        for (target, index) in targets.iter().zip([2u32, 5]) {
-            assert_eq!(*target.ip(), "ff02::fb".parse::<Ipv6Addr>().unwrap());
-            assert_eq!(target.port(), MDNS_PORT);
-            assert_eq!(target.scope_id(), index);
-        }
-        assert_eq!(ipv6_targets([]).count(), 0);
     }
 
     #[test]

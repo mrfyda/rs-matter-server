@@ -103,7 +103,13 @@ pub async fn get_thread_border_routers(_args: &Args, context: CallContext<'_>) -
         return Ok(json!([]));
     }
 
-    let instances = match mdns_browser::browse(MESHCOP_SERVICE, BROWSE_TIMEOUT).await {
+    let instances = match mdns_browser::browse(
+        MESHCOP_SERVICE,
+        BROWSE_TIMEOUT,
+        &context.server.mdns_interfaces,
+    )
+    .await
+    {
         Ok(instances) => instances,
         Err(error) => {
             log::warn!("Could not browse for Thread Border Routers: {}", error);
@@ -195,7 +201,7 @@ pub async fn get_thread_diagnostics(args: &Args, context: CallContext<'_>) -> Ap
         }
     }
 
-    let networks = thread_networks().await;
+    let networks = thread_networks(&context.server.mdns_interfaces).await;
     let Some(network) = networks
         .into_iter()
         .find(|network| network.ext_pan_id_hex == ext_pan_id)
@@ -216,8 +222,8 @@ pub async fn get_thread_diagnostics(args: &Args, context: CallContext<'_>) -> Ap
 
 /// Every Thread network a discovered Border Router claims to be on, with the
 /// Border Routers claiming it.
-async fn thread_networks() -> Vec<ThreadNetwork> {
-    let instances = match mdns_browser::browse(MESHCOP_SERVICE, BROWSE_TIMEOUT).await {
+async fn thread_networks(interfaces: &[crate::net::MdnsInterface]) -> Vec<ThreadNetwork> {
+    let instances = match mdns_browser::browse(MESHCOP_SERVICE, BROWSE_TIMEOUT, interfaces).await {
         Ok(instances) => instances,
         Err(error) => {
             log::warn!("Could not browse for Thread Border Routers: {}", error);
@@ -255,7 +261,7 @@ async fn thread_networks() -> Vec<ThreadNetwork> {
 /// Start a collection for every known network that needs one. Nothing is
 /// awaited: each announces its batches as it produces them.
 async fn collect_all(context: &ServerContext, force: bool) {
-    for network in thread_networks().await {
+    for network in thread_networks(&context.mdns_interfaces).await {
         if !force
             && context
                 .thread_diagnostics
