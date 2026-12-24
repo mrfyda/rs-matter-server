@@ -67,6 +67,9 @@ pub struct RuntimeInfo {
     /// Whether devices are sent the time (`--enable-time-sync`). Off by
     /// default, matching the reference.
     pub time_sync_enabled: bool,
+    /// The interfaces mDNS is limited to (`--mdns-interfaces`), or `None` for
+    /// every usable one.
+    pub mdns_interfaces: Option<Vec<String>>,
     /// A label pinned by `--default-fabric-label`, which
     /// `set_default_fabric_label` must not override.
     pub pinned_fabric_label: Option<String>,
@@ -84,6 +87,7 @@ impl Default for RuntimeInfo {
             ota_enabled: true,
             thread_diagnostics_enabled: true,
             time_sync_enabled: false,
+            mdns_interfaces: None,
             pinned_fabric_label: None,
             test_net_dcl: false,
         }

@@ -134,6 +134,22 @@ query goes out once per interface that holds an IPv6 address; a host with
 several is the case worth trying, since a wrong interface produces silence,
 not an error.
 
+### mDNS runs on every interface
+
+Hardware: a host with two networks, Ethernet and Wi-Fi say, and a Matter device
+on each. At startup, a pass is one `Using interface … for mDNS` line per
+network. Commission both devices, then:
+
+```bash
+tools/ws.py get_node_ip_addresses node_id=1
+tools/ws.py ping_node node_id=1
+```
+
+A pass is an address and `true` for each. The device to watch is one with only
+a link-local address: it is reachable only if its answer was tied to the
+interface it arrived on. Running with `--mdns-interfaces` naming one of the two
+should then find only that network's device.
+
 ### A rebooted device pings as unreachable
 
 Rig: `all-clusters-app`, killed and restarted with the same KVS so it keeps

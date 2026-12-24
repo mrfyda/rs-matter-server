@@ -35,6 +35,10 @@ struct RawCluster {
     /// Matter IDL types as an epoch.
     #[serde(default)]
     epoch: BTreeMap<String, String>,
+    /// Writable attribute id (as a string key) -> kind, spelled as in
+    /// `RawCommand::types`.
+    #[serde(default)]
+    attr_types: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +69,7 @@ pub struct ClusterMeta {
     attributes: Vec<(String, u32)>,
     events: Vec<(String, u32)>,
     epoch: BTreeMap<u32, EpochUnit>,
+    attr_kinds: BTreeMap<u32, FieldKind>,
 }
 
 /// How an epoch-typed attribute counts.
@@ -98,9 +103,9 @@ pub enum FieldKind {
     String,
     /// An unsigned integer.
     Int,
-    /// A signed integer. JSON cannot tell `3600` the `i32` from `3600` the
-    /// `u32`, and TLV can: a strict reader refuses the other one.
-    SignedInt,
+    /// A signed integer. TLV element types carry signedness, and strict devices
+    /// refuse an unsigned element for a signed field.
+    Signed,
     Float,
     Bool,
     /// A list, carrying what its elements are.
@@ -136,7 +141,7 @@ impl FieldKind {
             "bytes" => Self::Bytes,
             "string" => Self::String,
             "int" => Self::Int,
-            "sint" => Self::SignedInt,
+            "sint" => Self::Signed,
             "float" => Self::Float,
             "bool" => Self::Bool,
             _ => Self::Other,
@@ -276,6 +281,11 @@ impl ClusterMeta {
         self.epoch.get(&id).copied()
     }
 
+    /// The kind of value a write to an attribute carries, if it is writable.
+    pub fn attribute_kind(&self, id: u32) -> Option<&FieldKind> {
+        self.attr_kinds.get(&id)
+    }
+
     pub fn event_name(&self, id: u32) -> Option<&str> {
         self.events
             .iter()
@@ -370,6 +380,16 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                                     _ => return None,
                                 };
                                 Some((id.parse().ok()?, unit))
+                            })
+                            .collect(),
+                        attr_kinds: cluster
+                            .attr_types
+                            .iter()
+                            .filter_map(|(id, kind)| {
+                                Some((
+                                    id.parse().ok()?,
+                                    FieldKind::parse(kind, &definitions, &mut resolver),
+                                ))
                             })
                             .collect(),
                     },
@@ -522,5 +542,45 @@ mod tests {
         let basic = cluster(40).unwrap();
         assert_eq!(basic.attribute_id("VendorName"), Some(1));
         assert_eq!(basic.attribute_name(5), Some("NodeLabel"));
+    }
+
+    #[test]
+    fn attribute_types_drive_signed_encoding() {
+        let thermostat = cluster(513).unwrap();
+        // OccupiedHeatingSetpoint is int16s, so it must be encoded signed.
+        assert_eq!(*thermostat.attribute_kind(18).unwrap(), FieldKind::Signed);
+        // SystemMode is enum8, which JSON numbers already cover.
+        assert_eq!(*thermostat.attribute_kind(28).unwrap(), FieldKind::Other);
+        // An id the registry does not know has no kind.
+        assert!(thermostat.attribute_kind(9999).is_none());
+    }
+
+    #[test]
+    fn octet_string_attributes_decode_as_bytes() {
+        // ThreadNetworkDirectory's PreferredExtendedPanID.
+        let directory = cluster(1107).unwrap();
+        assert_eq!(*directory.attribute_kind(0).unwrap(), FieldKind::Bytes);
+    }
+
+    #[test]
+    fn signed_command_payload_fields_are_labelled() {
+        let thermostat = cluster(513).unwrap();
+        let command = thermostat.command("setpointRaiseLower").unwrap();
+        // SetpointRaiseLower's amount is int8s.
+        let amount_tag = command.request_tag("amount").unwrap();
+        assert_eq!(*command.request_kind(amount_tag), FieldKind::Signed);
+        // The mode field is an enum, which stays unsigned.
+        let mode_tag = command.request_tag("mode").unwrap();
+        assert_eq!(*command.request_kind(mode_tag), FieldKind::Other);
+    }
+
+    #[test]
+    fn measurement_aliases_are_signed() {
+        let evse = cluster(153).unwrap();
+        let command = evse.command("enableCharging").unwrap();
+        for current in ["minimumChargeCurrent", "maximumChargeCurrent"] {
+            let tag = command.request_tag(current).unwrap();
+            assert_eq!(*command.request_kind(tag), FieldKind::Signed);
+        }
     }
 }

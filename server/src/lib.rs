@@ -14,6 +14,7 @@ pub mod api;
 pub mod matter;
 pub mod migrate;
 pub mod monitor;
+pub mod net;
 pub mod protocol;
 pub mod storage;
 pub mod time_sync;

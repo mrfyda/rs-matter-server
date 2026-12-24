@@ -351,7 +351,13 @@ const BROWSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300
 pub async fn discover(args: &Args, context: CallContext<'_>) -> ApiResult {
     let filter = discovery_filter(args)?;
 
-    let instances = match mdns_browser::browse(COMMISSIONABLE_SERVICE, BROWSE_TIMEOUT).await {
+    let instances = match mdns_browser::browse(
+        COMMISSIONABLE_SERVICE,
+        BROWSE_TIMEOUT,
+        context.server.runtime.mdns_interfaces.as_deref(),
+    )
+    .await
+    {
         Ok(instances) => instances,
         Err(error) => {
             log::warn!("Could not browse for commissionable devices: {}", error);

@@ -1,0 +1,62 @@
+#!/sbin/openrc-run
+# rs-matter-server — a Rust Matter controller server.
+#
+# Install:
+#   1. Put the binary at /usr/local/bin/rs-matter-server (build with
+#      `cargo build --manifest-path server/Cargo.toml --release`).
+#   2. Create the dedicated user the service runs as:
+#        useradd --system --home-dir /var/lib/rs-matter-server \
+#            --no-create-home --shell /sbin/nologin rs-matter-server
+#   3. Install this file as /etc/init.d/rs-matter-server and the accompanying
+#      config as /etc/conf.d/rs-matter-server.
+#   4. Enable and start it:
+#        rc-update add rs-matter-server default
+#        rc-service rs-matter-server start
+#
+# The server runs unprivileged: the ports it binds (5580 WebSocket/HTTP, 5540
+# Matter, 5353 mDNS) are all above 1024, and joining a multicast group needs no
+# root, so `rs-matter-server` needs no capabilities.
+
+description="Matter controller server"
+
+command="/usr/local/bin/rs-matter-server"
+command_user="rs-matter-server:rs-matter-server"
+# The server runs in the foreground; start-stop-daemon backgrounds it and
+# writes the pidfile.
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/${RC_SVCNAME}.log"
+error_log="/var/log/${RC_SVCNAME}.log"
+
+depend() {
+    # mDNS and Matter need a network. `after dbus` is soft: BlueZ (and thus
+    # Bluetooth commissioning) works only if `dbus` is itself started.
+    need net
+    after dbus
+}
+
+start_pre() {
+    # Read the service's configuration so the environment reaches the daemon.
+    if [ -r "/etc/conf.d/${RC_SVCNAME}" ]; then
+        . "/etc/conf.d/${RC_SVCNAME}"
+    fi
+
+    # The storage directory holds the fabric's signing material; create it
+    # private to the service user before the server writes anything.
+    local storage="${STORAGE_PATH:-/var/lib/rs-matter-server}"
+    checkpath --directory --owner "rs-matter-server:rs-matter-server" \
+        --mode 0700 "${storage}"
+
+    # The daemon writes its log as the service user (start-stop-daemon opens
+    # output_log/error_log after dropping privileges), so the file has to exist
+    # and be writable by that user first.
+    checkpath --file --owner "rs-matter-server:rs-matter-server" \
+        --mode 0640 "${output_log}"
+
+    # Make every option visible to start-stop-daemon (and so the daemon).
+    # Unset ones are simply absent, and the server uses its own defaults.
+    export LISTEN_ADDRESS STORAGE_PATH MATTER_PORT MDNS_INTERFACES LOG_LEVEL \
+        POLL_INTERVAL_SECS IMPORT_MATTERJS IMPORT_MATTERJS_NAMESPACE \
+        DEFAULT_FABRIC_LABEL DISABLE_OTA DISABLE_THREAD_DIAGNOSTICS \
+        DISABLE_BLUETOOTH ENABLE_TEST_NET_DCL DBUS_SYSTEM_BUS_ADDRESS
+}

@@ -35,11 +35,12 @@ building this project does not depend on locating a build artifact.
 The names it emits are rs-matter's PascalCase spellings; converting them to the
 wire form clients use is done at load time by server/src/matter/wire_naming.rs.
 
-A payload field's kind is one of the scalar names below, `list:<kind>` for an
-array, or `struct:<Name>` naming an entry in the same cluster's `structs`
+A payload field's kind is one of the scalar names below (`int` is unsigned,
+`sint` signed), `list:<kind>` for an array, or `struct:<Name>` naming an entry in the same cluster's `structs`
 table. Structs are emitted by reference rather than inlined: the same struct is
 often reachable from several commands, and a reference cannot recurse forever
-if a definition ever becomes cyclic.
+if a definition ever becomes cyclic. A cluster's `attr_types` gives its writable
+attributes' kinds in the same terms.
 
 Most structs are defined in the cluster file that uses them. A few — the
 WebRTC ICE types among them — are shared across clusters and generated once
@@ -73,6 +74,16 @@ ACCESSOR_RE = re.compile(
     r"\s*\{\s*self\.0\.read(_opt)?\((\d+)\)",
     re.S,
 )
+
+# Codegen gives the handler trait a setter for each writable attribute and no
+# other, typed with what a write carries.
+SETTER_RE = re.compile(
+    r"fn set_(\w+)\(\s*&self,\s*ctx: impl crate::dm::WriteContext,"
+    r"\s*value:\s*(.+?),?\s*\)\s*->",
+    re.S,
+)
+# A list setter's type names the whole list first, then its element.
+ARRAY_WRITE_RE = re.compile(r"^crate::dm::ArrayAttributeWrite<(.+?>),")
 
 ARRAY_RE = re.compile(r"(?:TLVArray|ArrayIter)<\s*'\w+\s*,\s*(.+)>$")
 
@@ -175,19 +186,17 @@ def classify_type(rust_type: str, structs: set[str]) -> str:
         return "string"
     if t.startswith("bool"):
         return "bool"
-    # Signedness is part of the TLV element type, and a strict reader holds a
-    # payload to it: connectedhomeip refuses an unsigned element for a signed
-    # field, answering the whole command with INVALID_COMMAND. JSON cannot say
-    # which a non-negative number is meant to be, so the schema has to.
-    if re.match(r"^i(8|16|32|64)$", t):
+    # TLV element types carry signedness, and strict devices refuse the wrong one.
+    # rs-matter's measurement types (`PowerMilliW`, `Money`, ...) are i64 aliases.
+    if re.match(r"^(i(8|16|32|64)|crate::im::(\w+Milli\w+|Money))$", t):
         return "sint"
     if re.match(r"^u(8|16|32|64)$", t):
         return "int"
     if re.match(r"^f(32|64)$", t):
         return "float"
     # A struct is named by its own type, and the generated code always gives it
-    # a tag enum. Anything else — an enum, a bitmap, a newtype like
-    # `AmperageMilliA` — encodes from the JSON shape alone.
+    # a tag enum. Anything else — an enum, a bitmap, an unsigned alias like
+    # `Percent` — encodes from the JSON shape alone.
     bare = re.sub(r"<.*", "", t.split("::")[-1])
     if bare in structs:
         return "struct:" + bare
@@ -233,6 +242,21 @@ def parse_field_types(source: str, type_name: str, structs: set[str]) -> dict[st
         tag: classify_type(rust_type, structs)
         for _, rust_type, _, tag in ACCESSOR_RE.findall(block)
     }
+
+
+def parse_attribute_types(
+    source: str, attributes: dict[str, int], structs: set[str]
+) -> dict[str, str]:
+    """Attribute id -> kind, for every attribute a client may write."""
+    ids = {name.lower(): str(id) for name, id in attributes.items()}
+    out = {}
+    for setter, rust_type in SETTER_RE.findall(source):
+        rust_type = "".join(rust_type.split())
+        array = ARRAY_WRITE_RE.match(rust_type)
+        out[ids[setter.replace("_", "")]] = classify_type(
+            array.group(1) if array else rust_type, structs
+        )
+    return out
 
 
 def struct_reference(kind: str) -> str | None:
@@ -348,13 +372,19 @@ def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
                 definitions.update(collect_structs(scopes, types, structs))
             commands[command_name] = entry
 
+        attributes = enums.get("AttributeId", {})
+        attr_types = parse_attribute_types(source, attributes, structs)
+        definitions.update(collect_structs(scopes, attr_types, structs))
+
         cluster = {
             "name": pascal(path.stem),
             "revision": revision,
             "commands": commands,
-            "attributes": enums.get("AttributeId", {}),
+            "attributes": attributes,
             "events": enums.get("EventId", {}),
         }
+        if attr_types:
+            cluster["attr_types"] = attr_types
         if definitions:
             cluster["structs"] = definitions
         epochs = check_against_generated(

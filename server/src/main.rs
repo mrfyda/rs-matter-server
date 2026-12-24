@@ -39,6 +39,13 @@ struct Args {
     #[arg(long, env = "MATTER_PORT", default_value_t = rs_matter_server::matter::controller::MATTER_PORT)]
     matter_port: u16,
 
+    /// The interfaces mDNS runs on, as a comma-separated list of names
+    /// (e.g. `eth0,wlan0`). By default every usable interface is used. An
+    /// explicit list is used exactly — a name that does not match a usable
+    /// interface is a startup error, not a silent fall-back.
+    #[arg(long, env = "MDNS_INTERFACES")]
+    mdns_interfaces: Option<String>,
+
     /// Adopt the fabric, nodes and settings of a matterjs-server installation
     /// on first start, so its devices do not have to be re-commissioned.
     ///
@@ -212,6 +219,22 @@ fn init_logging(level: &str) {
     }
 }
 
+/// Split a comma-separated interface list into a non-empty, trimmed `Vec`, or
+/// `None` when unset or empty (meaning "every usable interface").
+fn parse_mdns_interfaces(value: Option<String>) -> Option<Vec<String>> {
+    let names: Vec<String> = value?
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
@@ -328,6 +351,7 @@ fn serve(args: Args) -> anyhow::Result<()> {
             ota_enabled: !args.disable_ota,
             thread_diagnostics_enabled: !args.disable_thread_diagnostics,
             time_sync_enabled: args.enable_time_sync,
+            mdns_interfaces: parse_mdns_interfaces(args.mdns_interfaces),
             pinned_fabric_label: args.default_fabric_label.clone(),
             test_net_dcl: args.enable_test_net_dcl,
             ..RuntimeInfo::default()

@@ -53,7 +53,11 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # `all` is required for set_reuse_port, which the Linux mDNS socket needs to
 # share port 5353 with the host's own responder.
 socket2 = { version = "0.5", features = ["all"] }
-nix = { version = "0.30", features = ["net"] }
+nix = { version = "0.30", features = ["net", "uio"] }
+# Building mDNS query names from the public rs-matter responders' helpers. The
+# version and features mirror rs-matter's own dependency so there is one `domain`
+# build; `alloc` enables `Name<Vec<u8>>` for parsing instance names.
+domain = { version = "0.12", default-features = false, features = ["alloc", "heapless"] }
 # `umask`, so every file the process creates — including the ones rs-matter
 # writes itself — is private without having to chmod each one after the fact.
 libc = "0.2"

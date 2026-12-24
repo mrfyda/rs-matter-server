@@ -188,12 +188,10 @@ pub fn from_json(value: &Value, kind: &FieldKind) -> Result<TlvNode, ApiError> {
         Value::Null => TlvNode::Null,
         Value::Bool(value) => TlvNode::Bool(*value),
         Value::Number(number) => {
-            // A signed field takes a signed element whatever the sign of the
-            // value. `as_i64` is checked first so a number that fits is never
-            // sent unsigned; one past `i64::MAX` cannot be a signed field's
-            // value and falls through to be refused by the device instead.
-            if let (FieldKind::SignedInt, Some(value)) = (kind, number.as_i64()) {
-                TlvNode::I64(value)
+            if matches!(kind, FieldKind::Signed) {
+                TlvNode::I64(number.as_i64().ok_or_else(|| {
+                    ApiError::invalid_args("Expected an integer value for a signed field")
+                })?)
             } else if let Some(value) = number.as_u64() {
                 TlvNode::U64(value)
             } else if let Some(value) = number.as_i64() {
@@ -303,9 +301,8 @@ pub fn command_payload_from_json(
     Ok(TlvNode::Struct(resolved))
 }
 
-/// Encode an attribute value for a write. Attribute payloads are tag based, so
-/// no schema is consulted beyond the epoch types: a client sends Unix time for
-/// those, and the device expects Matter epoch.
+/// Encode an attribute value for a write, as the kind the registry gives the
+/// attribute. An epoch attribute takes Unix time and encodes as Matter epoch.
 ///
 /// A Unix time before 2000-01-01 has no Matter representation and encodes as
 /// the epoch itself, which is the closest instant the device can hold.
@@ -317,7 +314,10 @@ pub fn attribute_value_from_json(
     if let (Some(unit), Some(unix)) = (attribute_epoch(cluster_id, attribute_id), value.as_u64()) {
         return Ok(TlvNode::U64(unix.saturating_sub(unit.unix_offset())));
     }
-    from_json(value, &FieldKind::Other)
+    let kind = clusters::cluster(cluster_id)
+        .and_then(|cluster| cluster.attribute_kind(attribute_id))
+        .unwrap_or(&FieldKind::Other);
+    from_json(value, kind)
 }
 
 /// Map a TLV write failure onto the protocol's SDK error.
@@ -655,6 +655,52 @@ mod tests {
         assert_eq!(
             attribute_to_json(56, 0, &TLVElement::new(&buf[..len])).unwrap(),
             json!(UNIX_SECS * 1_000_000)
+        );
+    }
+
+    #[test]
+    fn signed_attributes_encode_as_signed_tlv() {
+        // Thermostat's OccupiedHeatingSetpoint is int16s: 21.00 °C in hundredths.
+        let node = attribute_value_from_json(513, 18, &json!(2100)).unwrap();
+        assert_eq!(node, TlvNode::I64(2100));
+
+        let mut buf = [0u8; 8];
+        let len = encode(&node, &mut buf);
+        // Anonymous S16: control byte 0x01, then little-endian 2100.
+        assert_eq!(&buf[..len], &[0x01, 0x34, 0x08]);
+
+        // The same value on an unsigned attribute keeps the old encoding.
+        let len = encode(&TlvNode::U64(2100), &mut buf);
+        assert_eq!(&buf[..len], &[0x05, 0x34, 0x08]);
+    }
+
+    #[test]
+    fn signed_attributes_refuse_non_integer_values() {
+        let error = attribute_value_from_json(513, 18, &json!(21.5)).unwrap_err();
+        assert!(error.details.contains("integer"));
+    }
+
+    #[test]
+    fn octet_string_attributes_are_base64_decoded() {
+        // ThreadNetworkDirectory's PreferredExtendedPanID.
+        let node = attribute_value_from_json(1107, 0, &json!("3q2+7w==")).unwrap();
+        assert_eq!(node, TlvNode::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+    }
+
+    #[test]
+    fn list_attributes_encode_their_struct_fields_by_kind() {
+        // Thermostat's Presets, addressed by tag as a read reports them.
+        let presets = json!([{ "0": "3q0=", "1": 1, "3": 2600, "4": 2000, "5": null }]);
+        let encoded = TlvNode::Array(vec![TlvNode::Struct(vec![
+            (0, TlvNode::Bytes(vec![0xDE, 0xAD])),
+            (1, TlvNode::U64(1)),
+            (3, TlvNode::I64(2600)),
+            (4, TlvNode::I64(2000)),
+            (5, TlvNode::Null),
+        ])]);
+        assert_eq!(
+            attribute_value_from_json(513, 80, &presets).unwrap(),
+            encoded
         );
     }
 }
