@@ -97,16 +97,14 @@ impl Registry {
     /// Whether a node is subscribed and still reporting.
     ///
     /// A device owes a report every `max_interval` even when nothing changed,
-    /// so silence for twice that long means the subscription is gone — the
-    /// device rebooted, or dropped it to make room. Twice, rather than once,
-    /// because a report is due *at* the interval and a slow network is not a
-    /// dead subscription.
+    /// so silence for longer than [`silent_after`] means the subscription is
+    /// gone — the device lost power, or dropped it to make room.
     pub fn is_live(&self, node_id: u64) -> bool {
         self.entries
             .lock()
             .unwrap()
             .get(&node_id)
-            .is_some_and(|entry| entry.last_report.elapsed() < entry.max_interval * 2)
+            .is_some_and(|entry| entry.last_report.elapsed() < silent_after(entry.max_interval))
     }
 
     /// Drop every subscription that has stopped reporting, and say which.
@@ -114,7 +112,7 @@ impl Registry {
         let mut entries = self.entries.lock().unwrap();
         let silent: Vec<u64> = entries
             .iter()
-            .filter(|(_, entry)| entry.last_report.elapsed() >= entry.max_interval * 2)
+            .filter(|(_, entry)| entry.last_report.elapsed() >= silent_after(entry.max_interval))
             .map(|(node_id, _)| *node_id)
             .collect();
         for node_id in &silent {
@@ -129,6 +127,21 @@ impl Registry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// How long a silence means the subscription is gone. A report is due *at* the
+/// interval and may have to be retransmitted, so some grace comes on top: 40
+/// seconds, about what the reference allows, for a device that is always
+/// on. The long intervals belong to sleepy devices, which retransmit slowly,
+/// and those get a whole second interval.
+fn silent_after(max_interval: Duration) -> Duration {
+    const GRACE: Duration = Duration::from_secs(40);
+    const SHORT: Duration = Duration::from_secs(120);
+    if max_interval > SHORT {
+        max_interval * 2
+    } else {
+        max_interval + max_interval.min(GRACE)
     }
 }
 

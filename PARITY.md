@@ -174,7 +174,8 @@ What closing each one takes, and what it takes to prove closed, is in
    fresh one. Expect the operation in flight when the device went away to fail,
    and the node to come back on one of the monitor's next attempts: 15 seconds
    after being marked unavailable, then at doubling intervals up to
-   `offline_interval` (five minutes).
+   `offline_interval` (five minutes). A device that remembers its subscription
+   over the reboot reports on it, and is then visited at once.
 
    Seen with rs-matter's example light, restarted under a running server:
    controllable again after 10 s. The run that proves it on a device is in

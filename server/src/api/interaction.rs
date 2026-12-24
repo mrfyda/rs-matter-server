@@ -62,7 +62,8 @@ pub async fn write_attribute(args: &Args, context: CallContext<'_>) -> ApiResult
             encoded,
             timed_timeout_ms,
         )
-        .await?;
+        .await
+        .inspect_err(|error| look_if_unreachable(context, node_id, error))?;
 
     if status == 0 {
         let path = format_path(endpoint, cluster, attribute);
@@ -154,7 +155,8 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
             timed_timeout_ms,
             response_names,
         )
-        .await?;
+        .await
+        .inspect_err(|error| look_if_unreachable(context, node_id, error))?;
 
     let after = if context.server.subscriptions.holds(node_id) {
         crate::confirm::REPORT_WITHIN
@@ -166,6 +168,16 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
         .confirmations
         .request(node_id, endpoint, sent, after);
     Ok(response)
+}
+
+/// A node that did not answer a request has probably lost power, whatever its
+/// subscription says. Have the monitor find out now rather than when the
+/// subscription runs out.
+fn look_if_unreachable(context: CallContext<'_>, node_id: u64, error: &ApiError) {
+    if crate::monitor::unreachable(error) {
+        context.server.subscriptions.forget(node_id);
+        context.server.look_at(node_id);
+    }
 }
 
 /// Timed interactions are requested in milliseconds and capped at what the

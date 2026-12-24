@@ -101,7 +101,7 @@ pub struct ServerContext {
     /// In memory only: a check-in says a device was awake a moment ago, which
     /// stops being true while this server is not running.
     check_ins: Mutex<BTreeMap<u64, SystemTime>>,
-    /// Devices that are awake now, for the monitor.
+    /// Devices to look at now, for the monitor.
     awake: (Sender<u64>, Receiver<u64>),
     dcl: Arc<DclClient>,
     test_dcl: Option<Arc<DclClient>>,
@@ -243,10 +243,16 @@ impl ServerContext {
     pub fn note_check_in(&self, node_id: u64, at: SystemTime) {
         self.check_ins.lock().unwrap().insert(node_id, at);
         self.subscriptions.forget(node_id);
+        self.look_at(node_id);
+    }
+
+    /// Have the monitor look at a node now: something suggests that what is
+    /// known of it is out of date. A node with a live subscription is left be.
+    pub fn look_at(&self, node_id: u64) {
         let _ = self.awake.0.try_send(node_id);
     }
 
-    /// The next node to check in.
+    /// The next node to look at without waiting for its turn.
     pub async fn next_awake(&self) -> u64 {
         match self.awake.1.recv().await {
             Ok(node_id) => node_id,

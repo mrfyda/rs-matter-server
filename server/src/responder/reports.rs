@@ -96,6 +96,10 @@ impl ReportDataHandler for ReportReceiver {
                 node_id,
                 subscription.subscription_id
             );
+            // But it is there. After a long power cut a device may remember a
+            // subscription that was given up here, and needs a new one now
+            // rather than at the next retry.
+            self.context.look_at(node_id);
             return Err(IMStatusCode::InvalidSubscription);
         }
 

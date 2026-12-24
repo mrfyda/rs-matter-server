@@ -17,7 +17,7 @@
 //!   subscription slots left, or one that refuses a wildcard, still produces
 //!   the same events; only the latency differs.
 //! * **Went quiet?** A device owes a report every `max_interval` even when
-//!   nothing changes, so silence for twice that long means the subscription is
+//!   nothing changes, so silence for well over that means the subscription is
 //!   gone. It is forgotten and re-established from scratch.
 //!
 //! The observable protocol behaviour is identical either way: a change
@@ -49,10 +49,43 @@ const MIN_REPORT_INTERVAL_SECS: u16 = 0;
 /// How long a device may stay silent before it owes a report anyway.
 ///
 /// This is the subscription's keepalive, not its change latency: a change is
-/// reported when it happens. Five minutes is long enough that an idle device
-/// (and a sleepy one) is not woken for nothing, and short enough that a
-/// subscription which died silently is noticed within ten.
-const MAX_REPORT_INTERVAL_SECS: u16 = 300;
+/// reported when it happens. It decides how soon a lamp switched off at the
+/// wall is noticed, so a device that is always on is asked for a minute, as the
+/// reference does. A sleepy one is not woken that often.
+const MAX_REPORT_INTERVAL_SECS: u16 = 60;
+const MAX_REPORT_INTERVAL_SLEEPY_SECS: u16 = 300;
+
+/// The keepalive to ask of a node. Up to ten seconds, by node id, are added so
+/// that the nodes of a home do not all report at the same moment.
+fn max_report_interval(context: &ServerContext, node_id: u64) -> u16 {
+    let sleepy = context
+        .nodes
+        .get(node_id)
+        .is_some_and(|node| is_sleepy(&node.attributes));
+    if sleepy {
+        MAX_REPORT_INTERVAL_SLEEPY_SECS
+    } else {
+        MAX_REPORT_INTERVAL_SECS + (node_id % 11) as u16
+    }
+}
+
+/// Whether a node says it sleeps: it has the ICD Management cluster, or its
+/// Thread routing role is that of a sleepy end device.
+///
+/// A mains-powered bulb often has neither ICD Management nor a Power Source
+/// cluster, so what a node does not say counts as always on.
+fn is_sleepy(attributes: &AttributesData) -> bool {
+    const ICD_MANAGEMENT: &str = "0/70/";
+    const THREAD_ROUTING_ROLE: &str = "0/53/1";
+    const SLEEPY_END_DEVICE: u64 = 2;
+    attributes
+        .keys()
+        .any(|path| path.starts_with(ICD_MANAGEMENT))
+        || attributes
+            .get(THREAD_ROUTING_ROLE)
+            .and_then(|role| role.as_u64())
+            == Some(SLEEPY_END_DEVICE)
+}
 
 /// How the monitor paces itself.
 #[derive(Clone, Copy, Debug)]
@@ -119,7 +152,9 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
 
         let has_room = running.len() < NODES_AT_ONCE && Instant::now() >= next_start;
         // One being visited stays until that is over: it may have been too early.
-        awake.retain(|node_id| !context.subscriptions.is_live(*node_id));
+        awake.retain(|node_id| {
+            context.nodes.contains(*node_id) && !context.subscriptions.is_live(*node_id)
+        });
         let next = awake.iter().find(|id| !busy.contains(id)).copied();
         let next = next.or_else(|| {
             let devices = context.nodes.devices().into_iter();
@@ -199,9 +234,19 @@ enum Wake {
 /// success, and on failure it stays until the pass that finds it silent, which
 /// is the pass that logs it.
 pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
+    let ceiling = max_report_interval(context, node_id);
+    subscribe_node(context, node_id, ceiling).await;
+    // The first report of a node nothing was known of may show it to be sleepy.
+    let known = max_report_interval(context, node_id);
+    if known != ceiling && context.subscriptions.is_live(node_id) {
+        subscribe_node(context, node_id, known).await;
+    }
+}
+
+async fn subscribe_node(context: &Arc<ServerContext>, node_id: u64, ceiling: u16) {
     match context
         .matter
-        .subscribe(node_id, MIN_REPORT_INTERVAL_SECS, MAX_REPORT_INTERVAL_SECS)
+        .subscribe(node_id, MIN_REPORT_INTERVAL_SECS, ceiling)
         .await
     {
         Ok(subscription) => {
@@ -244,7 +289,7 @@ pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
 
 /// Whether an error means the node could not be reached at all, as opposed to
 /// having answered and declined.
-fn unreachable(error: &ApiError) -> bool {
+pub(crate) fn unreachable(error: &ApiError) -> bool {
     matches!(
         error.code,
         ProtocolError::NodeNotResolving | ProtocolError::NodeNotReady
