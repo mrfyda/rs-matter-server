@@ -45,8 +45,8 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `open_commissioning_window` | ✅ | Enhanced window: a fresh passcode, a SPAKE2+ verifier computed here (validated against the Matter test vector), and manual + QR codes in the response. |
 | `discover` / `discover_commissionable_nodes` | ✅ | Browses `_matterc._udp` directly and reports the full TXT record: discriminator, vendor, product, device type and name, pairing hint and instruction, MRP intervals, TCP support, addresses. Filters are applied to the results. |
 | `read_attribute` | ✅ | Single path, lists, and wildcards. Values decode tag-based with base64 octet strings, matching the reference. The 21 attributes the Matter IDL types `epoch_us` or `epoch_s` are reported as Unix time, as matter.js reports them. |
-| `write_attribute` | ✅ | Returns `[{ Path: { EndpointId, ClusterId, AttributeId }, Status }]` — the capitalised shape the reference sends here (unlike ACL/binding writes), verified against a device. An epoch-typed attribute is written back in Matter epoch, so a client sends and receives Unix time throughout. Both the plain and the timed (`timed_request_timeout_ms`) forms round-trip. |
-| `device_command` | ✅ | `command_name` and named payload fields resolve through cluster metadata generated from rs-matter's own definitions (153 clusters, 411 commands, 58 payload structs). Fields inside a nested struct — and inside a list of structs — resolve by name too. Responses decode name-based via each command's declared response struct, so a shared response (`NOCResponse`) is still named correctly. |
+| `write_attribute` | ✅ | Returns `[{ Path: { EndpointId, ClusterId, AttributeId }, Status }]` — the capitalised shape the reference sends here (unlike ACL/binding writes), verified against a device. An epoch-typed attribute is written back in Matter epoch, so a client sends and receives Unix time throughout. Both the plain and the timed (`timed_request_timeout_ms`) forms round-trip. Attributes typed as signed integers (`int8s`–`int64s`, `temperature`, …) are encoded with the signed TLV value types, so strict devices accept writes to e.g. Thermostat's int16s setpoints; octet-string attributes take base64. |
+| `device_command` | ✅ | `command_name` and named payload fields resolve through cluster metadata generated from rs-matter's own definitions (153 clusters, 411 commands, 58 payload structs). Fields inside a nested struct — and inside a list of structs — resolve by name too. Payload fields typed as signed integers are encoded with the signed TLV value types (e.g. SetpointRaiseLower's `amount`). Responses decode name-based via each command's declared response struct, so a shared response (`NOCResponse`) is still named correctly. |
 | `get_matter_fabrics` | ✅ | Reads `OperationalCredentials.Fabrics`, decorated with vendor names. |
 | `remove_matter_fabric` | ✅ | `RemoveFabric` invoke. |
 | `set_acl_entry` | ✅ | Writes the fabric-scoped ACL; returns the snake_case `AttributeWriteResult`. |
@@ -312,7 +312,7 @@ it cannot map to one release.
 cargo test --manifest-path server/Cargo.toml
 ```
 
-324 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
+367 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
 wire-naming registry, the SPAKE2+ verifier against the Matter test vector, the
 mDNS browser's message parsing, the update-ledger rules, storage and restart
 recovery, every command handler, 7 matterjs-server import tests that build a

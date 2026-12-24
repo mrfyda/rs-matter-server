@@ -35,6 +35,12 @@ struct RawCluster {
     /// Matter IDL types as an epoch.
     #[serde(default)]
     epoch: BTreeMap<String, String>,
+    /// Attribute id (as a string key) -> Matter IDL type name, resolved
+    /// through enum and bitmap typedefs. Only the types whose wire form
+    /// differs from what the JSON shape implies are acted on; see
+    /// [`FieldKind::from_idl_type`].
+    #[serde(default)]
+    attr_types: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +71,7 @@ pub struct ClusterMeta {
     attributes: Vec<(String, u32)>,
     events: Vec<(String, u32)>,
     epoch: BTreeMap<u32, EpochUnit>,
+    attr_kinds: BTreeMap<u32, FieldKind>,
 }
 
 /// How an epoch-typed attribute counts.
@@ -96,7 +103,12 @@ impl EpochUnit {
 pub enum FieldKind {
     Bytes,
     String,
+    /// An unsigned integer — an enum, a bitmap, or a `uintN`. TLV carries the
+    /// signedness in the control byte, so this is the default for numbers.
     Int,
+    /// A signed integer (`intN`, or an IDL type that lowers to one). Encoding
+    /// it as unsigned is what makes strict devices reject the write.
+    Signed,
     Float,
     Bool,
     /// A list, carrying what its elements are.
@@ -132,8 +144,31 @@ impl FieldKind {
             "bytes" => Self::Bytes,
             "string" => Self::String,
             "int" => Self::Int,
+            "sint" => Self::Signed,
             "float" => Self::Float,
             "bool" => Self::Bool,
+            _ => Self::Other,
+        }
+    }
+
+    /// Map a resolved Matter IDL attribute type onto the kind used when
+    /// encoding a write.
+    ///
+    /// Only the types whose wire form differs from what the JSON shape alone
+    /// implies are named here: signed integers must go out as signed TLV, and
+    /// octet strings arrive base64-encoded. Everything else — enums, bitmaps,
+    /// unsigned integers, epochs, floats, booleans, char strings, structs and
+    /// lists — keeps encoding from the JSON shape, as it always has, so it
+    /// resolves to [`FieldKind::Other`]. The list mirrors codegen's
+    /// `field_type_builtin`: the measurement newtypes (`energy_mwh`,
+    /// `voltage_mv`, ...) are i64 aliases, and `temperature` is an int16s.
+    fn from_idl_type(type_name: &str) -> Self {
+        match type_name.to_ascii_lowercase().as_str() {
+            "int8s" | "int16s" | "int24s" | "int32s" | "int40s" | "int48s"
+            | "int56s" | "int64s" | "temperature" | "energy_mwh" | "energy_mvah"
+            | "energy_mvarh" | "amperage_ma" | "power_mw" | "power_mva"
+            | "power_mvar" | "voltage_mv" | "money" => Self::Signed,
+            "octet_string" | "long_octet_string" => Self::Bytes,
             _ => Self::Other,
         }
     }
@@ -271,6 +306,11 @@ impl ClusterMeta {
         self.epoch.get(&id).copied()
     }
 
+    /// The kind an attribute is typed with, if the registry knows it.
+    pub fn attribute_kind(&self, id: u32) -> Option<&FieldKind> {
+        self.attr_kinds.get(&id)
+    }
+
     pub fn event_name(&self, id: u32) -> Option<&str> {
         self.events
             .iter()
@@ -365,6 +405,16 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                                     _ => return None,
                                 };
                                 Some((id.parse().ok()?, unit))
+                            })
+                            .collect(),
+                        attr_kinds: cluster
+                            .attr_types
+                            .into_iter()
+                            .filter_map(|(id, type_name)| {
+                                Some((
+                                    id.parse().ok()?,
+                                    FieldKind::from_idl_type(&type_name),
+                                ))
                             })
                             .collect(),
                     },
@@ -517,5 +567,34 @@ mod tests {
         let basic = cluster(40).unwrap();
         assert_eq!(basic.attribute_id("VendorName"), Some(1));
         assert_eq!(basic.attribute_name(5), Some("NodeLabel"));
+    }
+
+    #[test]
+    fn attribute_types_drive_signed_encoding() {
+        let thermostat = cluster(513).unwrap();
+        // OccupiedHeatingSetpoint is int16s, so it must be encoded signed.
+        assert_eq!(*thermostat.attribute_kind(18).unwrap(), FieldKind::Signed);
+        // SystemMode is enum8, which JSON numbers already cover.
+        assert_eq!(*thermostat.attribute_kind(28).unwrap(), FieldKind::Other);
+        // An id the registry does not know has no kind.
+        assert!(thermostat.attribute_kind(9999).is_none());
+    }
+
+    #[test]
+    fn octet_string_attributes_decode_as_bytes() {
+        let ranging = cluster(1075).unwrap();
+        assert_eq!(*ranging.attribute_kind(3).unwrap(), FieldKind::Bytes);
+    }
+
+    #[test]
+    fn signed_command_payload_fields_are_labelled() {
+        let thermostat = cluster(513).unwrap();
+        let command = thermostat.command("setpointRaiseLower").unwrap();
+        // SetpointRaiseLower's amount is int8s.
+        let amount_tag = command.request_tag("amount").unwrap();
+        assert_eq!(*command.request_kind(amount_tag), FieldKind::Signed);
+        // The mode field is an enum, which stays unsigned.
+        let mode_tag = command.request_tag("mode").unwrap();
+        assert_eq!(*command.request_kind(mode_tag), FieldKind::Other);
     }
 }

@@ -35,9 +35,15 @@ building this project does not depend on locating a build artifact.
 The names it emits are rs-matter's PascalCase spellings; converting them to the
 wire form clients use is done at load time by server/src/matter/wire_naming.rs.
 
-A payload field's kind is one of the scalar names below, `list:<kind>` for an
-array, or `struct:<Name>` naming an entry in the same cluster's `structs`
-table. Structs are emitted by reference rather than inlined: the same struct is
+A payload field's kind is one of the scalar names below — `int` for unsigned,
+`sint` for signed, since TLV carries the distinction in the control byte —
+`list:<kind>` for an array, or `struct:<Name>` naming an entry in the same
+cluster's `structs` table.
+
+Attributes additionally carry an `attr_types` table: attribute id -> IDL type
+name, resolved through enum and bitmap typedefs. The Rust side acts only on
+the types whose wire form differs from what the JSON shape implies (signed
+integers, octet strings), so `other` is the safe default for everything else. Structs are emitted by reference rather than inlined: the same struct is
 often reachable from several commands, and a reference cannot recurse forever
 if a definition ever becomes cyclic.
 
@@ -91,6 +97,46 @@ IDL_EPOCH_ATTRIBUTE_RE = re.compile(
     r"(epoch_us|epoch_s)\s+(\w+)\s*=\s*(\d+)\s*;",
     re.M,
 )
+# Any attribute declaration: everything between `attribute` and the name is
+# captured as one group, because the modifiers (`access(...)`, `optional`,
+# `nullable`, ...) come in varying orders and `access(...)` contains spaces.
+# A list attribute carries a `[]` suffix on its name (`acl[] = 0`). The
+# qualifiers are the ones the IDL puts before `attribute`: `readonly`,
+# `writeonly`, `timedwrite`, and `provisional`/`internal` in front of those.
+IDL_ATTRIBUTE_RE = re.compile(
+    r"^\s*(?:provisional\s+|internal\s+)?"
+    r"(?:readonly\s+|writeonly\s+|timedwrite\s+)?attribute\s+(.+?)\s+(\w+)"
+    r"(\[[^\]]*\])?\s*=\s*(\d+)\s*;",
+    re.M,
+)
+# `enum SystemModeEnum : enum8 {` and `bitmap AlarmBitmap : bitmap32 {`.
+IDL_TYPEDEF_RE = re.compile(r"^\s*(?:enum|bitmap)\s+(\w+)\s*:\s*(\w+)\s*\{", re.M)
+
+# Modifiers that may sit between `attribute` and the type.
+IDL_MODIFIERS = {"optional", "nullable", "fabric_sensitive", "fabric_scoped"}
+
+# The IDL types codegen lowers to a scalar, string or bool — the same list its
+# `field_type_builtin` matches on, lowercased. Anything else (a struct, a list,
+# an unsupported type like `ipadr`) is emitted as `other`.
+IDL_BUILTIN_TYPES = {
+    # Unsigned integers, by width.
+    "enum8", "int8u", "bitmap8", "priority", "status", "action_id", "namespace",
+    "tag", "percent", "fabric_idx",
+    "enum16", "int16u", "bitmap16", "group_id", "vendor_id", "entry_idx",
+    "percent100ths", "endpoint_no",
+    "int24u", "int32u", "bitmap32", "devtype_id", "event_id", "trans_id",
+    "data_ver", "epoch_s", "utc", "elapsed_s", "cluster_id", "attrib_id",
+    "field_id", "command_id",
+    "int40u", "int48u", "int56u", "int64u", "bitmap64", "epoch_us", "posix_ms",
+    "systime_us", "systime_ms", "node_id", "event_no", "fabric_id",
+    # Signed integers, by width. The measurement newtypes are i64 aliases.
+    "int8s", "int16s", "int24s", "int32s", "int40s", "int48s", "int56s",
+    "int64s", "temperature", "energy_mwh", "energy_mvah", "energy_mvarh",
+    "amperage_ma", "power_mw", "power_mva", "power_mvar", "voltage_mv", "money",
+    # Floats, booleans and strings.
+    "single", "double", "boolean",
+    "char_string", "long_char_string", "octet_string", "long_octet_string",
+}
 
 
 def read_idl(codegen_dir: Path) -> str:
@@ -121,6 +167,53 @@ def parse_epoch_attributes(idl: str) -> dict[int, dict[int, tuple[str, str]]]:
                 name,
             )
     return out
+
+
+def parse_attribute_types(idl: str) -> dict[int, dict[int, str]]:
+    """Cluster id -> attribute id -> resolved IDL type name.
+
+    Enum and bitmap typedefs resolve to their base type (`SystemModeEnum` to
+    `enum8`), length-parameterised strings lose the parameter, and structs,
+    lists and anything unrecognised become `other`. The Rust side acts only on
+    the types whose wire form differs from what the JSON shape implies, so an
+    unresolved name is safe: it encodes the way it always did.
+    """
+    typedefs = {name: base.lower() for name, base in IDL_TYPEDEF_RE.findall(idl)}
+    clusters = [
+        (match.start(), int(match.group(2))) for match in IDL_CLUSTER_RE.finditer(idl)
+    ]
+    out: dict[int, dict[int, str]] = {}
+    for index, (start, cluster_id) in enumerate(clusters):
+        end = clusters[index + 1][0] if index + 1 < len(clusters) else len(idl)
+        for modifiers, _name, brackets, attribute_id in IDL_ATTRIBUTE_RE.findall(
+            idl[start:end]
+        ):
+            # A `[]` suffix makes it a list; lists encode from the JSON shape.
+            type_name = (
+                "other" if brackets else resolve_attribute_type(modifiers, typedefs)
+            )
+            out.setdefault(cluster_id, {})[int(attribute_id)] = type_name
+    return out
+
+
+def resolve_attribute_type(modifiers: str, typedefs: dict[str, str]) -> str:
+    """The type token of an attribute declaration, resolved to a base name.
+
+    The type is the token closest to the attribute name, so it is the last one
+    left once the modifiers are stripped.
+    """
+    modifiers = re.sub(r"access\([^)]*\)", " ", modifiers)
+    tokens = [token for token in modifiers.split() if token not in IDL_MODIFIERS]
+    if not tokens:
+        return "other"
+    # Typedef names are case-sensitive; built-in type names are not.
+    type_name = tokens[-1].split("<")[0]
+    seen: set[str] = set()
+    while type_name in typedefs and type_name not in seen:
+        seen.add(type_name)
+        type_name = typedefs[type_name]
+    type_name = type_name.lower()
+    return type_name if type_name in IDL_BUILTIN_TYPES else "other"
 
 
 def check_against_generated(
@@ -175,7 +268,11 @@ def classify_type(rust_type: str, structs: set[str]) -> str:
         return "string"
     if t.startswith("bool"):
         return "bool"
-    if re.match(r"^[ui](8|16|32|64)$", t):
+    # Signedness matters when encoding: TLV carries it in the control byte, so
+    # a signed field must not go out as an unsigned integer.
+    if re.match(r"^i(8|16|32|64)$", t):
+        return "sint"
+    if re.match(r"^u(8|16|32|64)$", t):
         return "int"
     if re.match(r"^f(32|64)$", t):
         return "float"
@@ -302,9 +399,44 @@ def read_globals(directory: Path) -> Scope:
     return source, parse_enums(source)
 
 
+# Attribute ids at or above this are ones codegen synthesizes rather than
+# taking from the IDL: the spec's global attributes (GeneratedCommandList
+# through ClusterRevision, 0xFFF8-0xFFFD) and the internal UnitTesting
+# cluster's test attributes. They carry no IDL type and encode from the JSON
+# shape alone, so they are left out of the table instead of failing the check.
+SYNTHESIZED_ATTRIBUTE_ID_FLOOR = 0xFFF0
+
+
+def check_attribute_types(
+    cluster_id: int, types: dict[int, str], attributes: dict[str, int]
+) -> dict[str, str]:
+    """Attribute id -> IDL type name, once the IDL and the generated code agree.
+
+    Every ordinary attribute the generated code knows must carry a type from
+    the IDL: a missing one means the two came from different revisions, which
+    would silently label attributes with the wrong signedness — the very thing
+    this table exists to prevent. Synthesized ids (see above) are skipped.
+    """
+    by_id = {id: name for name, id in attributes.items()}
+    out: dict[str, str] = {}
+    for attribute_id in sorted(attributes.values()):
+        if attribute_id >= SYNTHESIZED_ATTRIBUTE_ID_FLOOR:
+            continue
+        type_name = types.get(attribute_id)
+        if type_name is None:
+            raise SystemExit(
+                f"cluster {cluster_id}: generated code has attribute "
+                f"{by_id[attribute_id]} = {attribute_id}, the IDL has no type for it"
+            )
+        out[str(attribute_id)] = type_name
+    return out
+
+
 def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
     directory = Path(generated_dir)
-    epoch_attributes = parse_epoch_attributes(read_idl(Path(codegen_dir)))
+    idl = read_idl(Path(codegen_dir))
+    epoch_attributes = parse_epoch_attributes(idl)
+    attribute_types = parse_attribute_types(idl)
     globals_scope = read_globals(directory)
     global_structs = tag_structs(globals_scope[1])
     registry = {}
@@ -356,6 +488,11 @@ def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
         )
         if epochs:
             cluster["epoch"] = epochs
+        attr_types = check_attribute_types(
+            cluster_id, attribute_types.get(cluster_id, {}), cluster["attributes"]
+        )
+        if attr_types:
+            cluster["attr_types"] = attr_types
         registry[str(cluster_id)] = cluster
 
     Path(out_path).write_text(json.dumps(registry, separators=(",", ":"), sort_keys=True))
@@ -364,9 +501,10 @@ def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
     attributes = sum(len(c["attributes"]) for c in registry.values())
     structs = sum(len(c.get("structs", {})) for c in registry.values())
     epochs = sum(len(c.get("epoch", {})) for c in registry.values())
+    attr_types = sum(len(c.get("attr_types", {})) for c in registry.values())
     print(
         f"{clusters} clusters, {commands} commands, {attributes} attributes, "
-        f"{structs} structs, {epochs} epoch attributes"
+        f"{structs} structs, {epochs} epoch attributes, {attr_types} typed attributes"
     )
 
 
