@@ -3,7 +3,8 @@
 //! `Matter` is `!Send`: it carries a `dyn DeviceAttestation` and its transport
 //! state, so it must stay on the executor thread that polls it. Every WebSocket
 //! connection therefore reaches Matter through this one channel, which also
-//! means no lock is needed around it.
+//! means no lock is needed around it. Operations on different nodes run side by
+//! side; those on one node take [turns](super::turns).
 //!
 //! The op set is deliberately small — read, write, invoke, and the lifecycle
 //! operations that need the commissioner. Everything else the protocol exposes
@@ -15,6 +16,7 @@ use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV6};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
@@ -35,6 +37,7 @@ use super::commissioning::{commission_at_address, Completion, NetworkCredentials
 use super::controller::persist_fabric;
 use super::interaction;
 use super::tlv_json::TlvNode;
+use super::turns::{Lane, Turns};
 
 /// How long a caller waits for the actor before giving up. Matter's own
 /// retransmit budget for an unreachable node is around 30 s, so this sits just
@@ -158,6 +161,20 @@ impl MatterOp {
         }
     }
 
+    /// Which other operations this one waits for.
+    fn turn(&self) -> Option<(u64, Lane)> {
+        match self {
+            Self::ReadAttributes { node_id, .. }
+            | Self::WriteAttribute { node_id, .. }
+            | Self::Invoke { node_id, .. }
+            | Self::Ping { node_id } => Some((*node_id, Lane::Client)),
+            Self::Subscribe { node_id, .. } | Self::Interview { node_id } => {
+                Some((*node_id, Lane::Full))
+            }
+            _ => None,
+        }
+    }
+
     /// What a timeout means: for an op that only reads from a node, that the
     /// node is not there.
     fn timeout_code(&self) -> ErrorCode {
@@ -191,7 +208,11 @@ impl MatterOp {
 #[derive(Debug)]
 pub enum MatterOutcome {
     Empty,
-    Json(Value),
+    Invoked {
+        response: Value,
+        /// When the command went to the device.
+        sent: Instant,
+    },
     Bytes(Vec<u8>),
     Attributes(AttributesData),
     Fabric(FabricInfo),
@@ -229,15 +250,30 @@ impl Request {
 #[derive(Clone)]
 pub struct MatterHandle {
     tx: Sender<Request>,
+    turns: Arc<Turns>,
 }
 
 impl MatterHandle {
-    /// Submit an op and wait for its reply.
+    /// Submit an op once the ones before it on the same node are done, and wait
+    /// for its reply.
     ///
     /// A timeout here means the actor is stuck on Matter I/O, not that the
     /// caller's request was invalid, so it maps to the SDK error rather than
     /// an argument error.
     pub async fn call(&self, op: MatterOp) -> Result<MatterOutcome, ApiError> {
+        let turn = op.turn();
+        self.call_in_turn(op, turn).await
+    }
+
+    async fn call_in_turn(
+        &self,
+        op: MatterOp,
+        turn: Option<(u64, Lane)>,
+    ) -> Result<MatterOutcome, ApiError> {
+        let _turn = match turn {
+            Some((node_id, lane)) => Some(self.turns.take(node_id, lane).await),
+            None => None,
+        };
         let timeout = op.timeout();
         let name = op.name();
         let timeout_code = op.timeout_code();
@@ -295,6 +331,27 @@ impl MatterHandle {
                 paths,
                 fabric_filtered,
             })
+            .await?
+        {
+            MatterOutcome::Attributes(attributes) => Ok(attributes),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Read for the server's own sake, without holding up what clients ask of
+    /// the node.
+    pub async fn read_in_background(
+        &self,
+        node_id: u64,
+        paths: Vec<AttrPath>,
+    ) -> Result<AttributesData, ApiError> {
+        let op = MatterOp::ReadAttributes {
+            node_id,
+            paths,
+            fabric_filtered: false,
+        };
+        match self
+            .call_in_turn(op, Some((node_id, Lane::Background)))
             .await?
         {
             MatterOutcome::Attributes(attributes) => Ok(attributes),
@@ -362,6 +419,32 @@ impl MatterHandle {
         timed_timeout_ms: Option<u16>,
         response_names: BTreeMap<u32, String>,
     ) -> Result<Value, ApiError> {
+        self.invoke_and_time(
+            node_id,
+            endpoint,
+            cluster,
+            command,
+            payload,
+            timed_timeout_ms,
+            response_names,
+        )
+        .await
+        .map(|(response, _)| response)
+    }
+
+    /// [`Self::invoke`], and when the command went to the device: it may have
+    /// waited for others first.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_and_time(
+        &self,
+        node_id: u64,
+        endpoint: u16,
+        cluster: u32,
+        command: u32,
+        payload: TlvNode,
+        timed_timeout_ms: Option<u16>,
+        response_names: BTreeMap<u32, String>,
+    ) -> Result<(Value, Instant), ApiError> {
         match self
             .call(MatterOp::Invoke {
                 node_id,
@@ -374,7 +457,7 @@ impl MatterHandle {
             })
             .await?
         {
-            MatterOutcome::Json(value) => Ok(value),
+            MatterOutcome::Invoked { response, sent } => Ok((response, sent)),
             other => Err(unexpected(other)),
         }
     }
@@ -467,7 +550,8 @@ fn unexpected(outcome: MatterOutcome) -> ApiError {
 /// Create the channel pair. The receiver is driven by [`run`].
 pub fn channel() -> (MatterHandle, Receiver<Request>) {
     let (tx, rx) = async_channel::bounded(8);
-    (MatterHandle { tx }, rx)
+    let turns = Arc::default();
+    (MatterHandle { tx, turns }, rx)
 }
 
 /// Everything the actor loop needs that is not `Matter` itself.
@@ -622,20 +706,23 @@ async fn execute<C: Crypto + Clone>(
             payload,
             timed_timeout_ms,
             response_names,
-        } => interaction::invoke(
-            matter,
-            context.crypto.clone(),
-            fabric_index,
-            node_id,
-            endpoint,
-            cluster,
-            command,
-            payload,
-            timed_timeout_ms,
-            &response_names,
-        )
-        .await
-        .map(MatterOutcome::Json),
+        } => {
+            let sent = Instant::now();
+            interaction::invoke(
+                matter,
+                context.crypto.clone(),
+                fabric_index,
+                node_id,
+                endpoint,
+                cluster,
+                command,
+                payload,
+                timed_timeout_ms,
+                &response_names,
+            )
+            .await
+            .map(|response| MatterOutcome::Invoked { response, sent })
+        }
 
         MatterOp::Interview { node_id } => interaction::read_attributes(
             matter,

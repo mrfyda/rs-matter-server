@@ -142,11 +142,10 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
         _ => return Err(ApiError::invalid_args("payload must be an object")),
     };
 
-    let sent = std::time::Instant::now();
-    let response = context
+    let (response, sent) = context
         .server
         .matter
-        .invoke(
+        .invoke_and_time(
             node_id,
             endpoint,
             cluster,

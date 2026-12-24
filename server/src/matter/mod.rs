@@ -9,4 +9,5 @@ pub mod controller;
 pub(crate) mod interaction;
 pub(crate) mod spake2p_verifier;
 pub(crate) mod tlv_json;
+pub(crate) mod turns;
 pub(crate) mod wire_naming;

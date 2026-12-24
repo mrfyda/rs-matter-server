@@ -61,6 +61,15 @@ fn reach_error(node_id: u64, error: rs_matter::error::Error) -> ApiError {
     }
 }
 
+/// The error for a request on a session that was there already. If it was never
+/// answered the node has gone since, or gone to sleep.
+fn no_answer(node_id: u64, context: &str, error: rs_matter::error::Error) -> ApiError {
+    match error.code() {
+        ErrorCode::RxTimeout | ErrorCode::TxTimeout => ApiError::node_not_resolving(node_id),
+        _ => im_error(context, error),
+    }
+}
+
 fn im_error(context: &str, error: impl Into<rs_matter::error::Error>) -> ApiError {
     ApiError::sdk(format!("{}: {:?}", context, error.into().code()))
 }
@@ -91,7 +100,11 @@ pub async fn read_attributes<C: Crypto>(
         .await
         .map_err(|e| im_error("read exchange", e))?;
     let mut chunk = loop {
-        match sender.tx().await.map_err(|e| im_error("read request", e))? {
+        match sender
+            .tx()
+            .await
+            .map_err(|e| no_answer(node_id, "read request", e))?
+        {
             TxOutcome::BuildRequest(builder) => {
                 sender = builder
                     .attr_requests_from(&paths)
@@ -172,7 +185,7 @@ pub async fn subscribe<C: Crypto>(
         match sender
             .tx()
             .await
-            .map_err(|e| im_error("subscribe request", e))?
+            .map_err(|e| no_answer(node_id, "subscribe request", e))?
         {
             TxOutcome::BuildRequest(builder) => {
                 sender = builder

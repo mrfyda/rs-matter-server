@@ -534,7 +534,10 @@ mod tests {
         // `InvalidFabricIndex`, and what is left of a success.
         for (status, removed) in [(11, false), (0, true)] {
             let context = test_context_with_device(move |op| match op {
-                MatterOp::Invoke { .. } => Ok(MatterOutcome::Json(json!({ "0": status }))),
+                MatterOp::Invoke { .. } => Ok(MatterOutcome::Invoked {
+                    response: json!({ "0": status }),
+                    sent: std::time::Instant::now(),
+                }),
                 other => panic!("unexpected {other:?}"),
             });
             let args = Args::new(json!({ "node_id": 1, "fabric_index": 3 }));

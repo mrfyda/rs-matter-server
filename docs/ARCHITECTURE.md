@@ -78,8 +78,10 @@ cannot be read leaves nothing behind to clean up before retrying.
 
 **One actor owns Matter.** `Matter` is `!Send` — it holds a
 `dyn DeviceAttestation` and its transport state — so it stays on one executor
-thread, and everything else reaches it through a channel. Operations are
-interleaved there, so one that waits for a device does not hold up the rest.
+thread, and everything else reaches it through a channel. Operations on
+different nodes are interleaved there, so one that waits for a device does not
+hold up the rest. Those on one node take turns, in order: rs-matter refuses more
+than five exchanges with a node, and two at once can arrive swapped.
 Nothing may block that thread: it also carries the transport and mDNS.
 
 **A small op set.** The actor exposes read, write, invoke, and the lifecycle

@@ -103,7 +103,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
     let mut attempts: BTreeMap<u64, Attempt> = BTreeMap::new();
     let mut busy: BTreeSet<u64> = BTreeSet::new();
     let mut running = FuturesUnordered::new();
-    let mut awake = None;
+    let mut awake: BTreeSet<u64> = BTreeSet::new();
     let mut next_start = Instant::now();
 
     loop {
@@ -118,7 +118,10 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
         attempts.retain(|node_id, _| context.nodes.contains(*node_id));
 
         let has_room = running.len() < NODES_AT_ONCE && Instant::now() >= next_start;
-        let next = awake.take().filter(|id| !busy.contains(id)).or_else(|| {
+        // One being visited stays until that is over: it may have been too early.
+        awake.retain(|node_id| !context.subscriptions.is_live(*node_id));
+        let next = awake.iter().find(|id| !busy.contains(id)).copied();
+        let next = next.or_else(|| {
             let devices = context.nodes.devices().into_iter();
             devices
                 .filter(|(node_id, _)| has_room && !busy.contains(node_id))
@@ -135,6 +138,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
                 .map(|(node_id, _)| node_id)
         });
         if let Some(node_id) = next {
+            awake.remove(&node_id);
             busy.insert(node_id);
             next_start = Instant::now() + config.stagger;
             let context = &context;
@@ -170,7 +174,9 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
                 };
                 attempts.insert(node_id, Attempt { at, misses });
             }
-            Wake::CheckedIn(node_id) => awake = Some(node_id),
+            Wake::CheckedIn(node_id) => {
+                awake.insert(node_id);
+            }
             Wake::Time => {}
         }
     }
@@ -248,7 +254,7 @@ fn unreachable(error: &ApiError) -> bool {
 /// Read one node and publish whatever changed.
 pub async fn poll_node(context: &Arc<ServerContext>, node_id: u64) {
     let paths = crate::matter::interaction::interview_paths();
-    match context.matter.read_attributes(node_id, paths, false).await {
+    match context.matter.read_in_background(node_id, paths).await {
         Ok(attributes) => {
             if attributes.is_empty() {
                 return;
@@ -416,6 +422,12 @@ mod tests {
             assert!(requests.is_empty());
 
             context.note_check_in(1, std::time::SystemTime::now());
+            let (_, request) = next_subscribed(&requests).await;
+
+            // Checking in again while that visit is under way counts too.
+            context.note_check_in(1, std::time::SystemTime::now());
+            async_io::Timer::after(Duration::from_millis(50)).await;
+            request.answer(Err(ApiError::node_not_resolving(1)));
             assert_eq!(next_subscribed(&requests).await.0, 1);
         };
         let monitor = async {

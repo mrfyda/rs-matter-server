@@ -463,7 +463,10 @@ mod tests {
 
     fn answers(op: &MatterOp) -> Result<MatterOutcome, ApiError> {
         Ok(match op {
-            MatterOp::Invoke { .. } => MatterOutcome::Json(json!({})),
+            MatterOp::Invoke { .. } => MatterOutcome::Invoked {
+                response: json!({}),
+                sent: std::time::Instant::now(),
+            },
             MatterOp::ReadAttributes { .. } => MatterOutcome::Attributes(AttributesData::new()),
             _ => MatterOutcome::Empty,
         })

@@ -107,7 +107,7 @@ pub async fn run(context: Arc<ServerContext>) {
             };
             let matter = &context.matter;
             running.push(confirm(&context, c, move || {
-                matter.read_attributes(c.node_id, vec![path.to_attr_path()], false)
+                matter.read_in_background(c.node_id, vec![path.to_attr_path()])
             }));
         }
     }
