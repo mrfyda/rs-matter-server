@@ -200,6 +200,8 @@ pub struct ServerContext {
     /// In memory only: a check-in says a device was awake a moment ago, which
     /// stops being true while this server is not running.
     check_ins: Mutex<BTreeMap<u64, SystemTime>>,
+    /// Devices that are awake now, for the monitor.
+    awake: (Sender<u64>, Receiver<u64>),
     dcl: Arc<DclClient>,
     test_dcl: Option<Arc<DclClient>>,
     console_loglevel: Mutex<String>,
@@ -237,6 +239,7 @@ impl ServerContext {
             confirmations: crate::confirm::Queue::new(),
             thread_diagnostics: ThreadDiagnosticsCache::new(),
             check_ins: Mutex::new(BTreeMap::new()),
+            awake: async_channel::bounded(64),
             dcl: Arc::new(DclClient::main_net()),
             test_dcl,
             console_loglevel: Mutex::new(console_loglevel),
@@ -334,9 +337,20 @@ impl ServerContext {
         blocking::unblock(move || client.vendor_name(vendor_id)).await
     }
 
-    /// Record that a node checked in.
+    /// Record that a node checked in, which it does when it has no subscription
+    /// with this server. It is awake for a few seconds at most.
     pub fn note_check_in(&self, node_id: u64, at: SystemTime) {
         self.check_ins.lock().unwrap().insert(node_id, at);
+        self.subscriptions.forget(node_id);
+        let _ = self.awake.0.try_send(node_id);
+    }
+
+    /// The next node to check in.
+    pub async fn next_awake(&self) -> u64 {
+        match self.awake.1.recv().await {
+            Ok(node_id) => node_id,
+            Err(_) => std::future::pending().await,
+        }
     }
 
     /// When a node last checked in, if it has since this server started.

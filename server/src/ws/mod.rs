@@ -131,7 +131,7 @@ pub async fn run(
     {
         let context = context.clone();
         spawn_background("confirmations", &ended, move || {
-            crate::confirm::run(context)
+            block_on(crate::confirm::run(context))
         })?;
     }
 

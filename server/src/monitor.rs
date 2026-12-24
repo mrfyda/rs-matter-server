@@ -25,9 +25,12 @@
 //! a `node_updated` with `available: false`, and endpoints that come and go
 //! produce endpoint events.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use futures_lite::future::or;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::api::ServerContext;
 use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
@@ -91,73 +94,99 @@ fn offline_retry_delay(misses: u32, longest: Duration) -> Duration {
     (FIRST * (1 << doublings)).min(longest)
 }
 
-/// Poll every known node forever.
+/// How many nodes are looked after at once. One that does not answer takes up
+/// its place for as long as it takes to be sure.
+const NODES_AT_ONCE: usize = 4;
+
+/// Look after every known node forever.
 pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
     let mut attempts: BTreeMap<u64, Attempt> = BTreeMap::new();
+    let mut busy: BTreeSet<u64> = BTreeSet::new();
+    let mut running = FuturesUnordered::new();
+    let mut awake = None;
+    let mut next_start = Instant::now();
 
     loop {
-        // A subscription that stopped reporting is dropped at the start of the
-        // pass, so this pass treats the node as unsubscribed and starts again.
-        // It has to happen before the node is visited: `maintain_node` replaces
-        // whatever is recorded, and a silent entry it has already replaced can
-        // no longer be named here.
+        // A subscription that stopped reporting is dropped before the node is
+        // visited: `maintain_node` replaces whatever is recorded, and a silent
+        // entry it has already replaced can no longer be named here.
         for node_id in context.subscriptions.forget_silent() {
             log::info!("Node {} stopped reporting; will re-subscribe", node_id);
         }
-
-        for node in context.nodes.all() {
-            // Imported test nodes have no device behind them.
-            if node.is_test_node() {
-                continue;
-            }
-
-            // A node that is reporting for itself needs nothing from here.
-            if context.subscriptions.is_live(node.node_id) {
-                continue;
-            }
-
-            let misses = match attempts.get(&node.node_id) {
-                Some(last) => {
-                    let interval = if node.available {
-                        config.interval
-                    } else {
-                        offline_retry_delay(last.misses, config.offline_interval)
-                    };
-                    if last.at.elapsed() < interval {
-                        continue;
-                    }
-                    last.misses
-                }
-                None => 0,
-            };
-
-            let at = Instant::now();
-            maintain_node(&context, node.node_id).await;
-            let answered = context
-                .nodes
-                .get(node.node_id)
-                .is_some_and(|node| node.available);
-            let misses = if answered {
-                0
-            } else {
-                misses.saturating_add(1)
-            };
-            attempts.insert(node.node_id, Attempt { at, misses });
-            async_io::Timer::after(config.stagger).await;
-        }
-
         // Forget nodes that have been removed, so the map cannot grow without
         // bound over a long run.
         attempts.retain(|node_id, _| context.nodes.contains(*node_id));
-        async_io::Timer::after(config.stagger.max(Duration::from_secs(1))).await;
+
+        let has_room = running.len() < NODES_AT_ONCE && Instant::now() >= next_start;
+        let next = awake.take().filter(|id| !busy.contains(id)).or_else(|| {
+            let devices = context.nodes.devices().into_iter();
+            devices
+                .filter(|(node_id, _)| has_room && !busy.contains(node_id))
+                // A node that is reporting for itself needs nothing from here.
+                .filter(|(node_id, _)| !context.subscriptions.is_live(*node_id))
+                .find(|(node_id, available)| match attempts.get(node_id) {
+                    Some(last) if *available => last.at.elapsed() >= config.interval,
+                    Some(last) => {
+                        last.at.elapsed()
+                            >= offline_retry_delay(last.misses, config.offline_interval)
+                    }
+                    None => true,
+                })
+                .map(|(node_id, _)| node_id)
+        });
+        if let Some(node_id) = next {
+            busy.insert(node_id);
+            next_start = Instant::now() + config.stagger;
+            let context = &context;
+            running.push(async move {
+                let at = Instant::now();
+                maintain_node(context, node_id).await;
+                (node_id, at)
+            });
+        }
+
+        let finished = async {
+            match running.next().await {
+                Some((node_id, at)) => Wake::Finished(node_id, at),
+                None => std::future::pending().await,
+            }
+        };
+        let checked_in = async { Wake::CheckedIn(context.next_awake().await) };
+        let time = async {
+            // Not before the next node may start, and then once a second.
+            let look_again = Instant::now() + Duration::from_secs(1);
+            let paced = next_start > Instant::now();
+            async_io::Timer::at(if paced { next_start } else { look_again }).await;
+            Wake::Time
+        };
+        match or(finished, or(checked_in, time)).await {
+            Wake::Finished(node_id, at) => {
+                busy.remove(&node_id);
+                let answered = context.nodes.get(node_id).is_some_and(|n| n.available);
+                let misses = match attempts.get(&node_id) {
+                    _ if answered => 0,
+                    Some(last) => last.misses.saturating_add(1),
+                    None => 1,
+                };
+                attempts.insert(node_id, Attempt { at, misses });
+            }
+            Wake::CheckedIn(node_id) => awake = Some(node_id),
+            Wake::Time => {}
+        }
     }
+}
+
+enum Wake {
+    Finished(u64, Instant),
+    CheckedIn(u64),
+    Time,
 }
 
 /// Bring one node back under a subscription, or fall back to reading it.
 ///
 /// A failure to *reach* the node is not followed by a read: opening the CASE
 /// session is the expensive part and it has just failed, and retrying it costs
-/// the whole retransmit budget again on an actor that serves one op at a time.
+/// the whole retransmit budget again.
 ///
 /// Whatever subscription is recorded for the node is not working, or this
 /// would not be running. It is not forgotten here: a new one replaces it on
@@ -277,8 +306,10 @@ fn mark_available(context: &Arc<ServerContext>, node_id: u64, available: bool) {
 mod tests {
     use super::*;
     use crate::api::tests_support::test_context;
+    use crate::matter::actor;
     use crate::protocol::model::MatterNodeData;
     use crate::storage::StoredNode;
+    use futures_lite::future::block_on;
     use serde_json::json;
 
     fn context_with_node() -> Arc<ServerContext> {
@@ -300,6 +331,97 @@ mod tests {
             .subscriptions
             .established(1, 42, Duration::from_secs(300));
         assert!(context.subscriptions.is_live(1));
+    }
+
+    /// A context with devices 1 to `nodes`, and what the monitor asks of them.
+    fn monitored(nodes: u64) -> (Arc<ServerContext>, async_channel::Receiver<actor::Request>) {
+        let (matter, requests) = actor::channel();
+        let mut context = test_context();
+        context.matter = matter;
+        for id in 1..=nodes {
+            let node = MatterNodeData::new(id, "2026-01-01T00:00:00.000Z".into());
+            context.nodes.upsert(StoredNode::new(node));
+        }
+        (Arc::new(context), requests)
+    }
+
+    fn quick() -> MonitorConfig {
+        MonitorConfig {
+            stagger: Duration::from_millis(5),
+            ..MonitorConfig::default()
+        }
+    }
+
+    /// The node the monitor asks to report next, within a second.
+    async fn next_subscribed(
+        requests: &async_channel::Receiver<actor::Request>,
+    ) -> (u64, actor::Request) {
+        let late = async {
+            async_io::Timer::after(Duration::from_secs(1)).await;
+            panic!("nothing was asked of any node");
+        };
+        let request = or(async { requests.recv().await.unwrap() }, late).await;
+        match request.op() {
+            actor::MatterOp::Subscribe { node_id, .. } => (*node_id, request),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_node_that_does_not_answer_holds_up_no_other() {
+        let (context, requests) = monitored(3);
+        let asked = async {
+            let mut waiting = Vec::new();
+            for _ in 0..3 {
+                waiting.push(next_subscribed(&requests).await);
+            }
+            waiting.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        };
+        let monitor = async {
+            run(context.clone(), quick()).await;
+            unreachable!()
+        };
+        assert_eq!(block_on(or(asked, monitor)), [1, 2, 3]);
+    }
+
+    #[test]
+    fn nodes_that_answer_at_once_are_still_spaced_out() {
+        let (context, requests) = monitored(3);
+        let config = MonitorConfig {
+            stagger: Duration::from_millis(100),
+            ..MonitorConfig::default()
+        };
+        let started = Instant::now();
+        let driver = async {
+            for _ in 0..3 {
+                let (id, request) = next_subscribed(&requests).await;
+                request.answer(Err(ApiError::node_not_resolving(id)));
+            }
+        };
+        let monitor = async {
+            run(context.clone(), config).await;
+        };
+        block_on(or(driver, monitor));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn a_node_that_checks_in_is_visited_at_once() {
+        let (context, requests) = monitored(1);
+        let driver = async {
+            let (_, request) = next_subscribed(&requests).await;
+            request.answer(Err(ApiError::node_not_resolving(1)));
+            // Unavailable now, and not due again for fifteen seconds.
+            async_io::Timer::after(Duration::from_millis(50)).await;
+            assert!(requests.is_empty());
+
+            context.note_check_in(1, std::time::SystemTime::now());
+            assert_eq!(next_subscribed(&requests).await.0, 1);
+        };
+        let monitor = async {
+            run(context.clone(), quick()).await;
+        };
+        block_on(or(driver, monitor));
     }
 
     /// Whether a failure means "could not reach it" — which must not be

@@ -3,8 +3,7 @@
 //! `Matter` is `!Send`: it carries a `dyn DeviceAttestation` and its transport
 //! state, so it must stay on the executor thread that polls it. Every WebSocket
 //! connection therefore reaches Matter through this one channel, which also
-//! makes the serialization the Interaction Model wants (one exchange at a time)
-//! fall out of the design rather than needing a lock.
+//! means no lock is needed around it.
 //!
 //! The op set is deliberately small — read, write, invoke, and the lifecycle
 //! operations that need the commissioner. Everything else the protocol exposes
@@ -153,13 +152,26 @@ impl MatterOp {
     fn timeout(&self) -> Duration {
         match self {
             Self::Commission { .. } => COMMISSIONING_TIMEOUT,
-            Self::Interview { .. } => INTERVIEW_TIMEOUT,
+            // A subscription starts with a report of everything.
+            Self::Interview { .. } | Self::Subscribe { .. } => INTERVIEW_TIMEOUT,
             Self::DiscoverCommissionable { timeout_ms, .. } => {
                 // Discovery is bounded by its own browse window; allow a little
                 // slack for the responder to hand results over.
                 Duration::from_millis(*timeout_ms as u64) + Duration::from_secs(5)
             }
             _ => DEFAULT_TIMEOUT,
+        }
+    }
+
+    /// What a timeout means: for an op that only reads from a node, that the
+    /// node is not there.
+    fn timeout_code(&self) -> ErrorCode {
+        match self {
+            Self::ReadAttributes { .. }
+            | Self::Subscribe { .. }
+            | Self::Interview { .. }
+            | Self::Ping { .. } => ErrorCode::NodeNotResolving,
+            _ => ErrorCode::SdkStackError,
         }
     }
 
@@ -208,6 +220,17 @@ pub struct Request {
     reply: Sender<Result<MatterOutcome, ApiError>>,
 }
 
+#[cfg(test)]
+impl Request {
+    pub(crate) fn op(&self) -> &MatterOp {
+        &self.op
+    }
+
+    pub(crate) fn answer(self, outcome: Result<MatterOutcome, ApiError>) {
+        let _ = self.reply.try_send(outcome);
+    }
+}
+
 /// The client half of the actor. Cheap to clone; safe to hold on any thread.
 #[derive(Clone)]
 pub struct MatterHandle {
@@ -223,6 +246,7 @@ impl MatterHandle {
     pub async fn call(&self, op: MatterOp) -> Result<MatterOutcome, ApiError> {
         let timeout = op.timeout();
         let name = op.name();
+        let timeout_code = op.timeout_code();
         let (reply_tx, reply_rx) = async_channel::bounded(1);
         self.tx
             .send(Request {
@@ -239,11 +263,14 @@ impl MatterHandle {
         };
         match futures_lite::future::or(receive, expire).await {
             Some(result) => result,
-            None => Err(ApiError::sdk(format!(
-                "Matter operation '{}' timed out after {}s",
-                name,
-                timeout.as_secs()
-            ))),
+            None => Err(ApiError::new(
+                timeout_code,
+                format!(
+                    "Matter operation '{}' timed out after {}s",
+                    name,
+                    timeout.as_secs()
+                ),
+            )),
         }
     }
 

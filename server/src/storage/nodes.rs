@@ -271,6 +271,17 @@ impl NodeStore {
             .collect()
     }
 
+    /// Every node with a device behind it, and whether it is available.
+    pub fn devices(&self) -> Vec<(u64, bool)> {
+        self.nodes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|node| !node.data.is_test_node())
+            .map(|node| (node.data.node_id, node.data.available))
+            .collect()
+    }
+
     pub fn highest_node_id(&self) -> Option<u64> {
         self.nodes
             .lock()

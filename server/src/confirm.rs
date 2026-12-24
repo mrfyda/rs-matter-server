@@ -12,9 +12,13 @@
 //! time.
 
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::sync::{Arc, Condvar, Mutex};
+use std::future::{pending, Future};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use async_channel::{Receiver, Sender};
+use futures_lite::future::or;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::api::ServerContext;
 use crate::protocol::error::ApiError;
@@ -30,10 +34,18 @@ pub const REPORT_WITHIN: Duration = Duration::from_secs(2);
 ///
 /// One entry per endpoint, for the newest command sent to it: a burst of
 /// commands (a slider being dragged) is confirmed once, after the last.
-#[derive(Default)]
 pub struct Queue {
     pending: Mutex<BTreeMap<(u64, u16), Due>>,
-    wake: Condvar,
+    wake: (Sender<()>, Receiver<()>),
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::default(),
+            wake: async_channel::bounded(1),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,35 +82,50 @@ impl Queue {
         if due.sent >= entry.sent {
             *entry = due;
         }
-        drop(pending);
-        self.wake.notify_one();
+        // Full means a wake-up is already pending, which is enough.
+        let _ = self.wake.0.try_send(());
     }
 
     /// Wait until at least one confirmation is due, and take every one that is.
-    pub fn take_due(&self) -> Vec<Confirmation> {
-        let mut pending = self.pending.lock().unwrap();
+    pub async fn take_due(&self) -> Vec<Confirmation> {
         loop {
-            let now = Instant::now();
-            let due: Vec<_> = pending
-                .iter()
-                .filter(|(_, due)| due.at <= now)
-                .map(|(&(node_id, endpoint), due)| Confirmation {
-                    node_id,
-                    endpoint,
-                    sent: due.sent,
-                })
-                .collect();
-            if !due.is_empty() {
-                for c in &due {
-                    pending.remove(&(c.node_id, c.endpoint));
-                }
-                return due;
-            }
-            pending = match pending.values().map(|due| due.at).min() {
-                Some(next) => self.wake.wait_timeout(pending, next - now).unwrap().0,
-                None => self.wake.wait(pending).unwrap(),
+            let next = match self.due_now() {
+                Ok(due) => return due,
+                Err(next) => next,
             };
+            let time = async {
+                match next {
+                    Some(at) => async_io::Timer::at(at).await,
+                    None => pending().await,
+                };
+            };
+            let woken = async {
+                let _ = self.wake.1.recv().await;
+            };
+            or(time, woken).await;
         }
+    }
+
+    /// Take what is due, or say when something will be.
+    fn due_now(&self) -> Result<Vec<Confirmation>, Option<Instant>> {
+        let mut pending = self.pending.lock().unwrap();
+        let now = Instant::now();
+        let due: Vec<_> = pending
+            .iter()
+            .filter(|(_, due)| due.at <= now)
+            .map(|(&(node_id, endpoint), due)| Confirmation {
+                node_id,
+                endpoint,
+                sent: due.sent,
+            })
+            .collect();
+        if due.is_empty() {
+            return Err(pending.values().map(|due| due.at).min());
+        }
+        for c in &due {
+            pending.remove(&(c.node_id, c.endpoint));
+        }
+        Ok(due)
     }
 }
 
@@ -162,20 +189,26 @@ where
     }
 }
 
-/// Confirm commands forever. Blocks; run it on a thread of its own.
-pub fn run(context: Arc<ServerContext>) {
+/// Confirm commands forever, each on its own so that a device that does not
+/// answer holds up no other.
+pub async fn run(context: Arc<ServerContext>) {
+    let mut running = FuturesUnordered::new();
     loop {
-        for c in context.confirmations.take_due() {
+        let due = async { context.confirmations.take_due().await };
+        let finished = async {
+            while running.next().await.is_some() {}
+            pending().await
+        };
+        for c in or(due, finished).await {
             // The whole endpoint is read because commands routinely change
             // another cluster: `moveToLevelWithOnOff` moves LevelControl *and*
             // OnOff.
             let Ok(path) = parse_path(&format!("{}/*/*", c.endpoint)) else {
                 continue;
             };
-            futures_lite::future::block_on(confirm(&context, c, || {
-                context
-                    .matter
-                    .read_attributes(c.node_id, vec![path.to_attr_path()], false)
+            let matter = &context.matter;
+            running.push(confirm(&context, c, move || {
+                matter.read_attributes(c.node_id, vec![path.to_attr_path()], false)
             }));
         }
     }
@@ -314,14 +347,14 @@ mod tests {
         queue.request(2, 1, first, Duration::ZERO);
 
         assert_eq!(
-            queue.take_due(),
+            block_on(queue.take_due()),
             vec![Confirmation {
                 node_id: 2,
                 endpoint: 1,
                 sent: first
             }]
         );
-        let due = queue.take_due();
+        let due = block_on(queue.take_due());
         assert!(Instant::now() >= second + Duration::from_millis(30));
         assert_eq!(
             due,
@@ -331,5 +364,30 @@ mod tests {
                 sent: second
             }]
         );
+    }
+
+    #[test]
+    fn a_device_that_does_not_answer_holds_up_no_other() {
+        let (matter, requests) = crate::matter::actor::channel();
+        let mut context = context_with_light_on();
+        context.matter = matter;
+        let context = Arc::new(context);
+        for node_id in [1, 2] {
+            context
+                .confirmations
+                .request(node_id, 1, Instant::now(), Duration::ZERO);
+        }
+
+        let asked = async {
+            let mut waiting = Vec::new();
+            for _ in 0..2 {
+                waiting.push(requests.recv().await.unwrap());
+            }
+        };
+        let late = async {
+            async_io::Timer::after(Duration::from_secs(1)).await;
+            panic!("one read waited for the other");
+        };
+        block_on(or(asked, or(run(context), late)));
     }
 }
