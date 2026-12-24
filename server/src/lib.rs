@@ -7,10 +7,11 @@
 //! - `matter`   — rs-matter: the controller actor, commissioning, TLV codec
 //! - `migrate`  — reading a matterjs-server installation into that state
 //! - `storage`  — persistent state the protocol promises to survive a restart
-//! - `monitor`, `time_sync` — background work driven by the node store and events
+//! - `confirm`, `monitor`, `time_sync` — background work driven by the node store and events
 //! - `ws`       — the listener, connection lifecycle, and HTTP endpoints
 
 pub mod api;
+pub mod confirm;
 pub mod matter;
 pub mod migrate;
 pub mod monitor;

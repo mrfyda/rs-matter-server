@@ -152,8 +152,10 @@ What closing each one takes, and what it takes to prove closed, is in
 
    Polling remains for the two cases where it is the answer: a node that will
    not subscribe, and a subscription silent for twice its `max_interval`.
-   Changes this controller *caused* are read back from the target endpoint as
-   soon as the command returns, which beats waiting for the device's report.
+   Changes this controller *caused* are left to the device's own report, and
+   read back only if none comes within two seconds. Reading back at once raced
+   the report, and a stale answer that landed last stayed. A node without a
+   subscription is still read back at once.
 
    What the first hardware run cost, recorded because it is the argument for
    doing this sooner: a report carries only what changed and was being applied

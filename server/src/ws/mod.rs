@@ -106,6 +106,11 @@ pub async fn run(
         thread::spawn(move || block_on(monitor::run(context, monitor_config)));
     }
 
+    {
+        let context = context.clone();
+        thread::spawn(move || crate::confirm::run(context));
+    }
+
     // Time synchronization, when asked for, is driven by the event stream and
     // reaches devices through the actor handle, like the monitor.
     if context.runtime.time_sync_enabled {
