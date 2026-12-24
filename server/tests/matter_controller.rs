@@ -92,6 +92,22 @@ fn a_fabric_that_cannot_be_written_is_reported_and_kept() {
     init_matter(&path, &config).expect("the same fabric");
 }
 
+/// Killed after the fabric is written, before its signing key has its name.
+#[test]
+fn a_first_start_interrupted_before_the_key_is_named_recovers() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let path = tmp.path().to_str().unwrap().to_string();
+    let config = FabricConfig::default();
+    drop(init_matter(&path, &config).expect("init_matter"));
+
+    let key = tmp.path().join("controller-icac-key.bin");
+    let before = std::fs::read(&key).unwrap();
+    std::fs::rename(&key, tmp.path().join("controller-icac-key.pending")).unwrap();
+
+    init_matter(&path, &config).expect("the same fabric");
+    assert_eq!(std::fs::read(&key).unwrap(), before);
+}
+
 /// Test 2: Reload an existing fabric from disk.
 #[test]
 fn test_reload_fabric() {

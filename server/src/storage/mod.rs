@@ -58,13 +58,23 @@ pub mod private {
         // rather than trusting the file to be new.
         fs::set_permissions(&tmp, fs::Permissions::from_mode(FILE_MODE))?;
         fs::rename(&tmp, path)?;
+        sync_directory_of(path);
+        Ok(())
+    }
 
-        // Without this a power cut can undo the rename. Some network filesystems
-        // refuse to sync a directory, and the file is in place either way.
+    /// Remove a file for good.
+    pub fn remove(path: &Path) -> io::Result<()> {
+        fs::remove_file(path)?;
+        sync_directory_of(path);
+        Ok(())
+    }
+
+    /// Without this a power cut can undo a rename or a removal. Best-effort: some
+    /// network filesystems refuse to sync a directory.
+    fn sync_directory_of(path: &Path) {
         if let Some(dir) = path.parent() {
             let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
         }
-        Ok(())
     }
 
     /// Tighten anything already on disk from an earlier version that wrote

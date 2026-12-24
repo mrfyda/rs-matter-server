@@ -125,8 +125,8 @@ not:
 
 The `wal`, `file` and `json` storage drivers are read; `sqlite` is not, and is
 reported with the command that converts it. The source directory is never
-written to, and the import is skipped once this server has a fabric, so the
-flag is safe to leave in a compose file.
+written to, and not read again once the import is complete, so the flag is safe
+to leave in a compose file.
 
 Two things this cannot verify without hardware, both stated plainly: that a
 device commissioned by matterjs-server accepts the imported identity, and that

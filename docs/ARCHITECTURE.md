@@ -54,8 +54,10 @@ WebSocket / HTTP client
 **An import is a first start, not a mode.** `--import-matterjs` only supplies
 the fabric that a first start would otherwise create; every later start takes
 the ordinary path and the flag is ignored with a log line. That keeps the
-migration out of the running server entirely — there is no importing state, no
-half-migrated server, and a flag left in a compose file cannot reset anything.
+migration out of the running server entirely, and a flag left in a compose file
+cannot reset anything. A marker file covers the time between writing the fabric
+and writing its nodes and settings: a start that finds it finishes the import
+or, without the flag, refuses to run, so there is no half-migrated server.
 The source is read before this server's storage is touched, so a source that
 cannot be read leaves nothing behind to clean up before retrying.
 

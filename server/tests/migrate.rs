@@ -21,8 +21,9 @@ use rs_matter::crypto::{default_crypto, CanonPkcSecretKey, Crypto, SecretKey, Si
 use rs_matter::onboard::cac::{IcacGenerator, RcacGenerator};
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter_server::matter::controller::{
-    init_controller, init_controller_with_import, FabricConfig, FabricOrigin,
+    awaits_import, init_controller, init_controller_with_import, FabricConfig, FabricOrigin,
 };
+use rs_matter_server::migrate::Import;
 use rs_matter_server::storage::NodeStore;
 use serde_json::{json, Value};
 
@@ -408,6 +409,8 @@ fn the_imported_fabric_survives_a_restart_and_the_flag_stays_harmless() {
         Some(&import.fabric),
     )
     .unwrap();
+    rs_matter_server::migrate::apply_state(&import, target.path()).unwrap();
+    assert!(!awaits_import(target.path()), "the source is done with");
 
     // A restart with the flag still in place, as it would be in a compose
     // file: the fabric is loaded, not imported again.
@@ -460,6 +463,108 @@ fn an_import_never_lands_on_a_server_that_already_has_a_fabric() {
         own_fabric_id,
         "the server's own fabric must not be replaced"
     );
+}
+
+fn start(target: &Path, import: Option<&Import>) -> anyhow::Result<FabricOrigin> {
+    init_controller_with_import(
+        target.to_str().unwrap(),
+        &FabricConfig::default(),
+        import.map(|import| &import.fabric),
+    )
+    .map(|controller| controller.origin)
+}
+
+/// Killed once the fabric is written, before its nodes and settings are.
+#[test]
+fn an_interrupted_import_is_finished_by_the_next_start() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    write_source(source.path(), &generate(false));
+    let import = rs_matter_server::migrate::read(source.path(), None).unwrap();
+    start(target.path(), Some(&import)).unwrap();
+
+    // Without the flag there is nothing to finish it from, and running without
+    // the nodes would hand their ids out again.
+    let error = start(target.path(), None).unwrap_err().to_string();
+    assert!(error.contains("--import-matterjs"), "{}", error);
+
+    assert!(awaits_import(target.path()));
+    let origin = start(target.path(), Some(&import)).unwrap();
+    assert_eq!(origin, FabricOrigin::Imported);
+    rs_matter_server::migrate::apply_state(&import, target.path()).unwrap();
+
+    assert_eq!(start(target.path(), None).unwrap(), FabricOrigin::Loaded);
+    let nodes = NodeStore::load(target.path().join("nodes.json")).unwrap();
+    assert_eq!(nodes.len(), 2);
+    let config = read_json(&target.path().join("config.json"));
+    assert_eq!(config["next_node_id"], 7);
+}
+
+#[test]
+fn an_interrupted_import_is_not_finished_from_another_source() {
+    let source = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    write_source(source.path(), &generate(false));
+    write_source(other.path(), &generate(false));
+    let import = rs_matter_server::migrate::read(source.path(), None).unwrap();
+    start(target.path(), Some(&import)).unwrap();
+
+    let before = fingerprint(target.path());
+    let import = rs_matter_server::migrate::read(other.path(), None).unwrap();
+    assert!(start(target.path(), Some(&import)).is_err());
+    assert_eq!(before, fingerprint(target.path()));
+}
+
+/// Killed before the fabric is written, and started again without the flag.
+#[test]
+fn an_import_given_up_before_the_fabric_leaves_an_ordinary_first_start() {
+    let target = tempfile::tempdir().unwrap();
+    std::fs::write(target.path().join("import-unfinished"), b"").unwrap();
+
+    assert_eq!(start(target.path(), None).unwrap(), FabricOrigin::Created);
+    assert_eq!(start(target.path(), None).unwrap(), FabricOrigin::Loaded);
+}
+
+/// The signing key left behind may be the only copy.
+#[test]
+fn an_import_does_not_replace_a_fabric_that_cannot_be_read() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    write_source(source.path(), &generate(false));
+    let import = rs_matter_server::migrate::read(source.path(), None).unwrap();
+    start(target.path(), None).unwrap();
+    std::fs::write(target.path().join("k_0001"), b"not a fabric").unwrap();
+
+    let before = fingerprint(target.path());
+    assert!(start(target.path(), Some(&import)).is_err());
+    assert_eq!(before, fingerprint(target.path()));
+}
+
+#[test]
+fn a_credential_that_cannot_be_used_does_not_stop_the_import() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    write_source(source.path(), &generate(false));
+    write_file_namespace(
+        &source.path().join("config"),
+        &[(
+            "values",
+            "additionalWifiCredentials",
+            json!([
+                { "id": "open", "ssid": "open-net", "credentials": "" },
+                { "id": "guest", "ssid": "guest-net", "credentials": "letmein" },
+            ]),
+        )],
+    );
+    let import = rs_matter_server::migrate::read(source.path(), None).unwrap();
+    rs_matter_server::migrate::apply_state(&import, target.path()).unwrap();
+
+    let config = read_json(&target.path().join("config.json"));
+    assert_eq!(config["additional_wifi"].as_array().unwrap().len(), 1);
+    assert_eq!(config["additional_wifi"][0]["id"], "guest");
+    assert_eq!(config["thread_dataset"], "0e080000000000010000");
+    assert_eq!(config["next_node_id"], 7);
 }
 
 #[test]
