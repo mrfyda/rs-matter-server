@@ -189,16 +189,9 @@ pub fn from_json(value: &Value, kind: &FieldKind) -> Result<TlvNode, ApiError> {
         Value::Bool(value) => TlvNode::Bool(*value),
         Value::Number(number) => {
             if matches!(kind, FieldKind::Signed) {
-                // TLV carries the signedness in the control byte, so a signed
-                // field must not go out as an unsigned integer — strict
-                // devices reject the write. serde_json hands integral floats
-                // over as f64, and those are not integers: they are refused
-                // rather than truncated.
-                TlvNode::I64(
-                    number.as_i64().ok_or_else(|| {
-                        ApiError::invalid_args("Expected an integer value for a signed field")
-                    })?,
-                )
+                TlvNode::I64(number.as_i64().ok_or_else(|| {
+                    ApiError::invalid_args("Expected an integer value for a signed field")
+                })?)
             } else if let Some(value) = number.as_u64() {
                 TlvNode::U64(value)
             } else if let Some(value) = number.as_i64() {
@@ -308,12 +301,8 @@ pub fn command_payload_from_json(
     Ok(TlvNode::Struct(resolved))
 }
 
-/// Encode an attribute value for a write. Attribute payloads are tag based, so
-/// no schema is consulted beyond what the registry says about the attribute
-/// itself: epoch types take Unix time and encode as Matter epoch, signed
-/// types encode numbers as signed TLV, and octet strings arrive base64.
-/// An attribute the registry has no type for encodes from the JSON shape
-/// alone, as it always did.
+/// Encode an attribute value for a write, as the kind the registry gives the
+/// attribute. An epoch attribute takes Unix time and encodes as Matter epoch.
 ///
 /// A Unix time before 2000-01-01 has no Matter representation and encodes as
 /// the epoch itself, which is the closest instant the device can hold.
@@ -640,8 +629,25 @@ mod tests {
 
     #[test]
     fn octet_string_attributes_are_base64_decoded() {
-        // ProximityRanging's BLTDevIK is an octet_string attribute.
-        let node = attribute_value_from_json(1075, 3, &json!("3q2+7w==")).unwrap();
+        // ThreadNetworkDirectory's PreferredExtendedPanID.
+        let node = attribute_value_from_json(1107, 0, &json!("3q2+7w==")).unwrap();
         assert_eq!(node, TlvNode::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+    }
+
+    #[test]
+    fn list_attributes_encode_their_struct_fields_by_kind() {
+        // Thermostat's Presets, addressed by tag as a read reports them.
+        let presets = json!([{ "0": "3q0=", "1": 1, "3": 2600, "4": 2000, "5": null }]);
+        let encoded = TlvNode::Array(vec![TlvNode::Struct(vec![
+            (0, TlvNode::Bytes(vec![0xDE, 0xAD])),
+            (1, TlvNode::U64(1)),
+            (3, TlvNode::I64(2600)),
+            (4, TlvNode::I64(2000)),
+            (5, TlvNode::Null),
+        ])]);
+        assert_eq!(
+            attribute_value_from_json(513, 80, &presets).unwrap(),
+            encoded
+        );
     }
 }

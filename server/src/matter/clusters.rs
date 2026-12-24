@@ -35,10 +35,8 @@ struct RawCluster {
     /// Matter IDL types as an epoch.
     #[serde(default)]
     epoch: BTreeMap<String, String>,
-    /// Attribute id (as a string key) -> Matter IDL type name, resolved
-    /// through enum and bitmap typedefs. Only the types whose wire form
-    /// differs from what the JSON shape implies are acted on; see
-    /// [`FieldKind::from_idl_type`].
+    /// Writable attribute id (as a string key) -> kind, spelled as in
+    /// `RawCommand::types`.
     #[serde(default)]
     attr_types: BTreeMap<String, String>,
 }
@@ -103,11 +101,10 @@ impl EpochUnit {
 pub enum FieldKind {
     Bytes,
     String,
-    /// An unsigned integer — an enum, a bitmap, or a `uintN`. TLV carries the
-    /// signedness in the control byte, so this is the default for numbers.
+    /// An unsigned integer.
     Int,
-    /// A signed integer (`intN`, or an IDL type that lowers to one). Encoding
-    /// it as unsigned is what makes strict devices reject the write.
+    /// A signed integer. TLV element types carry signedness, and strict devices
+    /// refuse an unsigned element for a signed field.
     Signed,
     Float,
     Bool,
@@ -147,28 +144,6 @@ impl FieldKind {
             "sint" => Self::Signed,
             "float" => Self::Float,
             "bool" => Self::Bool,
-            _ => Self::Other,
-        }
-    }
-
-    /// Map a resolved Matter IDL attribute type onto the kind used when
-    /// encoding a write.
-    ///
-    /// Only the types whose wire form differs from what the JSON shape alone
-    /// implies are named here: signed integers must go out as signed TLV, and
-    /// octet strings arrive base64-encoded. Everything else — enums, bitmaps,
-    /// unsigned integers, epochs, floats, booleans, char strings, structs and
-    /// lists — keeps encoding from the JSON shape, as it always has, so it
-    /// resolves to [`FieldKind::Other`]. The list mirrors codegen's
-    /// `field_type_builtin`: the measurement newtypes (`energy_mwh`,
-    /// `voltage_mv`, ...) are i64 aliases, and `temperature` is an int16s.
-    fn from_idl_type(type_name: &str) -> Self {
-        match type_name.to_ascii_lowercase().as_str() {
-            "int8s" | "int16s" | "int24s" | "int32s" | "int40s" | "int48s"
-            | "int56s" | "int64s" | "temperature" | "energy_mwh" | "energy_mvah"
-            | "energy_mvarh" | "amperage_ma" | "power_mw" | "power_mva"
-            | "power_mvar" | "voltage_mv" | "money" => Self::Signed,
-            "octet_string" | "long_octet_string" => Self::Bytes,
             _ => Self::Other,
         }
     }
@@ -306,7 +281,7 @@ impl ClusterMeta {
         self.epoch.get(&id).copied()
     }
 
-    /// The kind an attribute is typed with, if the registry knows it.
+    /// The kind of value a write to an attribute carries, if it is writable.
     pub fn attribute_kind(&self, id: u32) -> Option<&FieldKind> {
         self.attr_kinds.get(&id)
     }
@@ -409,11 +384,11 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                             .collect(),
                         attr_kinds: cluster
                             .attr_types
-                            .into_iter()
-                            .filter_map(|(id, type_name)| {
+                            .iter()
+                            .filter_map(|(id, kind)| {
                                 Some((
                                     id.parse().ok()?,
-                                    FieldKind::from_idl_type(&type_name),
+                                    FieldKind::parse(kind, &definitions, &mut resolver),
                                 ))
                             })
                             .collect(),
@@ -582,8 +557,9 @@ mod tests {
 
     #[test]
     fn octet_string_attributes_decode_as_bytes() {
-        let ranging = cluster(1075).unwrap();
-        assert_eq!(*ranging.attribute_kind(3).unwrap(), FieldKind::Bytes);
+        // ThreadNetworkDirectory's PreferredExtendedPanID.
+        let directory = cluster(1107).unwrap();
+        assert_eq!(*directory.attribute_kind(0).unwrap(), FieldKind::Bytes);
     }
 
     #[test]
@@ -596,5 +572,15 @@ mod tests {
         // The mode field is an enum, which stays unsigned.
         let mode_tag = command.request_tag("mode").unwrap();
         assert_eq!(*command.request_kind(mode_tag), FieldKind::Other);
+    }
+
+    #[test]
+    fn measurement_aliases_are_signed() {
+        let evse = cluster(153).unwrap();
+        let command = evse.command("enableCharging").unwrap();
+        for current in ["minimumChargeCurrent", "maximumChargeCurrent"] {
+            let tag = command.request_tag(current).unwrap();
+            assert_eq!(*command.request_kind(tag), FieldKind::Signed);
+        }
     }
 }
