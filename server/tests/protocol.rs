@@ -52,7 +52,7 @@ async fn try_next_json(socket: &mut Socket) -> Option<Value> {
 async fn request(socket: &mut Socket, message_id: &str, command: &str, args: Value) -> Value {
     let frame = json!({ "message_id": message_id, "command": command, "args": args });
     socket
-        .send(ws_lib::Message::Text(frame.to_string()))
+        .send(ws_lib::Message::text(frame.to_string()))
         .await
         .expect("send");
     next_json(socket).await
@@ -371,7 +371,7 @@ async fn a_malformed_frame_does_not_close_the_connection() {
     let (mut socket, _) = connect(server.port()).await;
 
     socket
-        .send(ws_lib::Message::Text("{not json".into()))
+        .send(ws_lib::Message::text("{not json"))
         .await
         .unwrap();
     let response = next_json(&mut socket).await;
