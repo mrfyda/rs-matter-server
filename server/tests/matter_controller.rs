@@ -3,7 +3,7 @@
 //! Verifies that we can create a new fabric, persist it to a temp directory,
 //! and load it back on a second invocation.
 
-use rs_matter_server::matter::controller::{init_matter, FabricConfig};
+use rs_matter_server::matter::controller::{init_matter, persist_fabric, FabricConfig};
 
 /// Test 1: Create a new fabric and verify it's installed.
 #[test]
@@ -68,6 +68,28 @@ fn an_unreadable_fabric_is_never_replaced() {
 
     assert!(init_matter(&path, &config).is_err());
     assert_eq!(contents(), before);
+}
+
+/// A disk that fills up must cost the write, not the fabric already there.
+#[test]
+fn a_fabric_that_cannot_be_written_is_reported_and_kept() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let path = tmp.path().to_str().unwrap().to_string();
+    let config = FabricConfig::default();
+    let matter = init_matter(&path, &config).expect("init_matter");
+    let blob = tmp.path().join("k_0001");
+    let before = std::fs::read(&blob).unwrap();
+
+    // A directory where the temporary file goes makes the write fail, even for
+    // a test running as root.
+    let obstacle = tmp.path().join("k_0001.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    assert!(persist_fabric(&matter, tmp.path()).is_err());
+    assert_eq!(std::fs::read(&blob).unwrap(), before);
+
+    std::fs::remove_dir(&obstacle).unwrap();
+    persist_fabric(&matter, tmp.path()).expect("a disk that recovered");
+    init_matter(&path, &config).expect("the same fabric");
 }
 
 /// Test 2: Reload an existing fabric from disk.

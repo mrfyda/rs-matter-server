@@ -17,10 +17,11 @@ use rs_matter::error::ErrorCode;
 use rs_matter::fabric::FabricPersist;
 use rs_matter::onboard::cac::{IcacGenerator, RcacGenerator};
 use rs_matter::onboard::noc::NocGenerator;
-use rs_matter::persist::DirKvBlobStore;
 use rs_matter::Matter;
 
 use crate::migrate::ImportedFabric;
+use crate::storage::blobs::PrivateBlobStore;
+use crate::storage::private::write_private;
 
 /// Fabric configuration for the controller.
 #[derive(Clone, Debug)]
@@ -125,9 +126,7 @@ pub fn init_controller_with_import(
         .with_context(|| format!("creating storage directory {}", storage_path.display()))?;
 
     // Restore fabric state from storage if present.
-    let kv_store = DirKvBlobStore::new(storage_path.to_path_buf());
-    let kv_access = matter.kv(kv_store);
-    matter.startup(kv_access)?;
+    matter.startup(matter.kv(PrivateBlobStore::new(storage_path)))?;
 
     let (issuer_private_key, origin) = if matter.has_fabrics() {
         log::info!(
@@ -301,8 +300,8 @@ fn install_fabric(matter: &Matter<'_>, imported: &ImportedFabric) -> Result<Cano
 }
 
 pub fn persist_fabric(matter: &Matter<'_>, storage_path: &Path) -> Result<()> {
-    let kv = matter.kv(DirKvBlobStore::new(storage_path.to_path_buf()));
-    let mut persist = FabricPersist::new(kv);
+    // `FabricPersist::new` logs a failed write and reports success.
+    let mut persist = FabricPersist::strict(matter.kv(PrivateBlobStore::new(storage_path)));
     matter.with_state(|state| {
         let fabric = state.fabrics.iter().next().ok_or(ErrorCode::NotFound)?;
         persist.store(fabric)
@@ -315,7 +314,7 @@ fn persist_issuer_private_key(storage_path: &Path, key: &CanonPkcSecretKey) -> R
     fs::create_dir_all(storage_path)
         .with_context(|| format!("creating storage directory {}", storage_path.display()))?;
     let path = storage_path.join(ISSUER_PRIVATE_KEY_FILE);
-    fs::write(&path, key.access())
+    write_private(&path, key.access())
         .with_context(|| format!("writing the issuing private key {}", path.display()))?;
     Ok(())
 }
