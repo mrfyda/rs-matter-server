@@ -342,6 +342,7 @@ fn serve(args: Args) -> anyhow::Result<()> {
             ble_proxy_enabled: false,
             ota_enabled: !args.disable_ota,
             thread_diagnostics_enabled: !args.disable_thread_diagnostics,
+            mdns_interfaces: parse_mdns_interfaces(args.mdns_interfaces),
             pinned_fabric_label: args.default_fabric_label.clone(),
             test_net_dcl: args.enable_test_net_dcl,
             ..RuntimeInfo::default()
@@ -351,7 +352,6 @@ fn serve(args: Args) -> anyhow::Result<()> {
             interval: std::time::Duration::from_secs(args.poll_interval_secs.max(5)),
             ..MonitorConfig::default()
         },
-        mdns_interfaces: parse_mdns_interfaces(args.mdns_interfaces),
     };
 
     async_std::task::block_on(ws::run(server, controller, nodes, config))

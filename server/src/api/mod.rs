@@ -64,6 +64,9 @@ pub struct RuntimeInfo {
     pub ota_enabled: bool,
     /// Whether Thread diagnostics collection is enabled.
     pub thread_diagnostics_enabled: bool,
+    /// The interfaces mDNS is limited to (`--mdns-interfaces`), or `None` for
+    /// every usable one.
+    pub mdns_interfaces: Option<Vec<String>>,
     /// A label pinned by `--default-fabric-label`, which
     /// `set_default_fabric_label` must not override.
     pub pinned_fabric_label: Option<String>,
@@ -80,6 +83,7 @@ impl Default for RuntimeInfo {
             ble_proxy_enabled: false,
             ota_enabled: true,
             thread_diagnostics_enabled: true,
+            mdns_interfaces: None,
             pinned_fabric_label: None,
             test_net_dcl: false,
         }
@@ -155,9 +159,6 @@ pub struct ServerContext {
     /// The connection that owns `set_default_fabric_label`, if any.
     fabric_label_owner: AtomicU64,
     event_history: Mutex<VecDeque<MatterNodeEvent>>,
-    /// The interfaces mDNS runs on, shared by the responder and the discovery
-    /// browser so discovery and advertisement agree on where devices live.
-    pub mdns_interfaces: Arc<Vec<crate::net::MdnsInterface>>,
     /// The controller's own fabric identity.
     ///
     /// Cached because every new connection is answered with `server_info`
@@ -173,7 +174,6 @@ impl ServerContext {
         config: Arc<ConfigStore>,
         runtime: RuntimeInfo,
         console_loglevel: String,
-        mdns_interfaces: Arc<Vec<crate::net::MdnsInterface>>,
     ) -> Self {
         let test_dcl = runtime.test_net_dcl.then(DclClient::test_net);
         Self {
@@ -193,7 +193,6 @@ impl ServerContext {
             fabric_label_owner: AtomicU64::new(0),
             event_history: Mutex::new(VecDeque::new()),
             fabric: Mutex::new(None),
-            mdns_interfaces,
         }
     }
 
@@ -579,7 +578,6 @@ pub mod tests_support {
             Arc::new(ConfigStore::in_memory()),
             RuntimeInfo::default(),
             "info".to_string(),
-            Arc::new(Vec::new()),
         )
     }
 

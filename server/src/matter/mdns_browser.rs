@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use async_io::Async;
 
-use crate::net::MdnsInterface;
+use crate::net;
 
 /// The mDNS groups and port.
 const MDNS_GROUP_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
@@ -93,15 +93,16 @@ impl ServiceInstance {
 /// Answers are aggregated across every response received in the window, since
 /// a responder may split the PTR, SRV, TXT and address records across packets.
 ///
-/// One query goes out over IPv4 and one over IPv6 on every selected interface.
-/// Each send is best effort — an interface with only one family refuses the
-/// other's send, and that is not a failure of the browse — and only a query
-/// that could go out on no interface at all is an error.
+/// One query goes out over IPv4 and one over IPv6 on every usable interface, or
+/// on those `interfaces` names. They are listed afresh for each browse, so one
+/// that came up since the server started is asked too. Each send is best effort,
+/// and only a query that could go out on no interface at all is an error.
 pub async fn browse(
     service: &str,
     timeout: Duration,
-    interfaces: &[MdnsInterface],
+    interfaces: Option<&[String]>,
 ) -> std::io::Result<Vec<ServiceInstance>> {
+    let interfaces = net::usable_interfaces(interfaces)?;
     let query = build_query(service);
     let mut sent = 0usize;
     let mut last_error: Option<std::io::Error> = None;
@@ -119,7 +120,7 @@ pub async fn browse(
         }
     };
     if let Some(socket) = &socket_v4 {
-        for interface in interfaces {
+        for interface in &interfaces {
             let Some(ipv4) = interface.ipv4 else { continue };
             if let Err(error) = socket2::SockRef::from(socket.get_ref()).set_multicast_if_v4(&ipv4)
             {
@@ -157,7 +158,7 @@ pub async fn browse(
         }
     };
     if let Some(socket) = &socket_v6 {
-        for interface in interfaces {
+        for interface in interfaces.iter().filter(|i| !i.ipv6.is_empty()) {
             let target = SocketAddrV6::new(MDNS_GROUP_V6, MDNS_PORT, 0, interface.index);
             match socket.send_to(&query, SocketAddr::V6(target)).await {
                 Ok(_) => sent += 1,
@@ -280,7 +281,7 @@ pub async fn resolve_operational(
     compressed_fabric_id: u64,
     node_id: u64,
     timeout: Duration,
-    interfaces: &[MdnsInterface],
+    interfaces: Option<&[String]>,
 ) -> std::io::Result<Vec<IpAddr>> {
     let wanted = operational_instance_name(compressed_fabric_id, node_id);
     let instances = browse(OPERATIONAL_SERVICE, timeout, interfaces).await?;

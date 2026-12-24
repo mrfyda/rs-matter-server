@@ -354,7 +354,7 @@ pub async fn discover(args: &Args, context: CallContext<'_>) -> ApiResult {
     let instances = match mdns_browser::browse(
         COMMISSIONABLE_SERVICE,
         BROWSE_TIMEOUT,
-        &context.server.mdns_interfaces,
+        context.server.runtime.mdns_interfaces.as_deref(),
     )
     .await
     {

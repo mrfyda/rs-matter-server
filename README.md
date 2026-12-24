@@ -103,7 +103,7 @@ Every option is a flag or an environment variable.
 | `--listen` | `LISTEN_ADDRESS` | `0.0.0.0:5580` | WebSocket and HTTP listen address |
 | `--storage-path` | `STORAGE_PATH` | `/data` | Fabric, nodes, credentials, config |
 | `--matter-port` | `MATTER_PORT` | `5540` | The port Matter traffic is answered on and advertised to devices |
-| `--mdns-interfaces` | `MDNS_INTERFACES` | all | Comma-separated interfaces mDNS runs on (e.g. `eth0,wlan0`) |
+| `--mdns-interfaces` | `MDNS_INTERFACES` | all | Comma-separated interfaces mDNS runs on (e.g. `eth0,wlan0`). Bridge members are left out unless named. Not supported on macOS |
 | `--import-matterjs` | `IMPORT_MATTERJS` | — | Adopt a matterjs-server installation on first start |
 | `--import-matterjs-namespace` | `IMPORT_MATTERJS_NAMESPACE` | — | Which storage namespace to import, for a multi-fabric source |
 | `--import-matterjs-dry-run` | — | — | Report what would be imported, then exit |

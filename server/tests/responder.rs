@@ -66,7 +66,6 @@ fn context() -> Arc<ServerContext> {
         Arc::new(ConfigStore::in_memory()),
         RuntimeInfo::default(),
         "info".to_string(),
-        Arc::new(Vec::new()),
     ))
 }
 

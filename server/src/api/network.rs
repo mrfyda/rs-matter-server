@@ -106,7 +106,7 @@ pub async fn get_thread_border_routers(_args: &Args, context: CallContext<'_>) -
     let instances = match mdns_browser::browse(
         MESHCOP_SERVICE,
         BROWSE_TIMEOUT,
-        &context.server.mdns_interfaces,
+        context.server.runtime.mdns_interfaces.as_deref(),
     )
     .await
     {
@@ -201,7 +201,7 @@ pub async fn get_thread_diagnostics(args: &Args, context: CallContext<'_>) -> Ap
         }
     }
 
-    let networks = thread_networks(&context.server.mdns_interfaces).await;
+    let networks = thread_networks(context.server.runtime.mdns_interfaces.as_deref()).await;
     let Some(network) = networks
         .into_iter()
         .find(|network| network.ext_pan_id_hex == ext_pan_id)
@@ -222,7 +222,7 @@ pub async fn get_thread_diagnostics(args: &Args, context: CallContext<'_>) -> Ap
 
 /// Every Thread network a discovered Border Router claims to be on, with the
 /// Border Routers claiming it.
-async fn thread_networks(interfaces: &[crate::net::MdnsInterface]) -> Vec<ThreadNetwork> {
+async fn thread_networks(interfaces: Option<&[String]>) -> Vec<ThreadNetwork> {
     let instances = match mdns_browser::browse(MESHCOP_SERVICE, BROWSE_TIMEOUT, interfaces).await {
         Ok(instances) => instances,
         Err(error) => {
@@ -261,7 +261,7 @@ async fn thread_networks(interfaces: &[crate::net::MdnsInterface]) -> Vec<Thread
 /// Start a collection for every known network that needs one. Nothing is
 /// awaited: each announces its batches as it produces them.
 async fn collect_all(context: &ServerContext, force: bool) {
-    for network in thread_networks(&context.mdns_interfaces).await {
+    for network in thread_networks(context.runtime.mdns_interfaces.as_deref()).await {
         if !force
             && context
                 .thread_diagnostics

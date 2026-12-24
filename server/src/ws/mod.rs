@@ -34,7 +34,6 @@ use crate::matter::actor::{self, ActorContext};
 use crate::matter::controller::MatterController;
 use crate::matter::responder;
 use crate::monitor::{self, MonitorConfig};
-use crate::net::{self, MdnsInterface};
 use crate::protocol::events::Event;
 use crate::storage::{ConfigStore, NodeStore};
 
@@ -44,8 +43,6 @@ pub struct ServerConfig {
     pub runtime: RuntimeInfo,
     pub console_loglevel: String,
     pub monitor: MonitorConfig,
-    /// The interfaces mDNS runs on, or `None` to use every usable interface.
-    pub mdns_interfaces: Option<Vec<String>>,
 }
 
 /// Start the server and run until the Matter transport stops.
@@ -93,40 +90,12 @@ pub async fn run(
 
     let (handle, requests) = actor::channel();
     let monitor_config = config.monitor;
-
-    // Which interfaces mDNS runs on, resolved once and shared by the responder
-    // and the discovery browser so an explicit `--mdns-interfaces` means the
-    // same thing for both. macOS delegates mDNS to the system responder, which
-    // has no per-interface selection.
-    #[cfg(not(target_os = "macos"))]
-    let mdns_interfaces = {
-        let interfaces = net::select_interfaces(config.mdns_interfaces.as_deref())
-            .map_err(|error| anyhow::anyhow!("Cannot start mDNS: {error}"))?;
-        for interface in &interfaces {
-            log::info!("Using interface {} for mDNS", interface.describe());
-        }
-        std::sync::Arc::new(interfaces)
-    };
-    #[cfg(target_os = "macos")]
-    let mdns_interfaces = {
-        if let Some(names) = &config.mdns_interfaces {
-            if !names.iter().all(|name| name.trim().is_empty()) {
-                anyhow::bail!(
-                    "--mdns-interfaces is not supported on macOS, where mDNS is handled by the \
-                     system responder over every interface"
-                );
-            }
-        }
-        std::sync::Arc::new(Vec::<MdnsInterface>::new())
-    };
-
     let context = Arc::new(ServerContext::new(
         handle,
         nodes,
         store,
         config.runtime,
         config.console_loglevel,
-        mdns_interfaces.clone(),
     ));
 
     // Attribute monitoring runs off the Matter thread: it holds only the actor
@@ -167,7 +136,7 @@ pub async fn run(
     // work without it — devices are found and reached by mDNS — so failing to
     // start it is a startup error, and the operator needs to be told why
     // instead of watching the process exit after a lone log line.
-    let mdns = prepare_mdns(mdns_interfaces.clone())?;
+    let mdns = prepare_mdns(context.runtime.mdns_interfaces.as_deref())?;
 
     // `or` polls both branches and returns when either finishes. The transport,
     // mDNS, responder, actor, and accept loops are all long-lived, so any of
@@ -290,13 +259,18 @@ fn prepare_ble() -> BleSetup {
 }
 
 /// What mDNS needs before the run loop starts. macOS delegates to the system
-/// responder — which has no per-interface selection — and so has nothing to
-/// prepare beyond the allowlist check already done in `run`.
+/// responder and so has nothing to prepare.
 #[cfg(target_os = "macos")]
 struct MdnsSetup;
 
 #[cfg(target_os = "macos")]
-fn prepare_mdns(_interfaces: Arc<Vec<MdnsInterface>>) -> Result<MdnsSetup> {
+fn prepare_mdns(names: Option<&[String]>) -> Result<MdnsSetup> {
+    if names.is_some() {
+        anyhow::bail!(
+            "--mdns-interfaces is not supported on macOS, whose own responder advertises on \
+             every interface"
+        );
+    }
     Ok(MdnsSetup)
 }
 
@@ -310,25 +284,8 @@ async fn run_mdns(matter: &rs_matter::Matter<'_>, _setup: &MdnsSetup) {
     }
 }
 
-/// What mDNS needs before the run loop starts: one socket per interface, joined
-/// to that interface's mDNS groups.
 #[cfg(not(target_os = "macos"))]
-type MdnsSetup = mdns::MdnsSetup;
-
-/// Bind one socket per selected interface.
-///
-/// Both failures are diagnosed rather than logged and shrugged off: Matter
-/// finds and reaches devices over mDNS, so a server that cannot start it is
-/// not going to work, and the operator needs to know why.
-#[cfg(not(target_os = "macos"))]
-fn prepare_mdns(interfaces: Arc<Vec<MdnsInterface>>) -> Result<MdnsSetup> {
-    mdns::prepare(interfaces.as_ref().clone())
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn run_mdns(matter: &rs_matter::Matter<'_>, setup: &MdnsSetup) {
-    mdns::run(matter, setup).await;
-}
+use mdns::{prepare as prepare_mdns, run as run_mdns};
 
 /// Accept connections and hand each to its own thread.
 ///
@@ -420,7 +377,6 @@ pub async fn test_start_with(prepare: impl FnOnce(ServerContext) -> ServerContex
         Arc::new(ConfigStore::in_memory()),
         RuntimeInfo::default(),
         "info".to_string(),
-        Arc::new(Vec::new()),
     );
     context.set_fabric_info(actor::FabricInfo {
         fabric_id: 1,

@@ -78,7 +78,8 @@ services:
     #   # Adopt a matterjs-server installation on first start. Pairs with the
     #   # read-only mount above.
     #   IMPORT_MATTERJS: /import
-    #   # The interfaces mDNS runs on. By default every usable interface is used;
+    #   # The interfaces mDNS runs on. By default every usable interface is used,
+    #   # bar the members of a bridge;
     #   # set this when the server must reach Matter devices on a specific set —
     #   # for example a Thread border router alongside Ethernet.
     #   MDNS_INTERFACES: eth0,wlan0

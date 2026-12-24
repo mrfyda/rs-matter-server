@@ -21,7 +21,9 @@
 //! on whichever one won. One coordinated loop consumes each request once and
 //! fans it out across all interfaces instead.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::io::IoSliceMut;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::os::fd::AsRawFd;
 
 use anyhow::Result;
 use async_io::Async;
@@ -40,7 +42,7 @@ use rs_matter::transport::network::mdns::{
 use rs_matter::transport::network::{MatterLocalService, MatterRemoteService};
 use rs_matter::Matter;
 
-use crate::net::MdnsInterface;
+use crate::net::{self, MdnsInterface};
 
 /// The responder and its per-interface sockets, ready to run.
 pub struct MdnsSetup {
@@ -51,7 +53,7 @@ pub struct MdnsSetup {
 /// One interface's socket, joined to that interface's mDNS groups.
 struct Interface {
     info: MdnsInterface,
-    socket: Async<std::net::UdpSocket>,
+    socket: Async<UdpSocket>,
 }
 
 impl Interface {
@@ -65,31 +67,50 @@ impl Interface {
     }
 }
 
-/// Bind one socket per interface and join each to its interface's mDNS groups.
+/// Bind a socket on each interface mDNS is to run on.
 ///
-/// A startup error here is fatal: Matter finds and reaches devices over mDNS,
-/// so a server that cannot start it is not going to work.
-pub fn prepare(interfaces: Vec<MdnsInterface>) -> Result<MdnsSetup> {
-    let hostname =
-        std::env::var("HOSTNAME").unwrap_or_else(|_| "rs-matter-server".to_string());
+/// Matter finds and reaches devices over mDNS, so having no interface at all is
+/// a startup error, as is losing one the operator named. By default the list
+/// takes in whatever the host has, so one that cannot be used is only skipped.
+pub fn prepare(names: Option<&[String]>) -> Result<MdnsSetup> {
+    let candidates = net::responder_interfaces(names).map_err(|error| {
+        anyhow::anyhow!(
+            "Cannot start mDNS: {error}. Matter finds and reaches devices over mDNS on an \
+             IPv6-capable interface, so the server cannot run without one. In a container this \
+             usually means bridge networking — run it with host networking instead."
+        )
+    })?;
 
-    let mut sockets = Vec::with_capacity(interfaces.len());
-    for info in interfaces {
-        let socket = bind_socket(&info)
-            .map_err(|error| anyhow::anyhow!("Cannot bind the mDNS socket: {error}"))?;
-        sockets.push(Interface { info, socket });
+    let mut interfaces = Vec::with_capacity(candidates.len());
+    for info in candidates {
+        match bind_socket(&info) {
+            Ok(socket) => {
+                log::info!("Using interface {info} for mDNS");
+                interfaces.push(Interface { info, socket });
+            }
+            Err(error) if names.is_none() => {
+                log::warn!("Not using interface {info} for mDNS: {error}")
+            }
+            Err(error) => anyhow::bail!("Cannot use interface {info} for mDNS: {error}"),
+        }
+    }
+    if interfaces.is_empty() {
+        anyhow::bail!(
+            "Cannot bind the mDNS socket on port 5353 for any interface. Another mDNS responder \
+             may be holding it without SO_REUSEPORT."
+        );
     }
 
     Ok(MdnsSetup {
-        hostname,
-        interfaces: sockets,
+        hostname: std::env::var("HOSTNAME").unwrap_or_else(|_| "rs-matter-server".to_string()),
+        interfaces,
     })
 }
 
 /// Bind a dual-stack socket joined to one interface's IPv4 and IPv6 mDNS
 /// groups, with IPv4 multicast forced out that interface rather than the
 /// kernel's default route.
-fn bind_socket(info: &MdnsInterface) -> anyhow::Result<Async<std::net::UdpSocket>> {
+fn bind_socket(info: &MdnsInterface) -> anyhow::Result<Async<UdpSocket>> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
@@ -98,13 +119,18 @@ fn bind_socket(info: &MdnsInterface) -> anyhow::Result<Async<std::net::UdpSocket
     socket.set_reuse_port(true)?;
     // Dual stack, so one socket carries both mDNS groups.
     socket.set_only_v6(false)?;
+    nix::sys::socket::setsockopt(
+        &socket,
+        nix::sys::socket::sockopt::Ipv6RecvPacketInfo,
+        &true,
+    )?;
     // IPv4 multicast must leave through this interface, not the default route.
     if let Some(ipv4) = info.ipv4 {
         socket.set_multicast_if_v4(&ipv4)?;
     }
     socket.bind(&MDNS_SOCKET_DEFAULT_BIND_ADDR.into())?;
 
-    let socket = Async::<std::net::UdpSocket>::new_nonblocking(socket.into())?;
+    let socket = Async::<UdpSocket>::new_nonblocking(socket.into())?;
     socket
         .get_ref()
         .join_multicast_v6(&MDNS_IPV6_BROADCAST_ADDR, info.index)?;
@@ -286,7 +312,11 @@ async fn respond_one(
     let (len, mode) = match host.respond(&service, query, buf, 60, legacy_unicast) {
         Ok(response) => response,
         Err(error) => {
-            log::warn!("mDNS protocol error {} while replying to {}", error, src_addr);
+            log::warn!(
+                "mDNS protocol error {} while replying to {}",
+                error,
+                src_addr
+            );
             return Ok(());
         }
     };
@@ -449,7 +479,7 @@ async fn send_query(interface: &Interface, query: &[u8]) {
 /// Best-effort send, logged rather than propagated: a single interface failing
 /// to send is not a reason to stop mDNS everywhere else.
 async fn send(
-    socket: &Async<std::net::UdpSocket>,
+    socket: &Async<UdpSocket>,
     buf: &[u8],
     addr: SocketAddr,
     interface: &str,
@@ -468,7 +498,7 @@ async fn recv_any(interfaces: &[Interface]) -> (usize, Vec<u8>, SocketAddr) {
     loop {
         // Wait for the first socket to become readable, fairly across
         // interfaces (race polls in random order).
-        let index = {
+        let socket = {
             let mut futures = interfaces.iter().enumerate().map(|(index, interface)| {
                 let socket = &interface.socket;
                 FutureExt::boxed_local(async move { (index, socket.readable().await) })
@@ -478,13 +508,70 @@ async fn recv_any(interfaces: &[Interface]) -> (usize, Vec<u8>, SocketAddr) {
         };
 
         let mut buf = vec![0u8; 4096];
-        match interfaces[index].socket.recv_from(&mut buf).await {
-            Ok((len, from)) => {
-                buf.truncate(len);
-                return (index, buf, from);
-            }
-            Err(_) => continue,
+        let Ok(received) = recv_packet(interfaces[socket].socket.get_ref(), &mut buf) else {
+            continue;
+        };
+        let arrival = interfaces
+            .iter()
+            .position(|interface| interface.info.index == received.interface);
+        if let Some(interface) = attribute(socket, arrival, &received.destination) {
+            buf.truncate(received.len);
+            return (interface, buf, received.from);
         }
+    }
+}
+
+struct Received {
+    len: usize,
+    from: SocketAddr,
+    destination: Ipv6Addr,
+    /// The index of the interface it arrived on.
+    interface: u32,
+}
+
+/// Receive one packet, with the arrival details `IPV6_RECVPKTINFO` adds. They
+/// come for IPv4 packets too, on a dual-stack socket.
+fn recv_packet(socket: &UdpSocket, buf: &mut [u8]) -> nix::Result<Received> {
+    use nix::errno::Errno;
+    use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, SockaddrIn6};
+
+    let mut control = nix::cmsg_space!(nix::libc::in6_pktinfo);
+    let mut iov = [IoSliceMut::new(buf)];
+    let message = recvmsg::<SockaddrIn6>(
+        socket.as_raw_fd(),
+        &mut iov,
+        Some(&mut control),
+        MsgFlags::empty(),
+    )?;
+    let info = message
+        .cmsgs()?
+        .find_map(|control| match control {
+            ControlMessageOwned::Ipv6PacketInfo(info) => Some(info),
+            _ => None,
+        })
+        .ok_or(Errno::ENOMSG)?;
+    let from = message.address.ok_or(Errno::EDESTADDRREQ)?;
+
+    Ok(Received {
+        len: message.bytes,
+        from: SocketAddr::V6(from.into()),
+        destination: Ipv6Addr::from(info.ipi6_addr.s6_addr),
+        interface: info.ipi6_ifindex,
+    })
+}
+
+/// The interface to handle a packet on, or `None` to drop it.
+///
+/// Linux gives an IPv6 multicast packet to every socket in the group, whichever
+/// interface each joined it on, so only the arrival interface's own copy
+/// counts. A unicast packet goes to just one of the sockets sharing the port,
+/// and not necessarily the arrival interface's; one from this host arrives on
+/// loopback, which is no interface of ours.
+fn attribute(socket: usize, arrival: Option<usize>, destination: &Ipv6Addr) -> Option<usize> {
+    if destination.is_multicast() {
+        arrival.filter(|arrival| *arrival == socket)
+    } else {
+        Some(arrival.unwrap_or(socket))
     }
 }
 
@@ -498,4 +585,24 @@ async fn rand_delay() {
     let value = u16::from_le_bytes(bytes);
     let millis = 20 + (value as u64 % 101);
     Timer::after(Duration::from_millis(millis)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_multicast_packet_is_handled_once_on_the_interface_it_arrived_on() {
+        let group = MDNS_IPV6_BROADCAST_ADDR;
+        assert_eq!(attribute(0, Some(0), &group), Some(0));
+        assert_eq!(attribute(1, Some(0), &group), None);
+        assert_eq!(attribute(0, None, &group), None);
+    }
+
+    #[test]
+    fn a_unicast_packet_is_never_dropped() {
+        let host = "fe80::1".parse().unwrap();
+        assert_eq!(attribute(1, Some(0), &host), Some(0));
+        assert_eq!(attribute(1, None, &host), Some(1));
+    }
 }
