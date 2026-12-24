@@ -14,7 +14,6 @@ path = "src/main.rs"
 [dependencies]
 
 # Async runtime
-async-std = { version = "1", features = ["attributes"] }
 async-io = "2"
 futures-lite = "2"
 embassy-futures = "0.1"
@@ -63,7 +62,7 @@ anyhow = "1"
 rand_core_10 = { package = "rand_core", version = "0.10" }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 uuid = { version = "1", features = ["v4"] }
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 
 # For test server shutdown channel
 async-channel = "2"

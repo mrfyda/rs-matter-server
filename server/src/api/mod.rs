@@ -504,7 +504,7 @@ pub fn require_node(args: &Args, context: CallContext<'_>) -> Result<u64, ApiErr
 
 /// An ISO-8601 timestamp in the format the protocol uses for node dates.
 pub fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
 #[cfg(test)]

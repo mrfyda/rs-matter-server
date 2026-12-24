@@ -256,14 +256,12 @@ pub fn apply_state(import: &Import, storage_path: &Path) -> Result<()> {
 /// over — it is shown in diagnostics and nothing more — so it falls back to
 /// now, which is what a freshly commissioned node would carry.
 fn commissioned_at(millis: Option<u64>) -> String {
-    use chrono::TimeZone;
-
     millis
         .and_then(|millis| i64::try_from(millis).ok())
-        .and_then(|millis| chrono::Utc.timestamp_millis_opt(millis).single())
+        .and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok())
         // The same spelling `now_iso` produces, so an imported date and a
         // freshly commissioned one are indistinguishable on the wire.
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .map(|time| format!("{time:.3}"))
         .unwrap_or_else(crate::api::now_iso)
 }
 
