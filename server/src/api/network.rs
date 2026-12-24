@@ -392,7 +392,7 @@ pub fn build_topology(nodes: &[MatterNodeData]) -> NetworkTopology {
     // index that first.
     let mut by_ext_address: Vec<(String, String)> = Vec::new();
     for node in nodes {
-        if let Some(ext) = thread_string(node, thread_attr::EXT_ADDRESS) {
+        if let Some(ext) = thread_attribute(node, thread_attr::EXT_ADDRESS).and_then(ext_address) {
             by_ext_address.push((ext, node.node_id.to_string()));
         }
     }
@@ -426,7 +426,7 @@ pub fn build_topology(nodes: &[MatterNodeData]) -> NetworkTopology {
             },
             available: Some(node.available),
             is_bridge: Some(node.is_bridge),
-            ext_address: thread_string(node, thread_attr::EXT_ADDRESS),
+            ext_address: thread_attribute(node, thread_attr::EXT_ADDRESS).and_then(ext_address),
             rloc16: thread_attribute(node, thread_attr::RLOC16)
                 .and_then(Value::as_u64)
                 .map(|value| value as u16),
@@ -500,8 +500,7 @@ pub fn build_topology(nodes: &[MatterNodeData]) -> NetworkTopology {
         for neighbour in neighbours {
             let Some(ext_address) = neighbour
                 .get(neighbor_tags::EXT_ADDRESS)
-                .and_then(Value::as_str)
-                .and_then(decode_ext_address)
+                .and_then(ext_address)
             else {
                 continue;
             };
@@ -551,11 +550,7 @@ pub fn build_topology(nodes: &[MatterNodeData]) -> NetworkTopology {
             .cloned()
             .unwrap_or_default();
         for route in routes {
-            let Some(ext_address) = route
-                .get(route_tags::EXT_ADDRESS)
-                .and_then(Value::as_str)
-                .and_then(decode_ext_address)
-            else {
+            let Some(ext_address) = route.get(route_tags::EXT_ADDRESS).and_then(ext_address) else {
                 continue;
             };
             let target =
@@ -727,21 +722,9 @@ fn wifi_attribute(node: &MatterNodeData, attribute: u32) -> Option<&Value> {
         .get(&format!("0/{}/{}", WIFI_DIAGNOSTICS_CLUSTER, attribute))
 }
 
-/// Extended addresses are octet strings, which arrive base64-encoded.
-fn thread_string(node: &MatterNodeData, attribute: u32) -> Option<String> {
-    thread_attribute(node, attribute)
-        .and_then(Value::as_str)
-        .and_then(decode_ext_address)
-}
-
-fn decode_ext_address(encoded: &str) -> Option<String> {
-    use base64::engine::general_purpose::STANDARD as BASE64;
-    use base64::Engine as _;
-    let bytes = BASE64.decode(encoded).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(bytes.iter().map(|byte| format!("{:02X}", byte)).collect())
+/// An extended address, which Matter carries as an integer.
+fn ext_address(value: &Value) -> Option<String> {
+    value.as_u64().map(|address| format!("{:016X}", address))
 }
 
 /// BSSIDs are 6-byte octet strings rendered as `AA:BB:CC:DD:EE:FF`.
@@ -780,7 +763,8 @@ mod tests {
             .insert("0/53/2".into(), json!("MyThreadNet"));
         node.attributes
             .insert("0/53/4".into(), json!(0x1122334455667788u64));
-        node.attributes.insert("0/53/63".into(), json!(base64(ext)));
+        node.attributes
+            .insert("0/53/63".into(), json!(u64::from_be_bytes(*ext)));
         node
     }
 
@@ -885,7 +869,7 @@ mod tests {
         let mut leader = thread_node(1, &leader_ext, 6);
         leader.attributes.insert(
             "0/53/7".into(),
-            json!([{ "0": base64(&router_ext), "2": 4096, "5": 3, "6": -45 }]),
+            json!([{ "0": u64::from_be_bytes(router_ext), "2": 4096, "5": 3, "6": -45 }]),
         );
         let router = thread_node(2, &router_ext, 5);
 
@@ -916,7 +900,7 @@ mod tests {
         let mut node = thread_node(1, &[0xAA; 8], 6);
         node.attributes.insert(
             "0/53/7".into(),
-            json!([{ "0": base64(&[0xCC; 8]), "5": 1 }]),
+            json!([{ "0": u64::from_be_bytes([0xCC; 8]), "5": 1 }]),
         );
         let topology = build_topology(&[node]);
         assert_eq!(topology.nodes.len(), 2);
@@ -931,11 +915,15 @@ mod tests {
         let a_ext = [0xAA; 8];
         let b_ext = [0xBB; 8];
         let mut a = thread_node(1, &a_ext, 6);
-        a.attributes
-            .insert("0/53/7".into(), json!([{ "0": base64(&b_ext), "5": 2 }]));
+        a.attributes.insert(
+            "0/53/7".into(),
+            json!([{ "0": u64::from_be_bytes(b_ext), "5": 2 }]),
+        );
         let mut b = thread_node(2, &b_ext, 5);
-        b.attributes
-            .insert("0/53/7".into(), json!([{ "0": base64(&a_ext), "5": 3 }]));
+        b.attributes.insert(
+            "0/53/7".into(),
+            json!([{ "0": u64::from_be_bytes(a_ext), "5": 3 }]),
+        );
 
         let topology = build_topology(&[a, b]);
         assert_eq!(topology.connections.len(), 1);

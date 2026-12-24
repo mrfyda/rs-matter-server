@@ -201,7 +201,7 @@ pub async fn run(
         futures_lite::future::or(
             run_tcp(&matter_tcp),
             futures_lite::future::or(
-                run_mdns(&matter, &mdns),
+                run_mdns(&matter, mdns, context.runtime.mdns_interfaces.as_deref()),
                 responder::run(&matter, &crypto, responder_storage, context.clone()),
             ),
         ),
@@ -366,7 +366,7 @@ fn prepare_mdns(names: Option<&[String]>) -> Result<MdnsSetup> {
 }
 
 #[cfg(target_os = "macos")]
-async fn run_mdns(matter: &rs_matter::Matter<'_>, _setup: &MdnsSetup) {
+async fn run_mdns(matter: &rs_matter::Matter<'_>, _setup: MdnsSetup, _names: Option<&[String]>) {
     // macOS routes mDNS through the system responder; a second responder on
     // port 5353 would conflict with it.
     let mut mdns = AstroMdns::new();
