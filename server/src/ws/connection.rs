@@ -6,7 +6,6 @@ use std::sync::Arc;
 use async_tungstenite::tungstenite::Message;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures_lite::StreamExt;
-use futures_util::SinkExt;
 use serde_json::{json, Value};
 
 use crate::api::{self, CallContext, ServerContext};
@@ -71,7 +70,7 @@ where
     match api::server_info::build_server_info(&context).await {
         Ok(info) => {
             let greeting = serde_json::to_string(&info).unwrap_or_default();
-            if websocket.send(Message::Text(greeting)).await.is_err() {
+            if websocket.send(Message::text(greeting)).await.is_err() {
                 return;
             }
         }
@@ -99,7 +98,7 @@ where
                 let response =
                     handle_request(&text, &context, connection_id, &peer, &mut subscriptions).await;
                 let encoded = serde_json::to_string(&response).unwrap_or_default();
-                if websocket.send(Message::Text(encoded)).await.is_err() {
+                if websocket.send(Message::text(encoded)).await.is_err() {
                     break;
                 }
             }
@@ -113,7 +112,7 @@ where
                     continue;
                 }
                 let encoded = serde_json::to_string(&event.payload).unwrap_or_default();
-                if websocket.send(Message::Text(encoded)).await.is_err() {
+                if websocket.send(Message::text(encoded)).await.is_err() {
                     break;
                 }
             }

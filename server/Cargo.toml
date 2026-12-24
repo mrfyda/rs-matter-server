@@ -24,8 +24,7 @@ embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
 embassy-sync = "0.8"
 
 # WebSocket server
-async-tungstenite = "0.5"
-tungstenite = "0.30"
+async-tungstenite = "0.35"
 futures-util = "0.3"
 
 # JSON for the matterjs-server protocol
@@ -90,6 +89,6 @@ rs-matter = { version = "0.4.1", features = ["std", "async-io", "max-sessions-32
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.21"
+tokio-tungstenite = "0.30"
 futures-util = "0.3"
 tempfile = "3"
