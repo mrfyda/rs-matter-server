@@ -2424,6 +2424,7 @@ dependencies = [
  "async-io",
  "async-tungstenite",
  "base64",
+ "blocking",
  "clap",
  "domain",
  "embassy-futures",

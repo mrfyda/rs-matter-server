@@ -285,7 +285,8 @@ pub async fn check_node_update(args: &Args, context: CallContext<'_>) -> ApiResu
     // this answer while the vendor's app offers something newer.
     match context
         .server
-        .check_dcl(vendor_id as u16, product_id as u16, software_version)?
+        .check_dcl(vendor_id as u16, product_id as u16, software_version)
+        .await?
     {
         Some(version) => Ok(serde_json::to_value(version).unwrap_or(Value::Null)),
         // No update is a successful answer, not an error.
@@ -342,14 +343,17 @@ pub async fn update_node(args: &Args, context: CallContext<'_>) -> ApiResult {
         .filter(|image| requested.is_none_or(|version| image.software_version == version));
     let offered = match local {
         Some(image) => image,
-        None => fetch_from_ledger(
-            context.server,
-            node_id,
-            vendor_id as u16,
-            product_id as u16,
-            current_version,
-            requested,
-        )?,
+        None => {
+            fetch_from_ledger(
+                context.server,
+                node_id,
+                vendor_id as u16,
+                product_id as u16,
+                current_version,
+                requested,
+            )
+            .await?
+        }
     };
 
     // The device is about to invoke on this node, and an incoming invoke is
@@ -396,7 +400,7 @@ pub async fn update_node(args: &Args, context: CallContext<'_>) -> ApiResult {
 /// against their own OTA header, so a ledger entry pointing at the wrong file
 /// is caught before a device is offered it. Every failure is the documented
 /// update error, and says which step refused.
-fn fetch_from_ledger(
+async fn fetch_from_ledger(
     server: &ServerContext,
     node_id: u64,
     vendor_id: u16,
@@ -410,6 +414,7 @@ fn fetch_from_ledger(
         Some(version) => version,
         None => server
             .check_dcl(vendor_id, product_id, current_version)
+            .await
             .map_err(as_update_error)?
             .map(|update| update.software_version)
             .ok_or_else(|| {
@@ -423,6 +428,7 @@ fn fetch_from_ledger(
 
     let published = server
         .published_image(vendor_id, product_id, version, current_version)
+        .await
         .map_err(as_update_error)?
         .ok_or_else(|| {
             ApiError::update(format!(
@@ -438,7 +444,8 @@ fn fetch_from_ledger(
         node_id,
         published.url
     );
-    let bytes = dcl::download_image(&published, MAX_UPLOAD_SIZE)?;
+    let image = published.clone();
+    let bytes = blocking::unblock(move || dcl::download_image(&image, MAX_UPLOAD_SIZE)).await?;
 
     let header = parse_ota_header(&bytes).map_err(|error| {
         ApiError::update(format!(

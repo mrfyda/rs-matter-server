@@ -16,11 +16,11 @@ use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::api::interaction::publish_attribute_changes;
-use crate::api::{CallContext, ServerContext};
+use crate::api::ServerContext;
 use crate::protocol::error::ApiError;
 use crate::protocol::model::AttributesData;
 use crate::protocol::paths::parse_path;
+use crate::updates;
 
 /// How long a subscribed node has to report a command's effect. Over Thread a
 /// report arrives within a second, even with a retransmission or two.
@@ -146,12 +146,7 @@ where
     if subscriptions.reported_since(c.node_id, reading) {
         return Outcome::ReportedDuringRead;
     }
-    let call = CallContext {
-        server: context,
-        connection_id: 0,
-        peer: "",
-    };
-    if !publish_attribute_changes(call, c.node_id, &attributes) {
+    if !updates::accessed(context, c.node_id, attributes) {
         return Outcome::Unchanged;
     }
     if subscribed {

@@ -22,6 +22,7 @@ use crate::protocol::events::Event;
 use crate::protocol::message::Args;
 use crate::protocol::model::{CommissionableNodeData, CommissioningParameters, MatterNodeData};
 use crate::storage::{thread_dataset, StoredNode};
+use crate::updates;
 
 use super::{fabrics, nodes, now_iso, require_node, CallContext};
 
@@ -200,22 +201,22 @@ async fn commission(
     // The first interview populates the attributes clients need to build
     // entities, so `node_added` is published after it rather than before.
     let node = match context.server.matter.interview(node_id).await {
-        Ok(attributes) => nodes::apply_interview(context.server, node_id, attributes)?,
+        Ok(attributes) => updates::commissioned(context.server, node_id, attributes)?,
         Err(error) => {
             log::warn!(
                 "Node {} was commissioned but its first interview failed: {}",
                 node_id,
                 error
             );
-            context
+            let node = context
                 .server
                 .nodes
                 .get(node_id)
-                .ok_or_else(|| ApiError::node_not_exists(node_id))?
+                .ok_or_else(|| ApiError::node_not_exists(node_id))?;
+            context.server.events.publish(Event::node_added(&node));
+            node
         }
     };
-
-    context.server.events.publish(Event::node_added(&node));
     Ok(serde_json::to_value(node).unwrap_or(Value::Null))
 }
 

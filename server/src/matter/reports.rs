@@ -111,7 +111,7 @@ impl ReportDataHandler for ReportReceiver {
 
         if !attributes.is_empty() {
             // A report carries only what changed, never the whole node.
-            crate::monitor::publish_changes(&self.context, node_id, attributes, Coverage::Partial);
+            crate::updates::reported(&self.context, node_id, attributes, Coverage::Partial);
         }
 
         for event in node_events(node_id, report) {

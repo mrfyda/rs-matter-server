@@ -17,6 +17,8 @@ path = "src/main.rs"
 async-io = "2"
 futures-lite = "2"
 embassy-futures = "0.1"
+# Runs blocking HTTP without holding up the connection that asked for it.
+blocking = "1"
 # Use a self-contained timer queue; the default integrated queue expects an
 # executor-provided timer-queue symbol that a plain async-std binary does not define.
 embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }

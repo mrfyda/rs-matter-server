@@ -32,7 +32,9 @@ use std::time::{Duration, Instant};
 use crate::api::ServerContext;
 use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
 use crate::protocol::events::Event;
+use crate::protocol::model::AttributesData;
 use crate::storage::nodes::Coverage;
+use crate::updates;
 
 /// How soon a device may report a change: immediately.
 ///
@@ -162,7 +164,6 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
 /// success, and on failure it stays until the pass that finds it silent, which
 /// is the pass that logs it.
 pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
-    let first_read = context.nodes.awaiting_first_interview(node_id);
     match context
         .matter
         .subscribe(node_id, MIN_REPORT_INTERVAL_SECS, MAX_REPORT_INTERVAL_SECS)
@@ -183,16 +184,7 @@ pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
             // The priming report is a full read, so it is published the same
             // way a poll's answer would have been.
             if !subscription.attributes.is_empty() {
-                if first_read {
-                    publish_first_interview(context, node_id, subscription.attributes);
-                } else {
-                    publish_changes(
-                        context,
-                        node_id,
-                        subscription.attributes,
-                        Coverage::Complete,
-                    );
-                }
+                read_in_full(context, node_id, subscription.attributes);
             }
             mark_available(context, node_id, true);
         }
@@ -226,21 +218,13 @@ fn unreachable(error: &ApiError) -> bool {
 
 /// Read one node and publish whatever changed.
 pub async fn poll_node(context: &Arc<ServerContext>, node_id: u64) {
-    // A node this server has never read — one adopted from another server —
-    // gets its first read treated as an interview rather than as a change.
-    let first_read = context.nodes.awaiting_first_interview(node_id);
-
     let paths = crate::matter::interaction::interview_paths();
     match context.matter.read_attributes(node_id, paths, false).await {
         Ok(attributes) => {
             if attributes.is_empty() {
                 return;
             }
-            if first_read {
-                publish_first_interview(context, node_id, attributes);
-            } else {
-                publish_changes(context, node_id, attributes, Coverage::Complete);
-            }
+            read_in_full(context, node_id, attributes);
             mark_available(context, node_id, true);
         }
         Err(error) => {
@@ -250,79 +234,22 @@ pub async fn poll_node(context: &Arc<ServerContext>, node_id: u64) {
     }
 }
 
-/// Publish the first read of a node as a single complete update.
+/// Store what a full read of a node returned.
 ///
-/// Not as the usual stream of per-attribute and per-endpoint events: a client
-/// that received this node with no attributes has no endpoints to attach them
-/// to, and the reference client drops attribute updates for endpoints it does
-/// not know. One `node_updated` carrying the whole node is what rebuilds it —
-/// and it is also the honest description of what happened, since the node was
-/// interviewed here for the first time.
-fn publish_first_interview(
-    context: &Arc<ServerContext>,
-    node_id: u64,
-    attributes: crate::protocol::model::AttributesData,
-) {
-    let Some(diff) = context
-        .nodes
-        .apply_interview(node_id, attributes, crate::api::now_iso())
-    else {
-        return;
-    };
-    log::info!(
-        "Node {} answered for the first time; interviewed {} attribute(s)",
-        node_id,
-        diff.node.attributes.len()
-    );
-    if let Err(error) = context.nodes.save() {
-        log::warn!("Could not persist the first interview: {}", error);
-    }
-    context.events.publish(Event::node_updated(&diff.node));
-}
-
-/// Apply attribute values a node produced and announce what changed.
-///
-/// `coverage` says whether `attributes` is everything the node has (a poll's
-/// wildcard read) or only what changed (a subscription report). The store
-/// needs to be told, because the two disagree about what an absent path
-/// means.
-pub fn publish_changes(
-    context: &Arc<ServerContext>,
-    node_id: u64,
-    attributes: crate::protocol::model::AttributesData,
-    coverage: Coverage,
-) {
-    let Some(diff) = context
-        .nodes
-        .merge_attributes(node_id, attributes, coverage)
-    else {
-        return;
-    };
-    if diff.changed_attributes.is_empty()
-        && diff.endpoints_added.is_empty()
-        && diff.endpoints_removed.is_empty()
-    {
+/// The first read of a node this server never read before, one adopted from
+/// another server, is its interview rather than a change to it.
+fn read_in_full(context: &ServerContext, node_id: u64, attributes: AttributesData) {
+    if !context.nodes.awaiting_first_interview(node_id) {
+        updates::reported(context, node_id, attributes, Coverage::Complete);
         return;
     }
-
-    for endpoint in &diff.endpoints_added {
-        context
-            .events
-            .publish(Event::endpoint_added(node_id, *endpoint));
+    if let Ok(node) = updates::interviewed(context, node_id, attributes) {
+        log::info!(
+            "Node {} answered for the first time; interviewed {} attribute(s)",
+            node_id,
+            node.attributes.len()
+        );
     }
-    for endpoint in &diff.endpoints_removed {
-        context
-            .events
-            .publish(Event::endpoint_removed(node_id, *endpoint));
-    }
-    for (path, value) in &diff.changed_attributes {
-        context
-            .events
-            .publish(Event::attribute_updated(node_id, path, value.clone()));
-    }
-    context.events.publish(Event::node_updated(&diff.node));
-    // Reports arrive in bursts, and one write covers a burst.
-    context.nodes.save_soon();
 }
 
 /// Record reachability, announcing only a real transition.
@@ -350,7 +277,7 @@ fn mark_available(context: &Arc<ServerContext>, node_id: u64, available: bool) {
 mod tests {
     use super::*;
     use crate::api::tests_support::test_context;
-    use crate::protocol::model::{AttributesData, MatterNodeData};
+    use crate::protocol::model::MatterNodeData;
     use crate::storage::StoredNode;
     use serde_json::json;
 
@@ -393,7 +320,7 @@ mod tests {
 
         let mut attributes = AttributesData::new();
         attributes.insert("1/6/0".into(), json!(true));
-        publish_changes(&context, 1, attributes.clone(), Coverage::Complete);
+        updates::reported(&context, 1, attributes.clone(), Coverage::Complete);
 
         let mut seen = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -405,7 +332,7 @@ mod tests {
         );
 
         // Polling again with the same values is silent.
-        publish_changes(&context, 1, attributes, Coverage::Complete);
+        updates::reported(&context, 1, attributes, Coverage::Complete);
         assert!(events.try_recv().is_err());
     }
 
@@ -425,7 +352,7 @@ mod tests {
         let mut attributes = AttributesData::new();
         attributes.insert("0/29/0".into(), json!([{ "0": 22, "1": 1 }]));
         attributes.insert("1/6/0".into(), json!(true));
-        publish_first_interview(&context, 7, attributes);
+        read_in_full(&context, 7, attributes);
 
         // One event, carrying the whole node: a client that received this node
         // with no attributes has no endpoints for per-attribute events to
@@ -482,14 +409,14 @@ mod tests {
         interviewed.insert("0/40/3".into(), json!("Shelly Plug S Gen3"));
         interviewed.insert("1/5/3".into(), json!(false));
         interviewed.insert("1/6/0".into(), json!(false));
-        publish_changes(&context, 1, interviewed, Coverage::Complete);
+        updates::reported(&context, 1, interviewed, Coverage::Complete);
 
         let events = context.events.subscribe();
 
         // What the device actually sent when its button was pressed.
         let mut report = AttributesData::new();
         report.insert("1/6/0".into(), json!(true));
-        publish_changes(&context, 1, report, Coverage::Partial);
+        updates::reported(&context, 1, report, Coverage::Partial);
 
         let node = context.nodes.get(1).unwrap();
         assert_eq!(
@@ -517,7 +444,7 @@ mod tests {
         let context = context_with_node();
         let events = context.events.subscribe();
         mark_available(&context, 99, true);
-        publish_changes(&context, 99, AttributesData::new(), Coverage::Complete);
+        updates::reported(&context, 99, AttributesData::new(), Coverage::Complete);
         assert!(events.try_recv().is_err());
     }
 

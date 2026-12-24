@@ -8,6 +8,7 @@
 //! - `migrate`  — reading a matterjs-server installation into that state
 //! - `storage`  — persistent state the protocol promises to survive a restart
 //! - `confirm`, `monitor`, `time_sync` — background work driven by the node store and events
+//! - `updates`  — the one path by which a node's values change and are announced
 //! - `ws`       — the listener, connection lifecycle, and HTTP endpoints
 
 pub mod api;
@@ -19,4 +20,5 @@ pub mod net;
 pub mod protocol;
 pub mod storage;
 pub mod time_sync;
+pub mod updates;
 pub mod ws;

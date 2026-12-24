@@ -20,11 +20,11 @@ pub mod webrtc;
 pub use thread_diagnostics::ThreadDiagnosticsCache;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use async_channel::{Receiver, Sender};
+use async_channel::{Receiver, RecvError, Sender, TryRecvError};
 
 use crate::matter::actor::{FabricInfo, MatterHandle};
 use crate::matter::dcl::DclClient;
@@ -109,7 +109,37 @@ fn is_test_vendor(vendor_id: u16) -> bool {
 /// stall the publisher: events are a live stream, and a connection that cannot
 /// keep up has already lost its place in it.
 pub struct EventBus {
-    subscribers: Mutex<Vec<Sender<Event>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
+}
+
+/// How many bytes of events a subscriber may leave unread. Not a number of
+/// events: one interview of a bridge publishes thousands of small ones.
+const MAX_BACKLOG: usize = 16 * 1024 * 1024;
+
+struct Subscriber {
+    events: Sender<Arc<Event>>,
+    backlog: Arc<AtomicUsize>,
+}
+
+/// What a subscriber reads. Closed once the bus has dropped it.
+pub struct EventReceiver {
+    events: Receiver<Arc<Event>>,
+    backlog: Arc<AtomicUsize>,
+}
+
+impl EventReceiver {
+    pub async fn recv(&self) -> Result<Arc<Event>, RecvError> {
+        self.events.recv().await.inspect(|event| self.read(event))
+    }
+
+    pub fn try_recv(&self) -> Result<Arc<Event>, TryRecvError> {
+        self.events.try_recv().inspect(|event| self.read(event))
+    }
+
+    fn read(&self, event: &Event) {
+        self.backlog
+            .fetch_sub(event.text().len(), Ordering::Relaxed);
+    }
 }
 
 impl EventBus {
@@ -119,15 +149,24 @@ impl EventBus {
         }
     }
 
-    pub fn subscribe(&self) -> Receiver<Event> {
-        let (sender, receiver) = async_channel::bounded(256);
-        self.subscribers.lock().unwrap().push(sender);
-        receiver
+    pub fn subscribe(&self) -> EventReceiver {
+        let (sender, events) = async_channel::unbounded();
+        let backlog = Arc::new(AtomicUsize::new(0));
+        self.subscribers.lock().unwrap().push(Subscriber {
+            events: sender,
+            backlog: backlog.clone(),
+        });
+        EventReceiver { events, backlog }
     }
 
     pub fn publish(&self, event: Event) {
+        let event = Arc::new(event);
+        let size = event.text().len();
         let mut subscribers = self.subscribers.lock().unwrap();
-        subscribers.retain(|sender| sender.try_send(event.clone()).is_ok());
+        subscribers.retain(|subscriber| {
+            let backlog = subscriber.backlog.fetch_add(size, Ordering::Relaxed);
+            backlog + size <= MAX_BACKLOG && subscriber.events.try_send(event.clone()).is_ok()
+        });
     }
 
     pub fn subscriber_count(&self) -> usize {
@@ -161,8 +200,8 @@ pub struct ServerContext {
     /// In memory only: a check-in says a device was awake a moment ago, which
     /// stops being true while this server is not running.
     check_ins: Mutex<BTreeMap<u64, SystemTime>>,
-    dcl: DclClient,
-    test_dcl: Option<DclClient>,
+    dcl: Arc<DclClient>,
+    test_dcl: Option<Arc<DclClient>>,
     console_loglevel: Mutex<String>,
     file_loglevel: Mutex<Option<String>>,
     /// The connection that owns `set_default_fabric_label`, if any.
@@ -184,7 +223,9 @@ impl ServerContext {
         runtime: RuntimeInfo,
         console_loglevel: String,
     ) -> Self {
-        let test_dcl = runtime.test_net_dcl.then(DclClient::test_net);
+        let test_dcl = runtime
+            .test_net_dcl
+            .then(|| Arc::new(DclClient::test_net()));
         Self {
             matter,
             nodes,
@@ -196,7 +237,7 @@ impl ServerContext {
             confirmations: crate::confirm::Queue::new(),
             thread_diagnostics: ThreadDiagnosticsCache::new(),
             check_ins: Mutex::new(BTreeMap::new()),
-            dcl: DclClient::main_net(),
+            dcl: Arc::new(DclClient::main_net()),
             test_dcl,
             console_loglevel: Mutex::new(console_loglevel),
             file_loglevel: Mutex::new(None),
@@ -233,17 +274,19 @@ impl ServerContext {
     /// Returns `Ok(None)` both when the device is current and when its vendor
     /// has nothing in a ledger this server consults — the caller cannot tell
     /// those apart, and neither can the reference.
-    ///
-    /// This performs blocking HTTP and must be called from a connection
-    /// thread, never from the Matter executor.
-    pub fn check_dcl(
+    pub async fn check_dcl(
         &self,
         vendor_id: u16,
         product_id: u16,
         current_version: u64,
     ) -> Result<Option<crate::protocol::model::MatterSoftwareVersion>, ApiError> {
         match self.ledger_for(vendor_id) {
-            Some(client) => client.check_update(vendor_id, product_id, current_version),
+            Some(client) => {
+                blocking::unblock(move || {
+                    client.check_update(vendor_id, product_id, current_version)
+                })
+                .await
+            }
             None => Ok(None),
         }
     }
@@ -251,10 +294,7 @@ impl ServerContext {
     /// The image a ledger publishes for one version of a product, if that
     /// version applies to a device on `current_version`. `None` for a test
     /// vendor with the test ledger off, as with `check_dcl`.
-    ///
-    /// This performs blocking HTTP and must be called from a connection
-    /// thread, never from the Matter executor.
-    pub fn published_image(
+    pub async fn published_image(
         &self,
         vendor_id: u16,
         product_id: u16,
@@ -263,7 +303,10 @@ impl ServerContext {
     ) -> Result<Option<crate::matter::dcl::PublishedImage>, ApiError> {
         match self.ledger_for(vendor_id) {
             Some(client) => {
-                client.published_image(vendor_id, product_id, software_version, current_version)
+                blocking::unblock(move || {
+                    client.published_image(vendor_id, product_id, software_version, current_version)
+                })
+                .await
             }
             None => Ok(None),
         }
@@ -273,11 +316,11 @@ impl ServerContext {
     /// when it is enabled, and the production one otherwise. A test device is
     /// not in the production ledger, so querying it would only produce a
     /// misleading "up to date".
-    fn ledger_for(&self, vendor_id: u16) -> Option<&DclClient> {
+    fn ledger_for(&self, vendor_id: u16) -> Option<Arc<DclClient>> {
         if is_test_vendor(vendor_id) {
-            return self.test_dcl.as_ref();
+            return self.test_dcl.clone();
         }
-        Some(&self.dcl)
+        Some(self.dcl.clone())
     }
 
     /// The name a ledger has for a vendor id, for the ids the reference's
@@ -286,14 +329,9 @@ impl ServerContext {
     /// A test vendor id is only looked up when the test ledger is enabled, as
     /// with `check_dcl`: the production ledger does not carry them, so asking
     /// it would spend a round-trip to learn nothing.
-    ///
-    /// This performs blocking HTTP and must be called from a connection
-    /// thread, never from the Matter executor.
-    pub fn vendor_name_from_dcl(&self, vendor_id: u16) -> Option<String> {
-        if is_test_vendor(vendor_id) {
-            return self.test_dcl.as_ref()?.vendor_name(vendor_id);
-        }
-        self.dcl.vendor_name(vendor_id)
+    pub async fn vendor_name_from_dcl(&self, vendor_id: u16) -> Option<String> {
+        let client = self.ledger_for(vendor_id)?;
+        blocking::unblock(move || client.vendor_name(vendor_id)).await
     }
 
     /// Record that a node checked in.

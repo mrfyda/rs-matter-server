@@ -490,7 +490,7 @@ mod tests {
         })
     }
 
-    fn drain(events: &async_channel::Receiver<Event>) -> Vec<Value> {
+    fn drain(events: &crate::api::EventReceiver) -> Vec<Value> {
         let mut out = Vec::new();
         while let Ok(event) = events.try_recv() {
             out.push(event.payload["data"].clone());

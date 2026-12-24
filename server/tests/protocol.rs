@@ -455,3 +455,110 @@ async fn a_malformed_upload_path_is_a_404() {
         response
     );
 }
+
+/// A server whose device takes `delay` to fail to answer.
+async fn server_with_slow_node(delay: Duration) -> TestServer {
+    let (matter, requests) = rs_matter_server::matter::actor::channel();
+    std::thread::spawn(move || {
+        while let Ok(request) = requests.recv_blocking() {
+            std::thread::sleep(delay);
+            drop(request);
+        }
+    });
+    test_start_with(|mut context| {
+        context.matter = matter;
+        context.nodes.upsert(seeded_node(1));
+        context
+    })
+    .await
+}
+
+fn frame(message_id: &str, command: &str, args: Value) -> ws_lib::Message {
+    let frame = json!({ "message_id": message_id, "command": command, "args": args });
+    ws_lib::Message::text(frame.to_string())
+}
+
+#[tokio::test]
+async fn a_slow_command_does_not_hold_up_the_connection() {
+    let server = server_with_slow_node(Duration::from_secs(2)).await;
+    let (mut socket, _) = connect(server.port()).await;
+    request(&mut socket, "1", "start_listening", json!({})).await;
+
+    let started = std::time::Instant::now();
+    let ping = json!({ "node_id": 1 });
+    socket.send(frame("slow", "ping_node", ping)).await.unwrap();
+    socket
+        .send(ws_lib::Message::Ping(vec![1].into()))
+        .await
+        .unwrap();
+    let pong = socket.next().await.unwrap().unwrap();
+    assert!(matches!(pong, ws_lib::Message::Pong(_)), "{pong:?}");
+
+    let info = request(&mut socket, "fast", "server_info", json!({})).await;
+    assert_eq!(info["message_id"], json!("fast"));
+
+    let event = rs_matter_server::protocol::events::Event::node_removed(9);
+    server.context.events.publish(event);
+    assert_eq!(next_json(&mut socket).await["event"], json!("node_removed"));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // The answer, and then the event for what it found.
+    assert_eq!(next_json(&mut socket).await["message_id"], json!("slow"));
+    assert_eq!(next_json(&mut socket).await["event"], json!("node_updated"));
+}
+
+/// Answered in order, so that a client may set credentials and use them
+/// without waiting in between.
+#[tokio::test]
+async fn commands_that_need_no_device_are_answered_in_order() {
+    let server = server_with_node().await;
+    let (mut socket, _) = connect(server.port()).await;
+    for id in 0..50 {
+        let sent = frame(&id.to_string(), "server_info", json!({}));
+        socket.feed(sent).await.unwrap();
+    }
+    socket.flush().await.unwrap();
+    for id in 0..50 {
+        let answer = next_json(&mut socket).await;
+        assert_eq!(answer["message_id"], json!(id.to_string()));
+    }
+}
+
+/// A bridge has thousands of attributes, and reports a change to each.
+#[tokio::test]
+async fn a_client_receives_every_event_of_a_large_interview() {
+    let server = server_with_node().await;
+    let (mut socket, _) = connect(server.port()).await;
+    request(&mut socket, "1", "start_listening", json!({})).await;
+
+    let node = server.context.nodes.get(1).unwrap();
+    let mut attributes = node.attributes.clone();
+    attributes.extend((0..5000).map(|id| (format!("1/6/{}", id + 1), json!(id))));
+    server
+        .context
+        .nodes
+        .apply_interview(1, node.attributes, "t".into());
+    rs_matter_server::updates::interviewed(&server.context, 1, attributes).unwrap();
+
+    for _ in 0..5000 {
+        let event = next_json(&mut socket).await;
+        assert_eq!(event["event"], json!("attribute_updated"));
+    }
+    assert_eq!(next_json(&mut socket).await["event"], json!("node_updated"));
+}
+
+/// The rest of a command, such as recording a device that has just joined,
+/// must happen even if whoever asked is gone.
+#[tokio::test]
+async fn a_command_is_finished_after_its_client_leaves() {
+    let server = server_with_slow_node(Duration::from_millis(500)).await;
+    let (mut socket, _) = connect(server.port()).await;
+    let ping = json!({ "node_id": 1 });
+    socket.send(frame("1", "ping_node", ping)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(socket);
+
+    assert!(server.context.nodes.get(1).unwrap().available);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!server.context.nodes.get(1).unwrap().available);
+}

@@ -7,44 +7,12 @@ use serde_json::{json, Value};
 use crate::matter::clusters;
 use crate::matter::tlv_json::{self, TlvNode};
 use crate::protocol::error::{ApiError, ApiResult};
-use crate::protocol::events::Event;
 use crate::protocol::message::Args;
 use crate::protocol::model::AttributesData;
 use crate::protocol::paths::{format_path, parse_path_arg, parse_write_path};
+use crate::updates;
 
 use super::{require_node, CallContext};
-
-/// Merge freshly read attributes into the cached node and announce what
-/// changed.
-///
-/// Every path that reaches a client as an `attribute_updated` event goes
-/// through here, so a value can never be announced without also being cached —
-/// which is what stops a client and the controller disagreeing about state.
-pub fn publish_attribute_changes(
-    context: CallContext<'_>,
-    node_id: u64,
-    attributes: &AttributesData,
-) -> bool {
-    let mut changed = false;
-    for (path, value) in attributes {
-        if context
-            .server
-            .nodes
-            .set_attribute(node_id, path, value.clone())
-            .is_some()
-        {
-            changed = true;
-            context
-                .server
-                .events
-                .publish(Event::attribute_updated(node_id, path, value.clone()));
-        }
-    }
-    if changed {
-        context.server.nodes.save_soon();
-    }
-    changed
-}
 
 pub async fn read_attribute(args: &Args, context: CallContext<'_>) -> ApiResult {
     let node_id = require_node(args, context)?;
@@ -64,7 +32,7 @@ pub async fn read_attribute(args: &Args, context: CallContext<'_>) -> ApiResult 
     // A read is also the freshest view of these attributes, so the cached node
     // is updated and any change is announced. Clients rely on that to stay in
     // sync without polling.
-    publish_attribute_changes(context, node_id, &attributes);
+    updates::accessed(context.server, node_id, attributes.clone());
 
     Ok(serde_json::to_value(attributes).unwrap_or(Value::Null))
 }
@@ -98,17 +66,11 @@ pub async fn write_attribute(args: &Args, context: CallContext<'_>) -> ApiResult
 
     if status == 0 {
         let path = format_path(endpoint, cluster, attribute);
-        if context
-            .server
-            .nodes
-            .set_attribute(node_id, &path, value.clone())
-            .is_some()
-        {
-            context
-                .server
-                .events
-                .publish(Event::attribute_updated(node_id, &path, value));
-        }
+        updates::accessed(
+            context.server,
+            node_id,
+            AttributesData::from([(path, value)]),
+        );
     }
 
     Ok(json!([{
@@ -318,11 +280,12 @@ mod tests {
     #[test]
     fn observed_attributes_are_cached_and_announced_exactly_once() {
         let context = context_with_node();
+        context.nodes.set_attribute(1, "1/6/0", json!(false));
         let events = context.events.subscribe();
 
         let mut attributes = AttributesData::new();
         attributes.insert("1/6/0".into(), json!(true));
-        assert!(publish_attribute_changes(call(&context), 1, &attributes));
+        assert!(updates::accessed(&context, 1, attributes.clone()));
 
         let event = events.try_recv().unwrap();
         assert_eq!(event.payload["data"], json!([1, "1/6/0", true]));
@@ -331,12 +294,12 @@ mod tests {
             context.nodes.get(1).unwrap().attributes["1/6/0"],
             json!(true)
         );
-        assert!(!publish_attribute_changes(call(&context), 1, &attributes));
+        assert!(!updates::accessed(&context, 1, attributes.clone()));
         assert!(events.try_recv().is_err());
 
         // A real change is announced again.
         attributes.insert("1/6/0".into(), json!(false));
-        assert!(publish_attribute_changes(call(&context), 1, &attributes));
+        assert!(updates::accessed(&context, 1, attributes.clone()));
         assert_eq!(
             events.try_recv().unwrap().payload["data"],
             json!([1, "1/6/0", false])

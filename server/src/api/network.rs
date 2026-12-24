@@ -26,7 +26,7 @@ use crate::protocol::model::{
 use crate::protocol::paths::parse_path;
 
 use super::thread_diagnostics::{ThreadNetwork, FIRST_BATCH_WAIT};
-use super::{CallContext, ServerContext};
+use super::{CallContext, EventReceiver, ServerContext};
 
 const THREAD_DIAGNOSTICS_CLUSTER: u32 = 53;
 const WIFI_DIAGNOSTICS_CLUSTER: u32 = 54;
@@ -294,7 +294,7 @@ pub async fn watch_topology(context: Arc<ServerContext>) {
 
 /// The loop itself, over a subscription the caller made — so a test can
 /// subscribe before it publishes anything and not race the watcher.
-async fn watch(context: Arc<ServerContext>, mut events: async_channel::Receiver<Event>) {
+async fn watch(context: Arc<ServerContext>, mut events: EventReceiver) {
     let mut published: Option<Value> = None;
 
     loop {
