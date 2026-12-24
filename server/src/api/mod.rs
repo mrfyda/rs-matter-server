@@ -53,6 +53,9 @@ pub const VERSION: &str = match option_env!("RS_MATTER_SERVER_VERSION") {
     _ => env!("CARGO_PKG_VERSION"),
 };
 
+/// The rs-matter version reported in `sdk_version`.
+const RS_MATTER_VERSION: &str = "0.4.1";
+
 /// Server capabilities and identity that do not change at runtime.
 #[derive(Clone, Debug)]
 pub struct RuntimeInfo {
@@ -81,7 +84,7 @@ pub struct RuntimeInfo {
 impl Default for RuntimeInfo {
     fn default() -> Self {
         Self {
-            sdk_version: format!("rs-matter-server/{VERSION} (rs-matter/0.3.0)"),
+            sdk_version: format!("rs-matter-server/{VERSION} (rs-matter/{RS_MATTER_VERSION})"),
             bluetooth_enabled: false,
             ble_proxy_enabled: false,
             ota_enabled: true,
@@ -510,6 +513,13 @@ pub fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reported_rs_matter_version_is_the_one_built_against() {
+        let lockfile = include_str!("../../Cargo.lock");
+        let entry = format!("name = \"rs-matter\"\nversion = \"{RS_MATTER_VERSION}\"\n");
+        assert!(lockfile.contains(&entry));
+    }
 
     #[test]
     fn the_registry_and_the_dispatcher_agree() {
