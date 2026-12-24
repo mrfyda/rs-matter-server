@@ -247,15 +247,15 @@ fn bind_v4() -> std::io::Result<Async<UdpSocket>> {
 }
 
 fn bind_v6() -> std::io::Result<Async<UdpSocket>> {
-    let socket = UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))?;
-    socket.set_nonblocking(true)?;
-    {
-        let socket = socket2::SockRef::from(&socket);
-        // IPv4 has its own socket; this one is not also a mapped-IPv4 one.
-        socket.set_only_v6(true)?;
-        socket.set_multicast_hops_v6(255)?;
-    }
-    Async::new(socket)
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    // IPv4 has its own socket; this one is not also a mapped-IPv4 one. Linux
+    // refuses to change this once the socket is bound.
+    socket.set_only_v6(true)?;
+    socket.set_multicast_hops_v6(255)?;
+    socket.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0).into())?;
+    Async::new(socket.into())
 }
 
 /// The service a commissioned node announces itself on.
@@ -739,6 +739,12 @@ mod tests {
                 "fe80::1".parse::<IpAddr>().unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn both_query_sockets_can_be_opened() {
+        bind_v4().unwrap();
+        bind_v6().unwrap();
     }
 
     #[test]
