@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_tungstenite::tungstenite::Message;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -18,6 +19,9 @@ use super::http::{self, Prefixed, RequestHead};
 /// ownership and appear in logs.
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// How long a client has to send its request head.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub fn next_connection_id() -> u64 {
     NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
 }
@@ -28,7 +32,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut stream = stream;
-    let (head, raw) = match http::read_head(&mut stream).await {
+    let timeout = async {
+        async_io::Timer::after(HEAD_TIMEOUT).await;
+        Err(std::io::ErrorKind::TimedOut.into())
+    };
+    let head = futures_lite::future::or(http::read_head(&mut stream), timeout).await;
+    let (head, raw) = match head {
         Ok(parsed) => parsed,
         Err(error) => {
             log::debug!("{}: could not read the request head: {}", peer, error);

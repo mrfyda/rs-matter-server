@@ -14,8 +14,10 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSo
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use async_channel::Sender;
 use async_io::Async;
 use futures_lite::future::block_on;
 
@@ -38,6 +40,13 @@ use crate::monitor::{self, MonitorConfig};
 use crate::protocol::events::Event;
 use crate::storage::{ConfigStore, NodeStore};
 
+/// How many connections are served at once. Each takes a thread and a
+/// descriptor.
+const MAX_CONNECTIONS: usize = 128;
+
+/// How long to leave the listener alone after it fails to accept.
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
 /// Everything the server needs to start.
 pub struct ServerConfig {
     pub listen: SocketAddr,
@@ -46,7 +55,9 @@ pub struct ServerConfig {
     pub monitor: MonitorConfig,
 }
 
-/// Start the server and run until the Matter transport stops or `stop` says to.
+/// Start the server and run until `stop` says to.
+///
+/// Anything else that ends it is an error, so that a supervisor restarts it.
 pub async fn run(
     config: ServerConfig,
     controller: MatterController,
@@ -106,30 +117,40 @@ pub async fn run(
         config.console_loglevel,
     ));
 
+    let (ended, background) = async_channel::bounded(1);
+
     // Attribute monitoring runs off the Matter thread: it holds only the actor
     // handle, so it queues work exactly as a connection does.
     {
         let context = context.clone();
-        thread::spawn(move || block_on(monitor::run(context, monitor_config)));
+        spawn_background("monitor", &ended, move || {
+            block_on(monitor::run(context, monitor_config))
+        })?;
     }
 
     {
         let context = context.clone();
-        thread::spawn(move || crate::confirm::run(context));
+        spawn_background("confirmations", &ended, move || {
+            crate::confirm::run(context)
+        })?;
     }
 
     // Time synchronization, when asked for, is driven by the event stream and
     // reaches devices through the actor handle, like the monitor.
     if context.runtime.time_sync_enabled {
         let context = context.clone();
-        thread::spawn(move || block_on(crate::time_sync::run(context)));
+        spawn_background("time-sync", &ended, move || {
+            block_on(crate::time_sync::run(context))
+        })?;
     }
 
     // The topology watcher only reads the node store and the event stream, so
     // it needs neither Matter nor a connection.
     {
         let context = context.clone();
-        thread::spawn(move || block_on(crate::api::network::watch_topology(context)));
+        spawn_background("topology", &ended, move || {
+            block_on(crate::api::network::watch_topology(context))
+        })?;
     }
 
     // Prepared before the actor context, which borrows the BTP state machine
@@ -183,8 +204,19 @@ pub async fn run(
     );
     let stopped = async {
         let _ = stop.recv().await;
+        Ok(())
     };
-    futures_lite::future::or(stopped, futures_lite::future::or(network, work)).await;
+    let failed = async {
+        match background.recv().await {
+            Ok(name) => Err(anyhow::anyhow!("the {} thread stopped", name)),
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let ended = async {
+        futures_lite::future::or(network, work).await;
+        Err(anyhow::anyhow!("the Matter stack stopped"))
+    };
+    let outcome = futures_lite::future::or(stopped, futures_lite::future::or(failed, ended)).await;
 
     // Tell every listening client before the socket goes away; a client that
     // sees this reconnects instead of waiting for a timeout.
@@ -194,6 +226,24 @@ pub async fn run(
     if let Err(error) = context.nodes.flush() {
         log::warn!("Could not persist node state at shutdown: {}", error);
     }
+    outcome
+}
+
+/// Run one of the loops that last as long as the server on its own thread, and
+/// say so if it ends. It would only end by panicking.
+fn spawn_background(
+    name: &'static str,
+    ended: &Sender<&'static str>,
+    work: impl FnOnce() + Send + 'static,
+) -> Result<()> {
+    let ended = ended.clone();
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let _ = ended.try_send(name);
+        })
+        .with_context(|| format!("starting the {} thread", name))?;
     Ok(())
 }
 
@@ -329,16 +379,26 @@ async fn accept_loop(
     shutdown: Arc<AtomicBool>,
     context: Arc<ServerContext>,
 ) {
+    // Cloned once per open connection.
+    let open = Arc::new(());
+
     while !shutdown.load(Ordering::SeqCst) {
-        let accept = async { listener.accept().await.map(|(stream, _)| stream) };
+        let accept = async { Some(listener.accept().await) };
         let tick = async {
-            async_io::Timer::after(std::time::Duration::from_millis(200)).await;
-            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "tick"))
+            async_io::Timer::after(Duration::from_millis(200)).await;
+            None
         };
 
         let stream = match futures_lite::future::or(accept, tick).await {
-            Ok(stream) => stream,
-            Err(_) => continue,
+            Some(Ok((stream, _))) => stream,
+            Some(Err(error)) => {
+                // Out of descriptors, Linux keeps the connection queued: another
+                // accept fails at once, and this loop would never yield to Matter.
+                log::warn!("Could not accept a connection: {}", error);
+                async_io::Timer::after(ACCEPT_RETRY).await;
+                continue;
+            }
+            None => continue,
         };
 
         let peer = stream
@@ -355,13 +415,29 @@ async fn accept_loop(
             }
         };
 
+        if Arc::strong_count(&open) > MAX_CONNECTIONS {
+            log::warn!(
+                "{}: refused, {} connections are open",
+                peer,
+                MAX_CONNECTIONS
+            );
+            continue;
+        }
+
         let context = context.clone();
-        thread::spawn(move || {
-            let Ok(stream) = Async::new(stream) else {
-                return;
-            };
-            block_on(connection::serve(stream, peer, context));
-        });
+        let open = open.clone();
+        let spawned = thread::Builder::new()
+            .name("connection".into())
+            .spawn(move || {
+                let _open = open;
+                let Ok(stream) = Async::new(stream) else {
+                    return;
+                };
+                block_on(connection::serve(stream, peer, context));
+            });
+        if let Err(error) = spawned {
+            log::warn!("Could not start a thread for a connection: {}", error);
+        }
     }
 }
 
@@ -432,11 +508,23 @@ pub async fn test_start_with(prepare: impl FnOnce(ServerContext) -> ServerContex
     };
 
     // Give the accept loop a moment to reach its first poll.
-    async_io::Timer::after(std::time::Duration::from_millis(50)).await;
+    async_io::Timer::after(Duration::from_millis(50)).await;
     TestServer {
         port,
         context,
         shutdown,
         join: Some(join),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_background_thread_that_panics_is_noticed() {
+        let (ended, background) = async_channel::bounded(1);
+        spawn_background("doomed", &ended, || panic!("expected by the test")).unwrap();
+        assert_eq!(background.recv_blocking(), Ok("doomed"));
     }
 }

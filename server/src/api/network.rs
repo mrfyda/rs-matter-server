@@ -294,18 +294,25 @@ pub async fn watch_topology(context: Arc<ServerContext>) {
 
 /// The loop itself, over a subscription the caller made — so a test can
 /// subscribe before it publishes anything and not race the watcher.
-async fn watch(context: Arc<ServerContext>, events: async_channel::Receiver<Event>) {
+async fn watch(context: Arc<ServerContext>, mut events: async_channel::Receiver<Event>) {
     let mut published: Option<Value> = None;
 
-    while let Ok(event) = events.recv().await {
-        if !matches!(event.name(), "node_added" | "node_updated" | "node_removed") {
-            continue;
+    loop {
+        match events.recv().await {
+            Ok(event) => {
+                if !matches!(event.name(), "node_added" | "node_updated" | "node_removed") {
+                    continue;
+                }
+                // A poll publishes a node event per changed attribute, and an
+                // interview publishes one per endpoint. Draining what is already
+                // queued collapses that burst into a single rebuild — nothing is
+                // lost, because the rebuild reads the store rather than the events.
+                while events.try_recv().is_ok() {}
+            }
+            // The bus drops a subscriber that falls behind, and what it missed
+            // may have been a node.
+            Err(_) => events = context.events.subscribe(),
         }
-        // A poll publishes a node event per changed attribute, and an
-        // interview publishes one per endpoint. Draining what is already
-        // queued collapses that burst into a single rebuild — nothing is lost,
-        // because the rebuild reads the store rather than the events.
-        while events.try_recv().is_ok() {}
 
         let topology = build_topology(&context.nodes.all());
         let shape = topology_shape(&topology);
@@ -839,6 +846,36 @@ mod tests {
             0
         };
         assert_eq!(block_on(futures_lite::future::or(driver, watcher)), 1);
+    }
+
+    #[test]
+    fn a_watcher_that_fell_behind_carries_on() {
+        let context = Arc::new(test_context());
+        let watched = context.events.subscribe();
+        while context.events.subscriber_count() > 0 {
+            context.events.publish(Event::node_removed(9));
+        }
+        let seen = context.events.subscribe();
+
+        let driver = async {
+            for id in [1, 2] {
+                let node = thread_node(id, &[id as u8; 8], 6);
+                context
+                    .nodes
+                    .upsert(crate::storage::StoredNode::new(node.clone()));
+                context.events.publish(Event::node_added(&node));
+                while seen.recv().await.unwrap().name() != "network_topology_updated" {}
+            }
+        };
+        let timeout = async {
+            async_io::Timer::after(std::time::Duration::from_secs(5)).await;
+            panic!("the graph was not published");
+        };
+        let watcher = watch(context.clone(), watched);
+        block_on(futures_lite::future::or(
+            driver,
+            futures_lite::future::or(watcher, timeout),
+        ));
     }
 
     #[test]
