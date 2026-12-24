@@ -349,3 +349,33 @@ fn a_change_is_reported_by_the_device_itself() {
         }
     });
 }
+
+/// A light back from a long power cut reports on the subscription it still
+/// remembers. The server gave that one up meanwhile, but the light is there, so
+/// a new subscription is due now and not at the next retry.
+#[test]
+fn a_report_on_a_subscription_given_up_brings_a_new_one() {
+    let light = light();
+    let (context, server) = server(light);
+    block_on(async {
+        let mut client = Client::commission(server, light).await;
+        let node_id = client.node_id;
+        let watched = context.clone();
+        thread::spawn(move || block_on(monitor::run(watched, MonitorConfig::default())));
+        while !context.subscriptions.is_live(node_id) {
+            Timer::after(Duration::from_millis(20)).await;
+        }
+
+        context.subscriptions.forget(node_id);
+        client.turn(1, true).await;
+        client.answers(1).await;
+        // Well before the 30 seconds after which the monitor would try anyway.
+        for _ in 0..50 {
+            if context.subscriptions.is_live(node_id) {
+                return;
+            }
+            Timer::after(Duration::from_millis(100)).await;
+        }
+        panic!("the light was not subscribed to again");
+    });
+}

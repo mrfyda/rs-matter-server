@@ -188,6 +188,35 @@ mod tests {
     use crate::storage::StoredNode;
     use futures_lite::future::block_on;
 
+    /// A lamp switched off at the wall: the command is the first to notice, and
+    /// the monitor need not wait for the subscription to run out.
+    #[test]
+    fn a_command_nobody_answers_has_the_node_looked_at() {
+        use futures_lite::future::{or, zip};
+        let looked_at = |error: ApiError| {
+            let (matter, requests) = crate::matter::actor::channel();
+            let mut context = context_with_node();
+            context.matter = matter;
+            let minute = std::time::Duration::from_secs(60);
+            context.subscriptions.established(1, 7, minute);
+            let args = json!({"node_id": 1, "endpoint_id": 1, "cluster_id": 6,
+                "command_name": "On", "payload": {}});
+            let args = Args::new(args);
+            let device = async { requests.recv().await.unwrap().answer(Err(error)) };
+            let (answer, ()) = block_on(zip(device_command(&args, call(&context)), device));
+            assert!(answer.is_err());
+            let woken = block_on(or(async { Some(context.next_awake().await) }, async {
+                async_io::Timer::after(std::time::Duration::from_millis(20)).await;
+                None
+            }));
+            assert_eq!(context.subscriptions.is_live(1), woken.is_none());
+            woken
+        };
+        assert_eq!(looked_at(ApiError::node_not_resolving(1)), Some(1));
+        // It answered, so it is there.
+        assert_eq!(looked_at(ApiError::sdk("the device refused")), None);
+    }
+
     fn context_with_node() -> crate::state::ServerContext {
         let context = test_context();
         context.nodes.upsert(StoredNode::new(MatterNodeData::new(

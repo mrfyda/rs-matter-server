@@ -436,6 +436,102 @@ mod tests {
         block_on(or(driver, monitor));
     }
 
+    /// A node that was removed may still report, and is none of our business.
+    #[test]
+    fn a_node_that_is_not_known_is_not_visited() {
+        let (context, requests) = monitored(0);
+        context.note_check_in(1, std::time::SystemTime::now());
+        let wait = async {
+            async_io::Timer::after(Duration::from_millis(50)).await;
+        };
+        block_on(or(wait, run(context.clone(), quick())));
+        assert!(requests.is_empty());
+    }
+
+    /// What a mains-powered Thread bulb reports: a router, with neither ICD
+    /// Management nor a Power Source cluster.
+    fn bulb(role: u8) -> AttributesData {
+        AttributesData::from([
+            (
+                "0/29/1".into(),
+                json!([29, 31, 40, 48, 49, 51, 53, 60, 62, 63]),
+            ),
+            ("0/53/1".into(), json!(role)),
+            ("1/6/0".into(), json!(true)),
+        ])
+    }
+
+    fn ceiling(request: &actor::Request) -> u16 {
+        match request.op() {
+            actor::MatterOp::Subscribe {
+                max_interval_secs, ..
+            } => *max_interval_secs,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The ceiling the monitor asks of a node with these attributes.
+    fn asked(node_id: u64, attributes: AttributesData) -> u16 {
+        let (context, requests) = monitored(0);
+        let mut node = MatterNodeData::new(node_id, "2026-01-01T00:00:00.000Z".into());
+        node.attributes = attributes;
+        context.nodes.upsert(StoredNode::new(node));
+        let driver = async { ceiling(&next_subscribed(&requests).await.1) };
+        block_on(or(driver, async {
+            run(context.clone(), quick()).await;
+            unreachable!()
+        }))
+    }
+
+    #[test]
+    fn a_node_that_is_always_on_must_report_every_minute() {
+        for role in [3, 4, 5, 6] {
+            assert!((60..=70).contains(&asked(1, bulb(role))), "role {role}");
+        }
+        // No Thread at all: Wi-Fi or Ethernet.
+        let wifi = AttributesData::from([("1/6/0".into(), json!(true))]);
+        assert!((60..=70).contains(&asked(1, wifi)));
+        // Nodes commissioned one after the other do not all report together.
+        let asked: BTreeSet<u16> = (1..=11).map(|id| asked(id, bulb(5))).collect();
+        assert_eq!(asked, (60..=70).collect());
+    }
+
+    #[test]
+    fn a_sleepy_node_is_not_woken_every_minute() {
+        assert_eq!(asked(1, bulb(2)), 300);
+        let mut icd = bulb(5);
+        icd.insert("0/70/0".into(), json!(3600));
+        assert_eq!(asked(1, icd), 300);
+    }
+
+    /// Nothing is known of a node before its first interview. It is asked for
+    /// the short interval, and asked again at once if it proves to be sleepy.
+    #[test]
+    fn a_node_that_proves_to_be_sleepy_is_asked_again() {
+        let first_answer = |role| {
+            let (context, requests) = monitored(1);
+            let driver = async {
+                let (_, request) = next_subscribed(&requests).await;
+                assert!((60..=70).contains(&ceiling(&request)));
+                request.answer(Ok(actor::MatterOutcome::Subscribed(
+                    crate::matter::interaction::Subscription {
+                        subscription_id: 1,
+                        max_interval_secs: 60,
+                        attributes: bulb(role),
+                    },
+                )));
+                async_io::Timer::after(Duration::from_millis(100)).await;
+                requests.try_recv().ok().map(|request| ceiling(&request))
+            };
+            block_on(or(driver, async {
+                run(context.clone(), quick()).await;
+                unreachable!()
+            }))
+        };
+        assert_eq!(first_answer(2), Some(300));
+        assert_eq!(first_answer(5), None);
+    }
+
     /// Whether a failure means "could not reach it" — which must not be
     /// followed by a read that would pay the same cost again — or "reached it
     /// and it said no", which polling can still work around.

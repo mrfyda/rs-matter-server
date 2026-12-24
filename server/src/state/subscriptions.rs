@@ -185,6 +185,31 @@ mod tests {
         assert!(registry.forget_silent().is_empty());
     }
 
+    /// One lost report is retransmitted within seconds; waiting a whole second
+    /// interval only keeps an unplugged lamp looking available for longer.
+    #[test]
+    fn a_silent_node_is_given_up_soon_after_its_report_was_due() {
+        let live_after = |silence: u64, max_interval: u64| {
+            let registry = Registry::new();
+            registry.entries.lock().unwrap().insert(
+                1,
+                Entry {
+                    subscription_id: 7,
+                    max_interval: Duration::from_secs(max_interval),
+                    last_report: Instant::now() - Duration::from_secs(silence),
+                },
+            );
+            let live = registry.is_live(1);
+            assert_eq!(registry.forget_silent().is_empty(), live);
+            live
+        };
+        assert!(live_after(95, 60));
+        assert!(!live_after(101, 60));
+        // Long intervals belong to sleepy nodes, which retransmit slowly.
+        assert!(live_after(595, 300));
+        assert!(!live_after(601, 300));
+    }
+
     #[test]
     fn a_node_with_no_subscription_is_not_live() {
         let registry = Registry::new();
