@@ -66,6 +66,7 @@ use rs_matter::utils::storage::pooled::PooledBuffers;
 use rs_matter::Matter;
 use rs_matter::{clusters, devices};
 
+use crate::matter::boxed;
 use crate::state::ServerContext;
 use crate::storage::blobs::PrivateBlobStore;
 
@@ -168,7 +169,7 @@ pub async fn run<'a, C: Crypto + Clone>(
     storage_path: PathBuf,
     context: Arc<ServerContext>,
 ) {
-    let buffers: MatterBuffers<BUFFER_POOL> = MatterBuffers::new();
+    let buffers = boxed(MatterBuffers::<BUFFER_POOL, BUFFER_POOL>::init());
     let state: InteractionModelState<SUBSCRIPTIONS, EVENTS_BUFFER> = InteractionModelState::new();
     let kv = matter.kv(PrivateBlobStore::new(storage_path));
 
@@ -215,7 +216,7 @@ pub async fn run<'a, C: Crypto + Clone>(
     let data_model = InteractionModel::new_with_reports(
         matter,
         crypto.clone(),
-        &buffers,
+        &*buffers,
         (CONTROLLER_NODE, handlers),
         &kv,
         &reports,
@@ -228,7 +229,7 @@ pub async fn run<'a, C: Crypto + Clone>(
     // The image bytes go out over BDX, a third protocol on the same responder:
     // the device opens a BDX exchange once the cluster has told it where to
     // look.
-    let download_buffers: PooledBuffers<BdxBuffer, CONCURRENT_DOWNLOADS> = PooledBuffers::new();
+    let download_buffers = boxed(PooledBuffers::<BdxBuffer, CONCURRENT_DOWNLOADS>::init());
     let handler = ChainedExchangeHandler::new(
         PROTO_ID_INTERACTION_MODEL,
         &data_model,
@@ -236,7 +237,7 @@ pub async fn run<'a, C: Crypto + Clone>(
     )
     .chain(
         PROTO_ID_BDX,
-        Bdx::new(OtaBdxHandler::new(&download_buffers, &images)),
+        Bdx::new(OtaBdxHandler::new(&*download_buffers, &images)),
     );
 
     let responder = Responder::new("controller", handler, matter, 0);

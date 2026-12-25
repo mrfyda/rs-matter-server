@@ -116,6 +116,7 @@ pub enum TlvNode {
     Bool(bool),
     U64(u64),
     I64(i64),
+    F32(f32),
     F64(f64),
     Utf8(String),
     Bytes(Vec<u8>),
@@ -130,6 +131,7 @@ impl TlvNode {
             Self::Bool(value) => w.bool(tag, *value),
             Self::U64(value) => w.u64(tag, *value),
             Self::I64(value) => w.i64(tag, *value),
+            Self::F32(value) => w.f32(tag, *value),
             Self::F64(value) => w.f64(tag, *value),
             Self::Utf8(value) => w.utf8(tag, value),
             Self::Bytes(value) => w.str(tag, value),
@@ -161,16 +163,21 @@ pub fn from_json(value: &Value, kind: &FieldKind) -> Result<TlvNode, ApiError> {
         Value::Null => TlvNode::Null,
         Value::Bool(value) => TlvNode::Bool(*value),
         Value::Number(number) => {
+            let float = number.as_f64().unwrap_or_default();
             if matches!(kind, FieldKind::Signed) {
                 TlvNode::I64(number.as_i64().ok_or_else(|| {
                     ApiError::invalid_args("Expected an integer value for a signed field")
                 })?)
+            } else if matches!(kind, FieldKind::Single) {
+                TlvNode::F32(float as f32)
+            } else if matches!(kind, FieldKind::Double) {
+                TlvNode::F64(float)
             } else if let Some(value) = number.as_u64() {
                 TlvNode::U64(value)
             } else if let Some(value) = number.as_i64() {
                 TlvNode::I64(value)
             } else {
-                TlvNode::F64(number.as_f64().unwrap_or_default())
+                TlvNode::F64(float)
             }
         }
         Value::String(text) => {
@@ -222,6 +229,7 @@ fn struct_from_json(
     for (key, member) in members {
         let tag = match schema.tag(key) {
             Some(tag) => tag,
+            None if member.is_null() && key.parse::<u32>().is_err() => continue,
             None => key.parse::<u32>().map_err(|_| {
                 ApiError::invalid_args(format!(
                     "Unknown field '{}' for struct '{}'",
@@ -245,6 +253,8 @@ fn struct_from_json(
 ///
 /// Unknown field names are rejected rather than dropped: silently sending a
 /// command without the parameter the caller asked for is worse than an error.
+/// A null asks for nothing: clients send one for every field without a value,
+/// those of a newer Matter model included.
 pub fn command_payload_from_json(
     command: &CommandMeta,
     payload: &Value,
@@ -259,6 +269,7 @@ pub fn command_payload_from_json(
     for (name, value) in members {
         let tag = match command.request_tag(name) {
             Some(tag) => tag,
+            None if value.is_null() && name.parse::<u32>().is_err() => continue,
             // Numeric keys address a field directly, which is how a client
             // reaches a command this build has no metadata for.
             None => name.parse::<u32>().map_err(|_| {
@@ -473,6 +484,30 @@ mod tests {
         );
     }
 
+    /// A client with a newer Matter model sends null for its new fields too.
+    #[test]
+    fn a_null_for_an_unknown_field_is_left_out() {
+        let door_lock = crate::matter::clusters::cluster(257).unwrap();
+        let command = door_lock.command("setCredential").unwrap();
+        let encoded = |new_field: Value| {
+            let credential = json!({ "credentialIndex": 2, "newField": new_field });
+            let nested = command_payload_from_json(command, &json!({ "credential": credential }));
+            let payload = json!({ "userIndex": 3, "newField": new_field });
+            (nested, command_payload_from_json(command, &payload))
+        };
+
+        let (nested, top) = encoded(Value::Null);
+        let credential = TlvNode::Struct(vec![(1, TlvNode::U64(2))]);
+        assert_eq!(nested.unwrap(), TlvNode::Struct(vec![(1, credential)]));
+        assert_eq!(top.unwrap(), TlvNode::Struct(vec![(3, TlvNode::U64(3))]));
+
+        let (nested, top) = encoded(json!(false));
+        for error in [nested.unwrap_err(), top.unwrap_err()] {
+            assert_eq!(error.code.as_i64(), 8);
+            assert!(error.details.contains("Unknown field 'newField'"));
+        }
+    }
+
     #[test]
     fn a_list_of_structs_resolves_every_element() {
         let content_control = crate::matter::clusters::cluster(1295).unwrap();
@@ -626,6 +661,84 @@ mod tests {
     fn signed_attributes_refuse_non_integer_values() {
         let error = attribute_value_from_json(513, 18, &json!(21.5)).unwrap_err();
         assert!(error.details.contains("integer"));
+    }
+
+    /// A strict device refuses a double for a single, and an integer for either.
+    #[test]
+    fn floats_keep_the_width_of_their_field_even_for_a_whole_number() {
+        let wire = |node: &TlvNode| {
+            let mut buf = [0u8; 16];
+            let len = encode(node, &mut buf);
+            buf[..len].to_vec()
+        };
+        // UnitTesting's FloatSingle and FloatDouble.
+        for value in [json!(2), json!(-1.5)] {
+            let float = value.as_f64().unwrap();
+            let single = attribute_value_from_json(0xFFF1_FC05, 23, &value).unwrap();
+            let double = attribute_value_from_json(0xFFF1_FC05, 24, &value).unwrap();
+            assert_eq!(wire(&single)[1..], (float as f32).to_le_bytes());
+            assert_eq!(wire(&double)[1..], float.to_le_bytes());
+        }
+
+        // The size of a ContentLauncher background is in standard doubles.
+        let launcher = crate::matter::clusters::cluster(1290).unwrap();
+        let background = json!({ "size": { "width": 2, "height": 1.5, "metric": 0 } });
+        let payload = json!({ "brandingInformation": { "background": background } });
+        let holding = |tag, node| TlvNode::Struct(vec![(tag, node)]);
+        let size = TlvNode::Struct(vec![
+            (0, TlvNode::F64(2.0)),
+            (1, TlvNode::F64(1.5)),
+            (2, TlvNode::U64(0)),
+        ]);
+        assert_eq!(
+            command_payload_from_json(launcher.command("launchUrl").unwrap(), &payload).unwrap(),
+            holding(2, holding(1, holding(2, size)))
+        );
+    }
+
+    /// rs-matter does not define these; the reference's own definitions do.
+    #[test]
+    fn vendor_clusters_encode_by_name_and_kind() {
+        const HEIMAN: u32 = 0x120B_FC01;
+        const AQARA_SENSING: u32 = 0x115F_FC0A;
+        const HEIMAN_CLIMATE: u32 = 0x120B_FE90;
+        const EVE: u32 = 0x130A_FC01;
+        let command = |cluster, name: &str, payload| {
+            let cluster = crate::matter::clusters::cluster(cluster).unwrap();
+            command_payload_from_json(cluster.command(name).unwrap(), &payload).unwrap()
+        };
+        assert_eq!(
+            command(HEIMAN, "MutingSensor", json!({ "mutingTime": 60 })),
+            TlvNode::Struct(vec![(0, TlvNode::U64(60))])
+        );
+        let zone = TlvNode::Struct(vec![(2, TlvNode::Bytes(vec![0xDE, 0xAD]))]);
+        assert_eq!(
+            command(
+                AQARA_SENSING,
+                "AppendZone",
+                json!({ "zone": { "zoneBitmask": "3q0=" } })
+            ),
+            TlvNode::Struct(vec![(0, zone)])
+        );
+
+        let written = |cluster, attribute, value| {
+            attribute_value_from_json(cluster, attribute, &value).unwrap()
+        };
+        assert_eq!(written(HEIMAN_CLIMATE, 0, json!(150)), TlvNode::I64(150));
+        let set_config = written(EVE, 0x130A_0001, json!("3q0="));
+        assert_eq!(set_config, TlvNode::Bytes(vec![0xDE, 0xAD]));
+
+        // Apple's presets in the standard Thermostat, whose own attributes stay.
+        let preset = json!([{ "presetHandle": "3q0=", "systemMode": 4, "enabled": true }]);
+        assert_eq!(
+            written(513, 0x1349_0010, preset),
+            TlvNode::Array(vec![TlvNode::Struct(vec![
+                (0, TlvNode::Bytes(vec![0xDE, 0xAD])),
+                (1, TlvNode::U64(4)),
+                (2, TlvNode::Bool(true)),
+            ])])
+        );
+        assert_eq!(written(513, 18, json!(2100)), TlvNode::I64(2100));
     }
 
     #[test]

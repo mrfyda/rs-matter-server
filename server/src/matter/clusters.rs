@@ -3,9 +3,10 @@
 //! `device_command` addresses commands and their payload fields by *name*, so
 //! the server needs the same cluster metadata the reference gets from
 //! matter.js. The table is lifted from rs-matter's own generated cluster code
-//! (see `clusters.json`) and the names are converted with the reference's wire
-//! naming rule, so `command_name: "moveToLevelWithOnOff"` and a payload of
-//! `{"level": 128}` resolve to the same ids on both servers.
+//! (see `clusters.json`), what vendors add to that from the reference's own
+//! definitions (see `vendor_clusters.json`), and the names are converted with
+//! the reference's wire naming rule, so `command_name: "moveToLevelWithOnOff"`
+//! and a payload of `{"level": 128}` resolve to the same ids on both servers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -16,8 +17,10 @@ use super::wire_naming::wire_field_name;
 
 /// Generated from rs-matter's cluster definitions; see the module docs.
 const REGISTRY_JSON: &str = include_str!("clusters.json");
+/// The same for what vendors add, from the reference's definitions.
+const VENDOR_JSON: &str = include_str!("vendor_clusters.json");
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RawCluster {
     #[serde(default)]
     commands: BTreeMap<String, RawCommand>,
@@ -31,11 +34,15 @@ struct RawCluster {
     /// Event id (as a string key) -> kind, for the events that have fields.
     #[serde(default)]
     event_types: BTreeMap<String, String>,
+    #[serde(default)]
+    timed_attributes: BTreeSet<u32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawCommand {
     id: u32,
+    #[serde(default)]
+    timed: bool,
     #[serde(default)]
     req: BTreeMap<String, u32>,
     #[serde(default)]
@@ -48,6 +55,8 @@ struct RawCommand {
     resp_types: BTreeMap<String, String>,
     #[serde(default)]
     omit_null: BTreeSet<u32>,
+    #[serde(default)]
+    large: bool,
 }
 
 /// A struct a payload field can hold, named by the cluster that defines it.
@@ -65,6 +74,7 @@ pub struct ClusterMeta {
     commands: Vec<CommandMeta>,
     attr_kinds: BTreeMap<u32, FieldKind>,
     event_kinds: BTreeMap<u32, FieldKind>,
+    timed_attributes: BTreeSet<u32>,
 }
 
 /// What a payload field holds. TLV is self-describing except for names, so
@@ -81,7 +91,10 @@ pub enum FieldKind {
     /// A signed integer. TLV element types carry signedness, and strict devices
     /// refuse an unsigned element for a signed field.
     Signed,
-    Float,
+    /// A 32-bit float. A strict device refuses one of the other width.
+    Single,
+    /// A 64-bit float.
+    Double,
     Bool,
     /// A list, carrying what its elements are.
     List(Box<FieldKind>),
@@ -117,7 +130,8 @@ impl FieldKind {
             "string" => Self::String,
             "int" => Self::Int,
             "sint" => Self::Signed,
-            "float" => Self::Float,
+            "single" => Self::Single,
+            "double" => Self::Double,
             "bool" => Self::Bool,
             _ => Self::Other,
         }
@@ -233,6 +247,8 @@ impl Resolver {
 #[derive(Debug)]
 pub struct CommandMeta {
     pub id: u32,
+    /// Whether a device refuses the command unless it is a timed request.
+    pub timed: bool,
     /// Wire name, e.g. `moveToLevelWithOnOff`.
     pub name: String,
     /// Payload field wire name -> TLV context tag.
@@ -242,6 +258,9 @@ pub struct CommandMeta {
     /// TLV context tag -> payload field kind.
     request_kinds: BTreeMap<u32, FieldKind>,
     omit_null: BTreeSet<u32>,
+    /// Whether it may be sent over TCP only. A device refuses it over UDP,
+    /// however small it is.
+    pub large: bool,
 }
 
 impl ClusterMeta {
@@ -264,6 +283,11 @@ impl ClusterMeta {
     /// The kind of value a write to an attribute carries, if it is writable.
     pub fn attribute_kind(&self, id: u32) -> Option<&FieldKind> {
         self.attr_kinds.get(&id)
+    }
+
+    /// Whether a device refuses a write to an attribute unless it is timed.
+    pub fn writes_timed(&self, id: u32) -> bool {
+        self.timed_attributes.contains(&id)
     }
 
     /// The struct an event carries, or `Other` if it has no fields.
@@ -305,8 +329,18 @@ fn normalize(name: &str) -> String {
 fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
     static REGISTRY: OnceLock<BTreeMap<u32, ClusterMeta>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        let raw: BTreeMap<String, RawCluster> =
-            serde_json::from_str(REGISTRY_JSON).expect("bundled cluster registry is valid JSON");
+        let parse = |json| -> BTreeMap<String, RawCluster> {
+            serde_json::from_str(json).expect("bundled cluster registry is valid JSON")
+        };
+        let mut raw = parse(REGISTRY_JSON);
+        for (id, vendor) in parse(VENDOR_JSON) {
+            let cluster = raw.entry(id).or_default();
+            cluster.commands.extend(vendor.commands);
+            cluster.structs.extend(vendor.structs);
+            cluster.attr_types.extend(vendor.attr_types);
+            cluster.event_types.extend(vendor.event_types);
+            cluster.timed_attributes.extend(vendor.timed_attributes);
+        }
         raw.into_iter()
             .filter_map(|(cluster_id, cluster)| {
                 let cluster_id = cluster_id.parse::<u32>().ok()?;
@@ -320,6 +354,7 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                     .into_iter()
                     .map(|(name, command)| CommandMeta {
                         id: command.id,
+                        timed: command.timed,
                         name: wire_field_name(&name),
                         request_fields: command
                             .req
@@ -342,6 +377,7 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                         },
                         request_kinds: resolver.kinds(&command.types, &definitions),
                         omit_null: command.omit_null,
+                        large: command.large,
                     })
                     .collect();
                 Some((
@@ -350,6 +386,7 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                         commands,
                         attr_kinds: resolver.kinds(&cluster.attr_types, &definitions),
                         event_kinds: resolver.kinds(&cluster.event_types, &definitions),
+                        timed_attributes: cluster.timed_attributes,
                     },
                 ))
             })
@@ -389,6 +426,12 @@ mod tests {
         assert_eq!(command.request_tag("transitionTime"), Some(1));
         assert_eq!(command.request_tag("optionsMask"), Some(2));
         assert_eq!(command.request_tag("nonexistent"), None);
+    }
+
+    #[test]
+    fn camera_signalling_is_marked_large() {
+        assert!(cluster(1363).unwrap().commands.iter().all(|c| c.large));
+        assert!(!cluster(6).unwrap().command("on").unwrap().large);
     }
 
     #[test]
@@ -434,6 +477,13 @@ mod tests {
             panic!("got {:?}", changed.kind(4));
         };
         assert_eq!(entry.field(1), Some("privilege"));
+
+        // Aqara's VisitCountDelta, which rs-matter does not define.
+        let aqara = cluster(0x115F_FC0B).unwrap();
+        let FieldKind::Struct(visits) = aqara.event_kind(1) else {
+            panic!("got {:?}", aqara.event_kind(1));
+        };
+        assert_eq!(visits.field(0), Some("countDelta"));
 
         // PumpConfigurationAndControl's AirDetection says nothing more.
         assert_eq!(*cluster(512).unwrap().event_kind(15), FieldKind::Other);

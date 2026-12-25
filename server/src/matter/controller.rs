@@ -23,6 +23,8 @@ use crate::migrate::{self, ImportedFabric};
 use crate::storage::blobs::PrivateBlobStore;
 use crate::storage::private::write_private;
 
+use super::boxed;
+
 /// Fabric configuration for the controller.
 #[derive(Clone, Debug)]
 pub struct FabricConfig {
@@ -97,7 +99,7 @@ pub enum FabricOrigin {
 /// key, but the key that signs NOCs for devices is application-owned. Keep a
 /// copy in a separate file so a restarted server can go on commissioning.
 pub struct MatterController {
-    pub matter: Matter<'static>,
+    pub matter: Box<Matter<'static>>,
     pub issuer_private_key: CanonPkcSecretKey,
     pub storage_path: PathBuf,
     pub origin: FabricOrigin,
@@ -122,7 +124,12 @@ pub fn init_controller_with_import(
     // The device details describe a device this node is not. Nothing reads them:
     // a controller hosts no Basic Information cluster and never advertises
     // itself as commissionable.
-    let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, config.port);
+    let matter = boxed(Matter::init(
+        &TEST_DEV_DET,
+        TEST_DEV_COMM,
+        &TEST_DEV_ATT,
+        config.port,
+    ));
 
     let storage_path = Path::new(storage_path);
     fs::create_dir_all(storage_path)
@@ -191,7 +198,7 @@ pub fn awaits_import(storage_path: &Path) -> bool {
 }
 
 /// Compatibility helper for callers that only need the Matter state.
-pub fn init_matter(storage_path: &str, config: &FabricConfig) -> Result<Matter<'static>> {
+pub fn init_matter(storage_path: &str, config: &FabricConfig) -> Result<Box<Matter<'static>>> {
     Ok(init_controller(storage_path, config)?.matter)
 }
 

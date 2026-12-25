@@ -85,11 +85,15 @@ test-support = []
 # system Bonjour daemon (`astro-dnssd`); everywhere else — including the Pi 5
 # container — the built-in responder is used, and pulling in `astro-dnssd`
 # there would mean linking against Avahi's compatibility library for no reason.
+#
+# `large-buffers-32768` is what the session description of a camera needs.
+# rs-matter clears a buffer of that size for every packet, so a larger one costs
+# processor time on all of them.
 [target.'cfg(target_os = "macos")'.dependencies]
-rs-matter = { version = "0.5.1", features = ["std", "async-io", "astro-dnssd", "max-sessions-32", "max-fabrics-8"] }
+rs-matter = { version = "0.5.1", features = ["std", "async-io", "astro-dnssd", "max-sessions-32", "max-fabrics-8", "large-buffers-32768"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-rs-matter = { version = "0.5.1", features = ["std", "async-io", "max-sessions-32", "max-fabrics-8"] }
+rs-matter = { version = "0.5.1", features = ["std", "async-io", "max-sessions-32", "max-fabrics-8", "large-buffers-32768"] }
 
 [dev-dependencies]
 rs-matter-server = { path = ".", features = ["test-support"] }

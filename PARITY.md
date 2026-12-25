@@ -45,8 +45,8 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `open_commissioning_window` | ✅ | Enhanced window: a fresh passcode, a SPAKE2+ verifier computed here (validated against the Matter test vector), and manual + QR codes in the response. |
 | `discover` / `discover_commissionable_nodes` | ✅ | Browses `_matterc._udp` directly and reports the full TXT record: discriminator, vendor, product, device type and name, pairing hint and instruction, MRP intervals, TCP support, addresses. Filters are applied to the results. |
 | `read_attribute` | ✅ | Single path, lists, and wildcards. Values decode tag-based with base64 octet strings, matching the reference. Timestamps are passed on as the device counts them, from 2000-01-01, and Home Assistant converts them itself. |
-| `write_attribute` | ✅ | Returns `[{ Path: { EndpointId, ClusterId, AttributeId }, Status }]` — the capitalised shape the reference sends here (unlike ACL/binding writes), verified against a device. Both the plain and the timed (`timed_request_timeout_ms`) forms round-trip. Values encode by the attribute's declared type, inside lists and structs too: signed integers as signed TLV, which strict devices insist on, and octet strings from base64. |
-| `device_command` | ✅ | `command_name` and named payload fields resolve through cluster metadata generated from rs-matter's own definitions (153 clusters, 411 commands, 109 structs). Fields inside a nested struct — and inside a list of structs — resolve by name too. Signed integer fields encode as signed TLV. A null for a field that may be left out but not be null is left out, as clients send one for every field they have no value for. Responses decode name-based via each command's declared response struct, so a shared response (`NOCResponse`) is still named correctly, and so are the structs inside it. |
+| `write_attribute` | ✅ | Returns `[{ Path: { EndpointId, ClusterId, AttributeId }, Status }]` — the capitalised shape the reference sends here (unlike ACL/binding writes), verified against a device. Both the plain and the timed (`timed_request_timeout_ms`) forms round-trip. Values encode by the attribute's declared type, inside lists and structs too: signed integers as signed TLV and floats in the width of the type, which strict devices insist on, and octet strings from base64. A write that must be timed is, like a command. The types of vendor attributes are the reference's. |
+| `device_command` | ✅ | `command_name` and named payload fields resolve through cluster metadata generated from rs-matter's own definitions (153 clusters, 411 commands) and, for vendor clusters, from the reference's. Fields inside a nested struct — and inside a list of structs — resolve by name too. Signed integers and floats encode as they do in a write. A null for a field that may be left out but not be null is left out, as clients send one for every field they have no value for, and so is a null for a field this server does not know. A command that must be timed is sent as a timed request even if the client gives no timeout, with the 10 seconds the reference uses. Responses decode name-based via each command's declared response struct, so a shared response (`NOCResponse`) is still named correctly, and so are the structs inside it. |
 | `get_matter_fabrics` | ✅ | Reads `OperationalCredentials.Fabrics`, decorated with vendor names. |
 | `remove_matter_fabric` | ✅ | `RemoveFabric` invoke. |
 | `set_acl_entry` | ✅ | Writes the fabric-scoped ACL; returns the snake_case `AttributeWriteResult`. |
@@ -61,7 +61,7 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `get_thread_border_routers` | ✅ | Passive `_meshcop._udp` browse reporting extended address, extended PAN id, network name, host name, addresses and vendor/model. |
 | `get_thread_diagnostics` | ⚠️ | Both forms answer in the reference's shape: `ext_pan_id` starts or joins that network's collection, waits up to 5 s, and returns the batch as it stands (or `null` when no discovered Border Router claims the network); the bare form returns the cache for every known network at once and refreshes behind it. Collection is over a Border Router's OpenThread REST API on port 8081, task by task, streaming `in_progress` batches as `thread_diagnostics_updated` and a complete one at the end; both the task API and the older one-shot `GET /diagnostics` are spoken. `force` bypasses the cache and re-probes, and only a *complete* batch is ever a cache hit. A network with no REST Border Router answers `source: "none"`, `partialReason: "no_credentials"`, as the reference does with neither source — MeshCoP is not spoken here. Unverified against a real Border Router: see the gaps below. |
 | `get_network_topology` | ✅ | Real graph derived from the nodes' Thread and Wi-Fi diagnostics: roles, neighbour links with per-direction LQI/RSSI, route-table fallback edges, unknown Thread neighbours, and synthetic Wi-Fi access points. `refresh` re-reads the diagnostics clusters. |
-| `send_webrtc_provider_command` | ⚠️ | `ProvideOffer` and `SolicitOffer` are invoked on the camera's provider cluster, with payload fields resolved by name through the same metadata `device_command` uses. The camera's reply arrives on the `WebRTCTransportRequestor` cluster this node hosts and reaches the client as `webrtc_callback`. No camera has ever been on the other end of it. |
+| `send_webrtc_provider_command` | ⚠️ | The reference's four commands are invoked on the camera's provider cluster, over TCP, with payload fields resolved by name through the same metadata `device_command` uses. `originatingEndpointID` is always this server's own, whatever the client sends. The camera's reply arrives on the `WebRTCTransportRequestor` cluster this node hosts and reaches the client as `webrtc_callback`. Run against a virtual camera only; see gap 7. |
 | `subscribe_attribute` | ❌ | Error 9, matching the reference implementation (its docs call it a stub, but its dispatcher rejects it). |
 
 ## Events
@@ -75,10 +75,10 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `endpoint_added` / `endpoint_removed` | ✅ | Derived from the endpoints an interview or poll reports, and from a node's subscription reports: an endpoint that is taken off the root endpoint's `PartsList` is removed. |
 | `server_info_updated` | ✅ | After credential and fabric-label changes. |
 | `server_shutdown` | ✅ | Published before the listener closes. |
-| `node_event` | ✅ | Emitted from the event reports a node's subscription produces, with the endpoint, cluster, event id, number, priority and timestamp the device sent. The fields of `data` have names, except those of events rs-matter does not define, which keep their TLV tags. A delta-encoded timestamp is resolved against the previous event in the same report. Events are asked for as urgent, so a device sends them at once. What happened while a node was not subscribed to is announced with the next subscription, but not after a start of this server. |
+| `node_event` | ✅ | Emitted from the event reports a node's subscription produces, with the endpoint, cluster, event id, number, priority and timestamp the device sent. The fields of `data` have names, except those of events that neither rs-matter nor the reference's vendor clusters define, which keep their TLV tags. A delta-encoded timestamp is resolved against the previous event in the same report. Events are asked for as urgent, so a device sends them at once. What happened while a node was not subscribed to is announced with the next subscription, but not after a start of this server. |
 | `thread_diagnostics_updated` | ⚠️ | Published for each network as its batch is produced, gated as the reference gates it. Every batch is currently the empty one described above. |
 | `network_topology_updated` | ✅ | Published when a node change moves the graph — a node added or removed, one coming or going, or a poll bringing back different Thread or Wi-Fi diagnostics. A rebuild that produces the same graph is not announced, and `collected_at` is excluded from that comparison so a rebuild alone is not a change. |
-| `webrtc_callback` | ⚠️ | Raised for each of the four commands a camera invokes on the hosted `WebRTCTransportRequestor`: `offer`, `answer`, `ice_candidates` and `end`, carrying the session id, node, endpoint and fabric index, and the `data` object the reference's model defines for that type. Unverified against a camera. |
+| `webrtc_callback` | ⚠️ | Raised for each of the four commands a camera invokes on the hosted `WebRTCTransportRequestor`: `offer`, `answer`, `ice_candidates` and `end`, carrying the session id, node, endpoint and fabric index, and the `data` object the reference's model defines for that type. The endpoint is the camera's. Run against a virtual camera only. |
 
 Event gating matches the reference: nothing is delivered before
 `start_listening`, and the Thread, topology and WebRTC events additionally
@@ -253,21 +253,32 @@ What closing each one takes, and what it takes to prove closed, is in
    Note that a Matter update is not the same thing as a vendor update: a device
    can be current in the ledger while the vendor's own app offers newer
    firmware over its own channel, which Matter cannot see.
-7. **WebRTC signalling has never met a camera.** Both halves are implemented —
-   the offer goes out to the camera's provider cluster, and the
-   `WebRTCTransportRequestor` this node hosts turns what comes back into
-   `webrtc_callback` — and neither has run against a device. Matter cameras are
-   rare; connectedhomeip's `camera-app` is what this should be verified
-   against.
+7. **WebRTC signalling has never met a real camera.** It has met two virtual
+   ones that do the signalling and no video: one of matter.js, and the one of
+   rs-matter in `server/tests/device.rs`. Against the first, offers and answers
+   of 300 bytes to 20 KB went both ways as they do with matterjs-server 1.6.2,
+   ICE candidates and the end of a session too. Matter cameras are rare;
+   connectedhomeip's `camera-app` is the next thing to verify this against.
 
-   One thing is known not to work: an offer the size of a real SDP. It is
-   kilobytes, `send_webrtc_provider_command` goes over UDP, which carries about
-   one, and rs-matter's message buffers are no larger here. It needs
-   `TransportPreference::LargePayload` and a `large-buffers-*` feature, and a
-   camera to try it with. And the node id on a callback is resolved by asking the
-   accessor to match each known node, because rs-matter exposes no peer
-   identity on an invoke; a camera whose node id is not in the store would
-   report `null` there.
+   Matter allows these commands over TCP only, whatever their size, and so does
+   this server: the registry marks them, `device_command` included. A device
+   that does not take TCP is an error. Known limits:
+
+   - A message is 32 KB at most, and 64 KB with the reference. Session
+     descriptions fit; a snapshot may not. The limit is rs-matter's
+     `large-buffers-*` feature, which costs processor time on every packet.
+   - Eight devices can be connected over TCP at once, and a camera stays
+     connected once it has been used. Commands to a ninth time out, and hold up
+     those to other devices for seconds (`TCP_PEERS` in `server.rs`).
+   - The first command to a camera takes a second or two longer, to find it
+     again and to open a session over TCP next to the one over UDP.
+   - The reference holds back a callback for a session until the camera has
+     answered the command that starts it. Here a client may see the callback
+     first.
+   - On a node with several cameras, a callback for a new session names the
+     first of them until the node has reported the session.
+   - The reference corrects the media directions of an answer that its offer does
+     not allow. Here an answer is relayed as it is.
 
    Media itself never touches this server; the reference relays signalling
    only, as does this.

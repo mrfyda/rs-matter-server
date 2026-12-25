@@ -20,11 +20,14 @@ use rs_matter::crypto::{default_crypto, Crypto};
 use rs_matter::dm::devices::test::DAC_PRIVKEY;
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
 use rs_matter::transport::network::btp::Btp;
-use rs_matter::transport::network::tcp::{TcpCapability, TcpConfig, TcpNetwork, TcpNetworkBuffers};
+use rs_matter::transport::network::tcp::{
+    TcpCapability, TcpConfig, TcpNetwork, TcpNetworkBuffers, FRAME_HDR_LEN,
+};
 use rs_matter::transport::network::{Address, ChainedNetwork};
 use rs_matter::transport::MAX_RX_BUF_SIZE;
 
 use crate::matter::actor::{self, ActorContext};
+use crate::matter::boxed;
 use crate::matter::controller::{persist_fabric, MatterController};
 use crate::mdns;
 use crate::monitor::{self, MonitorConfig};
@@ -85,7 +88,7 @@ pub async fn run(
     let tcp_listener =
         Async::<TcpListener>::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, matter_port, 0, 0))
             .with_context(|| format!("binding the Matter port {} for TCP", matter_port))?;
-    let tcp_buffers = Box::new(TcpNetworkBuffers::new());
+    let tcp_buffers = boxed(MatterTcpBuffers::init());
     let matter_tcp = MatterTcp::new(tcp_listener, &tcp_buffers, &TcpConfig::new())
         .map_err(|error| anyhow::anyhow!("setting up TCP: {:?}", error.code()))?;
     // Advertised in mDNS, which is how a peer knows it may use TCP.
@@ -303,8 +306,15 @@ async fn run_transport<C: Crypto>(
     }
 }
 
+/// How many peers can be connected over TCP at once. A camera stays connected
+/// once it has been used, and while rs-matter waits for a place for one more it
+/// sends nothing to any other device.
+const TCP_PEERS: usize = 8;
+const TCP_QUEUE_SIZE: usize = MAX_RX_BUF_SIZE + FRAME_HDR_LEN;
+
 /// Matter over TCP, for a payload too large for MRP: a camera's SDP, in practice.
-type MatterTcp<'a> = TcpNetwork<'a, Async<TcpListener>>;
+type MatterTcp<'a> = TcpNetwork<'a, Async<TcpListener>, MAX_RX_BUF_SIZE, TCP_PEERS, TCP_QUEUE_SIZE>;
+type MatterTcpBuffers = TcpNetworkBuffers<MAX_RX_BUF_SIZE, TCP_PEERS, TCP_QUEUE_SIZE>;
 
 /// What the Bluetooth transport needs before the run loop starts.
 ///

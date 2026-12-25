@@ -305,7 +305,9 @@ persistent state, and `ws/` is the listener and connection lifecycle. A module
 only uses the ones below it.
 
 `server/src/matter/clusters.json` is generated — regenerate it with
-`tools/build_registry.py` after upgrading rs-matter.
+`tools/build_registry.py` after upgrading rs-matter. `vendor_clusters.json`
+beside it is generated from the reference's vendor clusters: see
+[conformance/README.md](conformance/README.md#vendor-clusters).
 
 ## Licence
 

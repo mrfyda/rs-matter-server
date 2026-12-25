@@ -93,6 +93,10 @@ registration and decommissioning are cluster operations composed from those in
 `server/src/matter/clusters.json` is lifted from rs-matter's own generated
 cluster definitions by `tools/build_registry.py`, so command ids and payload
 field tags cannot drift from the stack that puts the bytes on the wire.
+rs-matter has no vendor clusters, so `vendor_clusters.json` adds those of the
+reference, generated from its npm package. Each file has one source and one
+check: CI compares the first with rs-matter's output, and the conformance suite,
+where that package is pinned, compares the second.
 
 **Wire naming is ported, not approximated.** `server/src/matter/wire_naming.rs`
 is a port of the reference's acronym rules and field-name overrides, because

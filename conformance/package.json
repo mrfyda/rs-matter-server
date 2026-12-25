@@ -3,7 +3,10 @@
     "private": true,
     "type": "module",
     "engines": { "node": ">=22.13.0" },
-    "scripts": { "test": "node run.mjs" },
+    "scripts": {
+        "test": "node vendor-clusters.mjs --check && node run.mjs",
+        "vendor-clusters": "node vendor-clusters.mjs"
+    },
     "dependencies": {
         "@matter-server/custom-clusters": "1.6.2",
         "@matter-server/ws-client": "1.6.2",

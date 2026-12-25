@@ -27,7 +27,8 @@ The names it emits are rs-matter's PascalCase spellings; converting them to the
 wire form clients use is done at load time by server/src/matter/wire_naming.rs.
 
 A payload field's kind is one of the scalar names below (`int` is unsigned,
-`sint` signed), `list:<kind>` for an array, or `struct:<Name>` naming an entry in the same cluster's `structs`
+`sint` signed, `single` and `double` the two widths of a float), `list:<kind>`
+for an array, or `struct:<Name>` naming an entry in the same cluster's `structs`
 table. Structs are emitted by reference rather than inlined: the same struct is
 often reachable from several commands, and a reference cannot recurse forever
 if a definition ever becomes cyclic. A cluster's `attr_types` gives its writable
@@ -36,7 +37,11 @@ response fields that hold structs, whose own fields have names to report, and
 `event_types` those of the events that have fields.
 
 `omit_null` lists the fields that may be left out but not be null. Clients send
-null for them all the same.
+null for them all the same. `large` marks a command that may only be sent over
+TCP, whatever its size.
+
+`timed` marks a command that has to be sent as a timed request, and
+`timed_attributes` lists the attributes whose writes have to be.
 
 Most structs are defined in the cluster file that uses them. A few — the
 WebRTC ICE types among them — are shared across clusters and generated once
@@ -60,6 +65,11 @@ CLUSTER_ID_RE = re.compile(
 ACCESSOR_RE = re.compile(
     r"pub fn (\w+)\(&self,?\)->Result<([^{}]+?),crate::(?:error::Error|tlv::TlvError),?>"
     r"\{self\.0\.read(_opt)?\((\d+)\)"
+)
+
+# The commands that Matter lets travel over TCP only.
+LARGE_COMMAND_RE = re.compile(
+    r"crate::dm::Command::new\(CommandId::(\w+) as _,(?:(?!Command::new).)*?Access::LARGE_MESSAGE"
 )
 
 # Codegen gives the handler trait a setter for each writable attribute and no
@@ -112,8 +122,8 @@ def classify_type(rust_type: str, structs: set[str]) -> str:
         return "sint"
     if re.match(r"^u(8|16|32|64)$", t):
         return "int"
-    if re.match(r"^f(32|64)$", t):
-        return "float"
+    if t in ("f32", "f64"):
+        return "single" if t == "f32" else "double"
     # A struct is named by its own type, and the generated code always gives it
     # a tag enum. Anything else — an enum, a bitmap, an unsigned alias like
     # `Percent` — encodes from the JSON shape alone.
@@ -123,6 +133,9 @@ def classify_type(rust_type: str, structs: set[str]) -> str:
     return "other"
 
 
+TIMED_RE = re.compile(
+    r"::new\((Command|Attribute)Id::(\w+) as _,(?:(?!::new\().)*?Access::TIMED_ONLY"
+)
 COMMAND_RESPONSE_RE = re.compile(
     r"Command::new\(CommandId::(\w+) as _,Some\(CommandResponseId::(\w+) as _\),"
 )
@@ -277,10 +290,14 @@ def main(generated_dir: str, out_path: str) -> None:
         scopes = [(source, enums), globals_scope]
 
         command_responses = parse_command_responses(source)
+        timed = set(TIMED_RE.findall(source))
+        large_commands = set(LARGE_COMMAND_RE.findall(source))
         commands = {}
         definitions: dict[str, dict] = {}
         for command_name, command_id in enums.get("CommandId", {}).items():
             entry = {"id": command_id}
+            if ("Command", command_name) in timed:
+                entry["timed"] = True
             request = enums.get(f"{command_name}RequestTag")
             if request:
                 entry["req"] = request
@@ -303,6 +320,8 @@ def main(generated_dir: str, out_path: str) -> None:
                 definitions.update(collect_structs(scopes, types, structs))
             if omit_null:
                 entry["omit_null"] = omit_null
+            if command_name in large_commands:
+                entry["large"] = True
             commands[command_name] = entry
 
         attributes = enums.get("AttributeId", {})
@@ -328,6 +347,9 @@ def main(generated_dir: str, out_path: str) -> None:
             cluster["event_types"] = event_types
         if definitions:
             cluster["structs"] = definitions
+        timed_attributes = [id for name, id in attributes.items() if ("Attribute", name) in timed]
+        if timed_attributes:
+            cluster["timed_attributes"] = sorted(timed_attributes)
         registry[str(cluster_id)] = cluster
 
     Path(out_path).write_text(json.dumps(registry, separators=(",", ":"), sort_keys=True))
