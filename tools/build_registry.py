@@ -18,16 +18,7 @@ Usage:
     cargo build --manifest-path server/Cargo.toml --release
     python3 tools/build_registry.py \
         "$(find server/target/release/build -type d -name clusters_generated | head -1)" \
-        server/src/matter/clusters.json \
-        "$(ls -d ~/.cargo/registry/src/*/rs-matter-codegen-* | head -1)"
-
-The third argument is rs-matter-codegen's source directory, which is where the
-Matter IDL lives. It is read for one thing the generated Rust can no longer
-say: whether an attribute is `epoch_us` or `epoch_s`, both of which codegen
-lowers to a plain `u64`. Every one of them is checked against the generated
-`AttributeId` — same id, same name — so a codegen that moved to a newer IDL
-than the compiled crate fails here instead of silently mislabelling an
-attribute.
+        server/src/matter/clusters.json
 
 Re-run this after upgrading rs-matter. The output is checked in so that
 building this project does not depend on locating a build artifact.
@@ -40,7 +31,11 @@ A payload field's kind is one of the scalar names below (`int` is unsigned,
 table. Structs are emitted by reference rather than inlined: the same struct is
 often reachable from several commands, and a reference cannot recurse forever
 if a definition ever becomes cyclic. A cluster's `attr_types` gives its writable
-attributes' kinds in the same terms.
+attributes' kinds in the same terms, and a command's `resp_types` those of the
+response fields that hold structs, whose own fields have names to report.
+
+`omit_null` lists the fields that may be left out but not be null. Clients send
+null for them all the same.
 
 Most structs are defined in the cluster file that uses them. A few — the
 WebRTC ICE types among them — are shared across clusters and generated once
@@ -76,22 +71,6 @@ ARRAY_WRITE_RE = re.compile(r"^crate::dm::ArrayAttributeWrite<(.+?>),")
 
 ARRAY_RE = re.compile(r"(?:TLVArray|ArrayIter)<\s*'\w+\s*,\s*(.+)>$")
 
-# Which IDL revision the compiled crate generated from: codegen includes one
-# and leaves the others commented out.
-ACTIVE_IDL_RE = re.compile(r'^\s*include_str!\("(idl/parser/[\w.\-]+\.matter)"\)', re.M)
-# `cluster Thermostat = 513 {`, with the qualifiers the IDL allows in front.
-IDL_CLUSTER_RE = re.compile(
-    r"^(?:provisional\s+|internal\s+)?(?:client\s+|server\s+)?cluster\s+(\w+)\s*=\s*(\d+)\s*\{",
-    re.M,
-)
-# `readonly attribute optional nullable epoch_us localTime = 7;`
-IDL_EPOCH_ATTRIBUTE_RE = re.compile(
-    r"^\s*(?:readonly\s+)?attribute\s+(?:access\([^)]*\)\s+)?"
-    r"(?:optional\s+)?(?:nullable\s+)?(?:optional\s+)?"
-    r"(epoch_us|epoch_s)\s+(\w+)\s*=\s*(\d+)\s*;",
-    re.M,
-)
-
 
 def read_source(path: Path) -> str:
     """Generated code without comments, docs or any space that does not separate
@@ -99,63 +78,6 @@ def read_source(path: Path) -> str:
     source = re.sub(r"^\s*//.*$", "", path.read_text(), flags=re.M)
     source = re.sub(r'#\s*\[\s*doc\s*=\s*"(?:[^"\\]|\\.)*"\s*\]', "", source)
     return re.sub(r"\s*([^\w\s])\s*", r"\1", re.sub(r"\s+", " ", source))
-
-
-def read_idl(codegen_dir: Path) -> str:
-    """The IDL revision the compiled crate actually generated from."""
-    active = ACTIVE_IDL_RE.search((codegen_dir / "src" / "idl.rs").read_text())
-    if active is None:
-        raise SystemExit(f"no active .matter IDL found in {codegen_dir}/src/idl.rs")
-    return (codegen_dir / "src" / active.group(1)).read_text()
-
-
-def parse_epoch_attributes(idl: str) -> dict[int, dict[int, tuple[str, str]]]:
-    """Cluster id -> attribute id -> (unit, name as the IDL spells it).
-
-    Matter measures these from 2000-01-01, and the reference server converts
-    them to Unix time using its own cluster schema. The generated Rust has
-    already lowered both to `u64`, so this is the only place the distinction
-    survives.
-    """
-    clusters = [
-        (match.start(), int(match.group(2))) for match in IDL_CLUSTER_RE.finditer(idl)
-    ]
-    out: dict[int, dict[int, tuple[str, str]]] = {}
-    for index, (start, cluster_id) in enumerate(clusters):
-        end = clusters[index + 1][0] if index + 1 < len(clusters) else len(idl)
-        for unit, name, attribute_id in IDL_EPOCH_ATTRIBUTE_RE.findall(idl[start:end]):
-            out.setdefault(cluster_id, {})[int(attribute_id)] = (
-                unit.removeprefix("epoch_"),
-                name,
-            )
-    return out
-
-
-def check_against_generated(
-    cluster_id: int, epochs: dict[int, tuple[str, str]], attributes: dict[str, int]
-) -> dict[str, str]:
-    """Attribute id -> unit, once the IDL and the generated code agree.
-
-    A mismatch means the two inputs describe different Matter revisions, which
-    would put an epoch label on the wrong attribute. That is worse than no
-    label at all, so it stops the build rather than being warned about.
-    """
-    by_id = {id: name for name, id in attributes.items()}
-    out = {}
-    for attribute_id, (unit, idl_name) in sorted(epochs.items()):
-        generated = by_id.get(attribute_id)
-        if generated is None:
-            raise SystemExit(
-                f"cluster {cluster_id}: IDL has epoch attribute {idl_name} = "
-                f"{attribute_id}, the generated code has no such attribute id"
-            )
-        if generated.lower() != idl_name.lower():
-            raise SystemExit(
-                f"cluster {cluster_id}: attribute {attribute_id} is {idl_name} in "
-                f"the IDL and {generated} in the generated code"
-            )
-        out[str(attribute_id)] = unit
-    return out
 
 
 def unwrap(rust_type: str) -> str:
@@ -205,6 +127,11 @@ COMMAND_RESPONSE_RE = re.compile(
 )
 
 
+def omits_null(rust_type: str) -> bool:
+    """Whether a field may be left out but not be null."""
+    return rust_type.startswith("Option<") and "Nullable<" not in rust_type
+
+
 def parse_command_responses(source: str) -> dict[str, str]:
     """Command name -> response struct name.
 
@@ -216,8 +143,11 @@ def parse_command_responses(source: str) -> dict[str, str]:
     return dict(COMMAND_RESPONSE_RE.findall(source))
 
 
-def parse_field_types(source: str, type_name: str, structs: set[str]) -> dict[str, str]:
-    """Field TLV tag -> kind, read off a generated struct's own accessors.
+def parse_fields(
+    source: str, type_name: str, structs: set[str]
+) -> tuple[dict[str, str], list[int]]:
+    """Field TLV tag -> kind, and the tags of the fields that are left out rather
+    than null, read off a generated struct's own accessors.
 
     The same shape serves a command's request struct and any struct nested
     inside it: both are a `TLVElement` newtype with one accessor per field.
@@ -225,7 +155,7 @@ def parse_field_types(source: str, type_name: str, structs: set[str]) -> dict[st
     marker = f"impl<'a>{type_name}<'a>{{"
     start = source.find(marker)
     if start < 0:
-        return {}
+        return {}, []
     # Stop at the brace that closes the block, or the next struct's accessors
     # would pair their types with this struct's tags.
     end, depth = start + len(marker), 1
@@ -233,10 +163,9 @@ def parse_field_types(source: str, type_name: str, structs: set[str]) -> dict[st
         depth += {"{": 1, "}": -1}.get(source[end], 0)
         end += 1
     block = source[start:end]
-    return {
-        tag: classify_type(rust_type, structs)
-        for _, rust_type, _, tag in ACCESSOR_RE.findall(block)
-    }
+    fields = [(tag, rust_type) for _, rust_type, _, tag in ACCESSOR_RE.findall(block)]
+    types = {tag: classify_type(rust_type, structs) for tag, rust_type in fields}
+    return types, sorted(int(tag) for tag, rust_type in fields if omits_null(rust_type))
 
 
 def parse_attribute_types(
@@ -286,8 +215,10 @@ def collect_structs(
         for source, enums in scopes:
             fields = enums.get(f"{name}Tag")
             if fields:
-                types = parse_field_types(source, name, structs)
+                types, omit_null = parse_fields(source, name, structs)
                 out[name] = {"fields": fields, "types": types}
+                if omit_null:
+                    out[name]["omit_null"] = omit_null
                 pending.extend(ref for ref in map(struct_reference, types.values()) if ref)
                 break
     return out
@@ -327,9 +258,8 @@ def read_globals(directory: Path) -> Scope:
     return source, parse_enums(source)
 
 
-def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
+def main(generated_dir: str, out_path: str) -> None:
     directory = Path(generated_dir)
-    epoch_attributes = parse_epoch_attributes(read_idl(Path(codegen_dir)))
     globals_scope = read_globals(directory)
     global_structs = tag_structs(globals_scope[1])
     registry = {}
@@ -356,15 +286,22 @@ def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
             # Prefer the declared response struct; fall back to the
             # same-named one for clusters that do not declare a mapping.
             response_struct = command_responses.get(command_name, command_name)
-            response = enums.get(f"{response_struct}Tag") or enums.get(
-                f"{command_name}ResponseTag"
-            )
+            if f"{response_struct}Tag" not in enums:
+                response_struct = f"{command_name}Response"
+            response = enums.get(f"{response_struct}Tag")
             if response:
                 entry["resp"] = response
-            types = parse_field_types(source, f"{command_name}Request", structs)
+                types, _ = parse_fields(source, response_struct, structs)
+                types = {tag: kind for tag, kind in types.items() if struct_reference(kind)}
+                if types:
+                    entry["resp_types"] = types
+                    definitions.update(collect_structs(scopes, types, structs))
+            types, omit_null = parse_fields(source, f"{command_name}Request", structs)
             if types:
                 entry["types"] = types
                 definitions.update(collect_structs(scopes, types, structs))
+            if omit_null:
+                entry["omit_null"] = omit_null
             commands[command_name] = entry
 
         attributes = enums.get("AttributeId", {})
@@ -382,11 +319,6 @@ def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
             cluster["attr_types"] = attr_types
         if definitions:
             cluster["structs"] = definitions
-        epochs = check_against_generated(
-            cluster_id, epoch_attributes.get(cluster_id, {}), cluster["attributes"]
-        )
-        if epochs:
-            cluster["epoch"] = epochs
         registry[str(cluster_id)] = cluster
 
     Path(out_path).write_text(json.dumps(registry, separators=(",", ":"), sort_keys=True))
@@ -394,12 +326,11 @@ def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
     commands = sum(len(c["commands"]) for c in registry.values())
     attributes = sum(len(c["attributes"]) for c in registry.values())
     structs = sum(len(c.get("structs", {})) for c in registry.values())
-    epochs = sum(len(c.get("epoch", {})) for c in registry.values())
     print(
         f"{clusters} clusters, {commands} commands, {attributes} attributes, "
-        f"{structs} structs, {epochs} epoch attributes"
+        f"{structs} structs"
     )
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], sys.argv[3])
+    main(sys.argv[1], sys.argv[2])

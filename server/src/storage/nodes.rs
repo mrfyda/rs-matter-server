@@ -17,7 +17,7 @@
 //! So `save_soon` is only for what the devices hold and are read for again
 //! after a restart: attribute values, reachability, addresses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -397,13 +397,19 @@ impl NodeStore {
     pub fn merge_attributes(
         &self,
         node_id: u64,
-        attributes: AttributesData,
+        mut attributes: AttributesData,
         coverage: Coverage,
     ) -> Option<InterviewDiff> {
         let mut nodes = self.nodes.lock().unwrap();
         let node = nodes.get_mut(&node_id)?;
 
         let endpoints_before = node.data.endpoints();
+        let gone = match coverage {
+            Coverage::Complete => BTreeSet::new(),
+            Coverage::Partial => endpoints_dropped(&node.data.attributes, &attributes),
+        };
+        let remains = |path: &str| !endpoint_of(path).is_some_and(|id| gone.contains(&id));
+        attributes.retain(|path, _| remains(path));
         let mut changed = Vec::new();
         for (path, value) in &attributes {
             if node.data.attributes.get(path) != Some(value) {
@@ -412,7 +418,10 @@ impl NodeStore {
         }
         match coverage {
             Coverage::Complete => node.data.attributes = attributes,
-            Coverage::Partial => node.data.attributes.extend(attributes),
+            Coverage::Partial => {
+                node.data.attributes.retain(|path, _| remains(path));
+                node.data.attributes.extend(attributes);
+            }
         }
         node.data.is_bridge = detect_bridge(&node.data.attributes);
         node.data.matter_version = detect_matter_version(&node.data.attributes);
@@ -469,7 +478,8 @@ impl NodeStore {
 pub enum Coverage {
     /// Every attribute the node has. An absent path is a removal.
     Complete,
-    /// Only what changed. An absent path means nothing.
+    /// Only what changed. An absent path means nothing, but an endpoint the node
+    /// has taken off its PartsList is gone.
     Partial,
 }
 
@@ -533,6 +543,27 @@ impl Drop for NodeStore {
                 log::warn!("Could not persist node state on the way out: {}", error);
             }
         }
+    }
+}
+
+fn endpoint_of(path: &str) -> Option<u64> {
+    path.split('/').next()?.parse().ok()
+}
+
+/// The endpoints that were on a node's PartsList and are not on the one it now
+/// reports. That of endpoint 0 names every endpoint, however deeply nested.
+///
+/// An endpoint that never was on the list is left alone: the node has it, and
+/// its list is wrong.
+fn endpoints_dropped(known: &AttributesData, reported: &AttributesData) -> BTreeSet<u64> {
+    const PARTS_LIST: &str = "0/29/3";
+    let parts = |attributes: &AttributesData| -> Option<BTreeSet<u64>> {
+        let list = attributes.get(PARTS_LIST)?.as_array()?;
+        Some(list.iter().filter_map(Value::as_u64).collect())
+    };
+    match (parts(known), parts(reported)) {
+        (Some(before), Some(now)) => &before - &now,
+        _ => BTreeSet::new(),
     }
 }
 
@@ -658,6 +689,35 @@ mod tests {
         // A poll is not an interview.
         assert_eq!(diff.node.interview_version, 1);
         assert_eq!(diff.node.last_interview, "t1");
+    }
+
+    /// A bridge reports that a device is gone by a shorter PartsList, and says
+    /// nothing else of it.
+    #[test]
+    fn an_endpoint_taken_off_the_parts_list_is_removed() {
+        let store = store_with_node(1);
+        let read = AttributesData::from([
+            ("0/29/3".into(), json!([1, 2, 3])),
+            ("1/29/3".into(), json!([2, 3])),
+            ("2/6/0".into(), json!(true)),
+            ("3/6/0".into(), json!(true)),
+            // Not on the list, which is the node's mistake.
+            ("9/6/0".into(), json!(true)),
+        ]);
+        store.merge_attributes(1, read, Coverage::Complete).unwrap();
+
+        let reported = |attributes| {
+            let diff = store.merge_attributes(1, attributes, Coverage::Partial);
+            let diff = diff.unwrap();
+            (diff.endpoints_removed, diff.node.endpoints())
+        };
+        let on = AttributesData::from([("2/6/0".into(), json!(false))]);
+        assert_eq!(reported(on), (vec![], vec![0, 1, 2, 3, 9]));
+        let without_3 = AttributesData::from([
+            ("0/29/3".into(), json!([1, 2])),
+            ("1/29/3".into(), json!([2])),
+        ]);
+        assert_eq!(reported(without_3), (vec![3], vec![0, 1, 2, 9]));
     }
 
     #[test]

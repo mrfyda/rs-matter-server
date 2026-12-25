@@ -1,8 +1,6 @@
 //! Commissioning: bringing a device onto this controller's fabric, and sharing
 //! a commissioned device with another controller.
 
-use std::collections::BTreeMap;
-
 use rs_matter::crypto::{CryptoSensitive, CryptoSensitiveRef};
 use rs_matter::pairing::qr::{no_optional_data, CommFlowType, QrPayload};
 use rs_matter::pairing::DiscoveryCapabilities;
@@ -11,6 +9,7 @@ use rs_matter::BasicCommData;
 use serde_json::Value;
 
 use crate::matter::actor::CommissionTarget;
+use crate::matter::clusters::FieldKind;
 use crate::matter::commissioning::{
     parse_pairing_code, NetworkCredentials, ThreadCredentials, WifiCredentials,
 };
@@ -271,7 +270,7 @@ pub async fn open_commissioning_window(args: &Args, context: CallContext<'_>) ->
                 (4, TlvNode::Bytes(salt)),
             ]),
             Some(COMMISSIONING_WINDOW_TIMED_TIMEOUT_MS),
-            BTreeMap::new(),
+            FieldKind::Other,
         )
         .await?;
 

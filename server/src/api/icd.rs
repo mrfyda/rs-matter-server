@@ -4,11 +4,11 @@
 //! client. Registering this controller as one is what keeps such a device
 //! reachable; the commands here read and change that registration on the peer.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::matter::clusters::FieldKind;
 use crate::matter::tlv_json::TlvNode;
 use crate::protocol::error::{ApiError, ApiResult, ErrorCode};
 use crate::protocol::message::Args;
@@ -184,7 +184,7 @@ async fn register(node_id: u64, context: CallContext<'_>) -> Result<(), ApiError
                 (2, TlvNode::Bytes(key.clone())),
             ]),
             None,
-            BTreeMap::new(),
+            FieldKind::Other,
         )
         .await?;
 
@@ -213,7 +213,7 @@ async fn unregister(node_id: u64, context: CallContext<'_>) -> Result<(), ApiErr
             UNREGISTER_CLIENT_COMMAND,
             TlvNode::Struct(vec![(0, TlvNode::U64(fabric.node_id))]),
             None,
-            BTreeMap::new(),
+            FieldKind::Other,
         )
         .await?;
     forget_key(node_id, context);

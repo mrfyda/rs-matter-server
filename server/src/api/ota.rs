@@ -12,11 +12,10 @@
 //! stored as though it had been uploaded — so a provider is never announced
 //! with nothing to send, and never sends bytes the ledger did not vouch for.
 
-use std::collections::BTreeMap;
-
 use serde_json::Value;
 
 use crate::clients::dcl;
+use crate::matter::clusters::FieldKind;
 use crate::matter::tlv_json::TlvNode;
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::message::Args;
@@ -174,7 +173,7 @@ pub async fn update_node(args: &Args, context: CallContext<'_>) -> ApiResult {
                 ),
             ]),
             None,
-            BTreeMap::new(),
+            FieldKind::Other,
         )
         .await?;
 

@@ -5,8 +5,11 @@
 //!
 //! * **Attribute reads** are *tag based*: a struct becomes a JSON object keyed
 //!   by each member's TLV context tag, rendered as a decimal string.
-//! * **Command (invoke) responses** are *name based*: the top-level members are
-//!   keyed by their wire field names.
+//! * **Command (invoke) responses** are *name based*: struct members are keyed
+//!   by their wire field names, at every level.
+//!
+//! Timestamps cross as the device counts them, from 2000-01-01. Home Assistant
+//! converts them itself.
 //!
 //! Octet strings are base64 in both directions. Encoding needs the payload
 //! schema for exactly that reason — a JSON string alone cannot say whether it
@@ -14,8 +17,6 @@
 //! the command metadata, and only then written. That split is also what keeps
 //! argument errors reportable as `InvalidArguments` instead of surfacing as an
 //! opaque TLV write failure.
-
-use std::collections::BTreeMap;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -26,7 +27,7 @@ use rs_matter::tlv::{TLVElement, TLVTag, TLVValue, TLVWrite, TlvError};
 
 use crate::protocol::error::ApiError;
 
-use super::clusters::{self, CommandMeta, EpochUnit, FieldKind, StructMeta};
+use super::clusters::{self, CommandMeta, FieldKind, StructMeta};
 
 // ---------------------------------------------------------------------------
 // Decoding: TLV -> JSON
@@ -35,51 +36,16 @@ use super::clusters::{self, CommandMeta, EpochUnit, FieldKind, StructMeta};
 /// Decode a value the way attribute reports are reported: structs keyed by
 /// context tag.
 pub fn to_json(element: &TLVElement<'_>) -> Result<Value, Error> {
-    decode(element, None)
+    decode(element, &FieldKind::Other)
 }
 
-/// Decode an attribute report, converting an epoch-typed value to Unix time.
-///
-/// Matter counts these from 2000-01-01 and the reference reports them as Unix
-/// time, so a client comparing one to its own clock needs the conversion done
-/// here rather than left to it.
-pub fn attribute_to_json(
-    cluster_id: u32,
-    attribute_id: u32,
-    element: &TLVElement<'_>,
-) -> Result<Value, Error> {
-    let value = decode(element, None)?;
-    Ok(match attribute_epoch(cluster_id, attribute_id) {
-        Some(unit) => to_unix_time(value, unit),
-        None => value,
-    })
+/// Decode an invoke response: struct members are keyed by name, as far as `kind`
+/// has names for them, and by context tag otherwise.
+pub fn to_json_named(element: &TLVElement<'_>, kind: &FieldKind) -> Result<Value, Error> {
+    decode(element, kind)
 }
 
-fn attribute_epoch(cluster_id: u32, attribute_id: u32) -> Option<EpochUnit> {
-    clusters::cluster(cluster_id)?.attribute_epoch(attribute_id)
-}
-
-/// Matter epoch -> Unix. A null (the usual "not known yet" for these
-/// attributes) and anything that is not an unsigned count pass through
-/// unchanged.
-fn to_unix_time(value: Value, unit: EpochUnit) -> Value {
-    match value.as_u64() {
-        Some(matter) => Value::from(matter.saturating_add(unit.unix_offset())),
-        None => value,
-    }
-}
-
-/// Decode an invoke response: the top-level members are keyed by name, and
-/// anything nested falls back to tag keys (a command's schema names only its
-/// own fields).
-pub fn to_json_named(
-    element: &TLVElement<'_>,
-    names: &BTreeMap<u32, String>,
-) -> Result<Value, Error> {
-    decode(element, Some(names))
-}
-
-fn decode(element: &TLVElement<'_>, names: Option<&BTreeMap<u32, String>>) -> Result<Value, Error> {
+fn decode(element: &TLVElement<'_>, kind: &FieldKind) -> Result<Value, Error> {
     Ok(match element.value()? {
         TLVValue::S8(v) => Value::from(v),
         TLVValue::S16(v) => Value::from(v),
@@ -103,7 +69,7 @@ fn decode(element: &TLVElement<'_>, names: Option<&BTreeMap<u32, String>>) -> Re
         TLVValue::Array => {
             let mut items = Vec::new();
             for child in element.array()?.iter() {
-                items.push(decode(&child?, None)?);
+                items.push(decode(&child?, kind.element())?);
             }
             Value::Array(items)
         }
@@ -111,17 +77,24 @@ fn decode(element: &TLVElement<'_>, names: Option<&BTreeMap<u32, String>>) -> Re
         // object; only an array is positional.
         TLVValue::Struct | TLVValue::List => {
             let mut object = Map::new();
+            let schema = match kind {
+                FieldKind::Struct(schema) => Some(schema),
+                _ => None,
+            };
             for (index, child) in element.container()?.iter().enumerate() {
                 let child = child?;
-                let key = match child.try_ctx()? {
-                    Some(tag) => names
-                        .and_then(|names| names.get(&(tag as u32)).cloned())
-                        .unwrap_or_else(|| tag.to_string()),
+                let (key, kind) = match child.try_ctx()? {
+                    Some(tag) => (
+                        schema
+                            .and_then(|schema| schema.field(tag as u32))
+                            .map_or_else(|| tag.to_string(), str::to_string),
+                        schema.map_or(&FieldKind::Other, |schema| schema.kind(tag as u32)),
+                    ),
                     // Anonymous members have no name to report; their position
                     // is the only stable key.
-                    None => index.to_string(),
+                    None => (index.to_string(), &FieldKind::Other),
                 };
-                object.insert(key, decode(&child, None)?);
+                object.insert(key, decode(&child, kind)?);
             }
             Value::Object(object)
         }
@@ -259,6 +232,9 @@ fn struct_from_json(
         let tag = u8::try_from(tag).map_err(|_| {
             ApiError::invalid_args(format!("Field '{}' has an out-of-range TLV tag", key))
         })?;
+        if member.is_null() && schema.omits_null(tag as u32) {
+            continue;
+        }
         resolved.push((tag, from_json(member, schema.kind(tag as u32))?));
     }
     resolved.sort_by_key(|(tag, _)| *tag);
@@ -295,6 +271,9 @@ pub fn command_payload_from_json(
         let tag = u8::try_from(tag).map_err(|_| {
             ApiError::invalid_args(format!("Field '{}' has an out-of-range TLV tag", name))
         })?;
+        if value.is_null() && command.omits_null(tag as u32) {
+            continue;
+        }
         resolved.push((tag, from_json(value, command.request_kind(tag as u32))?));
     }
     resolved.sort_by_key(|(tag, _)| *tag);
@@ -302,18 +281,12 @@ pub fn command_payload_from_json(
 }
 
 /// Encode an attribute value for a write, as the kind the registry gives the
-/// attribute. An epoch attribute takes Unix time and encodes as Matter epoch.
-///
-/// A Unix time before 2000-01-01 has no Matter representation and encodes as
-/// the epoch itself, which is the closest instant the device can hold.
+/// attribute.
 pub fn attribute_value_from_json(
     cluster_id: u32,
     attribute_id: u32,
     value: &Value,
 ) -> Result<TlvNode, ApiError> {
-    if let (Some(unit), Some(unix)) = (attribute_epoch(cluster_id, attribute_id), value.as_u64()) {
-        return Ok(TlvNode::U64(unix.saturating_sub(unit.unix_offset())));
-    }
     let kind = clusters::cluster(cluster_id)
         .and_then(|cluster| cluster.attribute_kind(attribute_id))
         .unwrap_or(&FieldKind::Other);
@@ -373,22 +346,58 @@ mod tests {
         assert_eq!(roundtrip(&node), json!({ "1": { "0": "inner" } }));
     }
 
+    /// Home Assistant looks up the credentials of a lock's user by name.
     #[test]
-    fn named_decoding_applies_only_to_the_top_level() {
+    fn a_response_is_keyed_by_name_at_every_level() {
+        let credential =
+            |kind, index| TlvNode::Struct(vec![(0, TlvNode::U64(kind)), (1, TlvNode::U64(index))]);
         let node = TlvNode::Struct(vec![
             (0, TlvNode::U64(3)),
-            (1, TlvNode::Struct(vec![(0, TlvNode::Bool(true))])),
+            (1, TlvNode::Null),
+            (6, TlvNode::Array(vec![credential(1, 2), credential(2, 4)])),
+            // Newer than the registry.
+            (200, TlvNode::Struct(vec![(0, TlvNode::Bool(true))])),
         ]);
         let mut buf = [0u8; 256];
         let len = encode(&node, &mut buf);
         let element = TLVElement::new(&buf[..len]);
 
-        let mut names = BTreeMap::new();
-        names.insert(0u32, "errorCode".to_string());
-        names.insert(1u32, "details".to_string());
+        let door_lock = crate::matter::clusters::cluster(257).unwrap();
+        let get_user = door_lock.command("getUser").unwrap();
         assert_eq!(
-            to_json_named(&element, &names).unwrap(),
-            json!({ "errorCode": 3, "details": { "0": true } })
+            to_json_named(&element, &get_user.response).unwrap(),
+            json!({
+                "userIndex": 3,
+                "userName": null,
+                "credentials": [
+                    { "credentialType": 1, "credentialIndex": 2 },
+                    { "credentialType": 2, "credentialIndex": 4 },
+                ],
+                "200": { "0": true },
+            })
+        );
+    }
+
+    /// Home Assistant sends every field, with null for those it has no value
+    /// for. A lock refuses a null `PINCode`, which may only be left out, but
+    /// wants to see the nulls of `SetUser`.
+    #[test]
+    fn a_null_is_left_out_only_where_the_field_cannot_hold_one() {
+        let door_lock = crate::matter::clusters::cluster(257).unwrap();
+        let encoded = |command: &str, payload| {
+            command_payload_from_json(door_lock.command(command).unwrap(), &payload).unwrap()
+        };
+        assert_eq!(
+            encoded("lockDoor", json!({ "PINCode": null })),
+            TlvNode::Struct(Vec::new())
+        );
+        assert_eq!(
+            encoded("lockDoor", json!({ "PINCode": "MTIzNA==" })),
+            TlvNode::Struct(vec![(0, TlvNode::Bytes(b"1234".to_vec()))])
+        );
+        assert_eq!(
+            encoded("setUser", json!({ "userIndex": 1, "userName": null })),
+            TlvNode::Struct(vec![(1, TlvNode::U64(1)), (2, TlvNode::Null)])
         );
     }
 
@@ -573,7 +582,7 @@ mod tests {
 
     #[test]
     fn attribute_writes_address_struct_fields_by_tag() {
-        // Basic Information's NodeLabel: an ordinary, non-epoch attribute.
+        // Basic Information's NodeLabel.
         let node = attribute_value_from_json(40, 5, &json!({ "1": 5, "0": "text" })).unwrap();
         assert_eq!(
             node,
@@ -586,68 +595,15 @@ mod tests {
         assert!(error.details.contains("numeric TLV tag"));
     }
 
-    /// 2001-09-09T01:46:40Z, which is 1_000_000_000 in Unix seconds and
-    /// 53_315_200 in Matter seconds.
-    const UNIX_SECS: u64 = 1_000_000_000;
-    const MATTER_SECS: u64 = UNIX_SECS - 946_684_800;
-
+    /// Home Assistant adds the 30 years from 1970 to 2000 itself.
     #[test]
-    fn epoch_attributes_are_reported_as_unix_time() {
-        let mut buf = [0u8; 32];
-        let len = encode(&TlvNode::U64(MATTER_SECS), &mut buf);
-        let element = TLVElement::new(&buf[..len]);
-        // EnergyEvse::NextChargeStartTime, an epoch_s attribute.
-        assert_eq!(
-            attribute_to_json(153, 35, &element).unwrap(),
-            json!(UNIX_SECS)
-        );
-        // The same bytes on an attribute that is not an epoch stay as they are.
-        assert_eq!(
-            attribute_to_json(153, 0, &element).unwrap(),
-            json!(MATTER_SECS)
-        );
-    }
-
-    #[test]
-    fn an_unknown_epoch_value_is_left_alone() {
-        let mut buf = [0u8; 32];
-        let len = encode(&TlvNode::Null, &mut buf);
-        let element = TLVElement::new(&buf[..len]);
-        assert_eq!(attribute_to_json(153, 35, &element).unwrap(), Value::Null);
-    }
-
-    #[test]
-    fn epoch_attribute_writes_are_converted_back() {
-        assert_eq!(
-            attribute_value_from_json(153, 35, &json!(UNIX_SECS)).unwrap(),
-            TlvNode::U64(MATTER_SECS)
-        );
-        // TimeSynchronization::UTCTime counts microseconds.
-        assert_eq!(
-            attribute_value_from_json(56, 0, &json!(UNIX_SECS * 1_000_000)).unwrap(),
-            TlvNode::U64(MATTER_SECS * 1_000_000)
-        );
-    }
-
-    /// A client that sends a time before the Matter epoch gets the epoch
-    /// rather than a wrapped u64.
-    #[test]
-    fn a_pre_2000_write_saturates_at_the_matter_epoch() {
-        assert_eq!(
-            attribute_value_from_json(153, 35, &json!(0)).unwrap(),
-            TlvNode::U64(0)
-        );
-    }
-
-    #[test]
-    fn epoch_conversion_round_trips() {
-        let node = attribute_value_from_json(56, 0, &json!(UNIX_SECS * 1_000_000)).unwrap();
-        let mut buf = [0u8; 32];
-        let len = encode(&node, &mut buf);
-        assert_eq!(
-            attribute_to_json(56, 0, &TLVElement::new(&buf[..len])).unwrap(),
-            json!(UNIX_SECS * 1_000_000)
-        );
+    fn timestamps_are_passed_on_as_the_device_counts_them() {
+        // EnergyEvse::NextChargeStartTime and TimeSynchronization::UTCTime.
+        for (cluster, attribute, value) in [(153, 35, 53_315_200), (56, 0, 53_315_200_000_000)] {
+            let written = attribute_value_from_json(cluster, attribute, &json!(value)).unwrap();
+            assert_eq!(written, TlvNode::U64(value));
+            assert_eq!(roundtrip(&written), json!(value));
+        }
     }
 
     #[test]
@@ -681,12 +637,13 @@ mod tests {
 
     #[test]
     fn list_attributes_encode_their_struct_fields_by_kind() {
-        // Thermostat's Presets, addressed by tag as a read reports them.
-        let presets = json!([{ "0": "3q0=", "1": 1, "3": 2600, "4": 2000, "5": null }]);
+        // Thermostat's Presets, addressed by tag as a read reports them. A
+        // cooling setpoint cannot be null, a name can.
+        let presets = json!([{ "0": "3q0=", "1": 1, "2": null, "3": null, "4": 2000, "5": null }]);
         let encoded = TlvNode::Array(vec![TlvNode::Struct(vec![
             (0, TlvNode::Bytes(vec![0xDE, 0xAD])),
             (1, TlvNode::U64(1)),
-            (3, TlvNode::I64(2600)),
+            (2, TlvNode::Null),
             (4, TlvNode::I64(2000)),
             (5, TlvNode::Null),
         ])]);

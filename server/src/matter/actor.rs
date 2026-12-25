@@ -12,7 +12,6 @@
 //! cluster operation composed from these three in the `api` layer, so the
 //! actor never grows a case per protocol command.
 
-use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV6};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
@@ -33,6 +32,7 @@ use crate::protocol::model::{AttributesData, CommissionableNodeData};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
+use super::clusters::FieldKind;
 use super::commissioning::{commission_at_address, Completion, NetworkCredentials};
 use super::controller::persist_fabric;
 use super::interaction;
@@ -129,7 +129,7 @@ pub enum MatterOp {
         command: u32,
         payload: TlvNode,
         timed_timeout_ms: Option<u16>,
-        response_names: BTreeMap<u32, String>,
+        response_kind: FieldKind,
     },
     Interview {
         node_id: u64,
@@ -418,7 +418,7 @@ impl MatterHandle {
         command: u32,
         payload: TlvNode,
         timed_timeout_ms: Option<u16>,
-        response_names: BTreeMap<u32, String>,
+        response_kind: FieldKind,
     ) -> Result<Value, ApiError> {
         self.invoke_and_time(
             node_id,
@@ -427,7 +427,7 @@ impl MatterHandle {
             command,
             payload,
             timed_timeout_ms,
-            response_names,
+            response_kind,
         )
         .await
         .map(|(response, _)| response)
@@ -444,7 +444,7 @@ impl MatterHandle {
         command: u32,
         payload: TlvNode,
         timed_timeout_ms: Option<u16>,
-        response_names: BTreeMap<u32, String>,
+        response_kind: FieldKind,
     ) -> Result<(Value, Instant), ApiError> {
         match self
             .call(MatterOp::Invoke {
@@ -454,7 +454,7 @@ impl MatterHandle {
                 command,
                 payload,
                 timed_timeout_ms,
-                response_names,
+                response_kind,
             })
             .await?
         {
@@ -706,7 +706,7 @@ async fn execute<C: Crypto + Clone>(
             command,
             payload,
             timed_timeout_ms,
-            response_names,
+            response_kind,
         } => {
             let sent = Instant::now();
             interaction::invoke(
@@ -719,7 +719,7 @@ async fn execute<C: Crypto + Clone>(
                 command,
                 payload,
                 timed_timeout_ms,
-                &response_names,
+                &response_kind,
             )
             .await
             .map(|response| MatterOutcome::Invoked { response, sent })
@@ -1113,7 +1113,7 @@ mod tests {
             command: 1,
             payload: TlvNode::Struct(Vec::new()),
             timed_timeout_ms: None,
-            response_names: BTreeMap::new(),
+            response_kind: FieldKind::Other,
         };
         for op in [write, invoke, MatterOp::Ping { node_id: 1 }] {
             assert_eq!(op.timeout_code(), ErrorCode::NodeNotResolving, "{op:?}");

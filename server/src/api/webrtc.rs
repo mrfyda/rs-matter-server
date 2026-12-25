@@ -65,7 +65,7 @@ pub async fn send_provider_command(args: &Args, context: CallContext<'_>) -> Api
             command.id,
             encoded,
             None,
-            command.response_fields.clone(),
+            command.response.clone(),
         )
         .await
 }
