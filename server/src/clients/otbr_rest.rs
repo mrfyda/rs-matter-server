@@ -476,7 +476,7 @@ fn collect_via_tasks(
 
     let mut found = listed_devices(client)?;
     let device_count = found.len();
-    found.retain(|device| !known.contains(device));
+    found.retain(|new| !known.iter().any(|old| old.address == new.address));
     silent.extend(sweep.ask_in_turn(&found, FIRST_TIMEOUT_S)?);
     sweep.ask_in_turn(&silent, SECOND_TIMEOUT_S)?;
 
@@ -504,10 +504,31 @@ fn collect_via_tasks(
     Ok(())
 }
 
+/// A device in the border router's directory.
+#[derive(Clone)]
+struct Device {
+    /// Its extended address, which is what a task names it by.
+    address: String,
+    mode: Option<ThreadMode>,
+}
+
+impl Device {
+    /// Whether it can answer for a type at all. Up to v2026.12.0 the border
+    /// router waits out the task for types a device leaves out, and up to
+    /// v2026.10.0 the next directory refresh as well.
+    fn answers(&self, name: &str) -> bool {
+        self.mode.is_none_or(|mode| match name {
+            "connectivity" | "route" | "childTable" | "maxChildTimeout" => mode.ftd,
+            "timeout" => !mode.rx_on_when_idle,
+            _ => true,
+        })
+    }
+}
+
 /// The devices in the directory that can be asked. The one heard from last is
 /// first, as a device that is gone stays listed but is not updated, and of
 /// those heard from together the ones that are always awake.
-fn listed_devices(client: &Client) -> Result<Vec<String>, RestError> {
+fn listed_devices(client: &Client) -> Result<Vec<Device>, RestError> {
     let mut devices = client.devices()?;
     // A task goes to this address, which is zero until the border router learns it.
     devices.retain(|device| {
@@ -520,11 +541,23 @@ fn listed_devices(client: &Client) -> Result<Vec<String>, RestError> {
         let heard = string(attributes, "updated").or_else(|| string(attributes, "created"));
         let mode = attributes.get("mode").and_then(Value::as_object);
         let awake = mode.and_then(|mode| flag(mode, &["rxOnWhenIdle"]));
-        Some(Reverse((heard, awake)))
+        // The border router comes after the sleepy devices: a refresh right after a sleepy
+        // device's answer would list that one as an awake full device.
+        let other = device.get("type") != Some(&json!("threadBorderRouter"));
+        Some(Reverse((heard, other, awake)))
     });
     Ok(devices
         .iter()
-        .filter_map(|device| string(attributes_of(device)?, "extAddress"))
+        .filter_map(|device| {
+            let attributes = attributes_of(device)?;
+            Some(Device {
+                address: string(attributes, "extAddress")?,
+                mode: attributes
+                    .get("mode")
+                    .and_then(Value::as_object)
+                    .and_then(mode),
+            })
+        })
         .collect())
 }
 
@@ -554,9 +587,9 @@ impl Sweep<'_> {
     /// Ask one device after the other, and hand back those that stayed silent.
     fn ask_in_turn(
         &mut self,
-        devices: &[String],
+        devices: &[Device],
         timeout_s: u32,
-    ) -> Result<Vec<String>, RestError> {
+    ) -> Result<Vec<Device>, RestError> {
         let mut silent = Vec::new();
         for device in devices {
             let mut answered = self.query_node(device, timeout_s);
@@ -568,7 +601,7 @@ impl Sweep<'_> {
                 Ok(true) => {}
                 Ok(false) => silent.push(device.clone()),
                 Err(RestError::Protocol(detail)) => {
-                    log::debug!("Node {} could not be queried: {}", device, detail);
+                    log::debug!("Node {} could not be queried: {}", device.address, detail);
                     silent.push(device.clone());
                 }
                 Err(error) => return Err(error),
@@ -579,12 +612,18 @@ impl Sweep<'_> {
 
     /// One node's task, its result handed over on completion. Whether the node
     /// answered in time.
-    fn query_node(&mut self, destination: &str, timeout_s: u32) -> Result<bool, RestError> {
+    fn query_node(&mut self, device: &Device, timeout_s: u32) -> Result<bool, RestError> {
+        let types: Vec<&str> = self
+            .types
+            .iter()
+            .copied()
+            .filter(|name| device.answers(name))
+            .collect();
         let id = self.client.post_action(
             "getNetworkDiagnosticTask",
             json!({
-                "destination": destination,
-                "types": self.types,
+                "destination": device.address,
+                "types": types,
                 "timeout": timeout_s,
             }),
         )?;
@@ -595,7 +634,7 @@ impl Sweep<'_> {
             _ => {
                 log::debug!(
                     "Node {} did not answer within {} s: its task ended {}",
-                    destination,
+                    device.address,
                     timeout_s,
                     outcome.status
                 );
@@ -1310,6 +1349,7 @@ mod tests {
     const CHILD: &str = "2a55d952bc7b4008";
     const SLEEPY: &str = "51ee900000000000";
     const DEAD: &str = "dead000000000000";
+    const BORDER_ROUTER: &str = "b0de000000000000";
 
     /// The renamed types, as a build since the rename and one before it refuse them.
     const OLD_NAMES: &[&str] = &["eui64", "version"];
@@ -1394,8 +1434,13 @@ mod tests {
                 }
                 ("GET", "/api/devices") => {
                     let device = |ext: &str, created: &str, updated: Option<&str>| {
-                        let router = matches!(ext, LEADER | DEAD);
-                        json!({ "id": ext, "type": "threadDevice", "attributes": {
+                        let router = matches!(ext, LEADER | DEAD | BORDER_ROUTER);
+                        let kind = if ext == BORDER_ROUTER {
+                            "threadBorderRouter"
+                        } else {
+                            "threadDevice"
+                        };
+                        json!({ "id": ext, "type": kind, "attributes": {
                             "extAddress": ext, "created": created, "updated": updated,
                             "mode": { "rxOnWhenIdle": router, "fullThreadDevice": router,
                                       "fullNetworkData": router } } })
@@ -1406,6 +1451,7 @@ mod tests {
                         child["attributes"]["mlEidIid"] = json!("0000000000000000");
                     }
                     let devices = [
+                        device(BORDER_ROUTER, before, Some(now)),
                         device(DEAD, before, Some("2026-12-25T22:13:23+00:00")),
                         device(SLEEPY, before, Some(now)),
                         child,
@@ -1472,7 +1518,10 @@ mod tests {
         macs.sort();
         // Everyone who answered, and the stale item the router still held,
         // which was read in the final pass.
-        assert_eq!(macs, vec![CHILD, SLEEPY, "5741133700000000", LEADER]);
+        assert_eq!(
+            macs,
+            vec![CHILD, SLEEPY, "5741133700000000", LEADER, BORDER_ROUTER]
+        );
 
         assert_eq!(posted(&router, "updateDeviceCollectionTask").len(), 1);
         assert!(router
@@ -1480,10 +1529,10 @@ mod tests {
             .iter()
             .any(|r| r.method == "DELETE" && r.path == "/api/diagnostics"));
         // Every type asked for is one the border router knows.
-        let task = &posted(&router, "getNetworkDiagnosticTask")[0];
-        let types = task["types"].as_array().unwrap();
-        assert_eq!(types.len(), DIAGNOSTIC_TYPES.len());
-        assert!(types.iter().any(|t| t == "eui") && !types.iter().any(|t| t == "eui64"));
+        for task in posted(&router, "getNetworkDiagnosticTask") {
+            let types = task["types"].as_array().unwrap();
+            assert!(types.iter().any(|t| t == "eui") && !types.iter().any(|t| t == "eui64"));
+        }
     }
 
     #[test]
@@ -1491,7 +1540,7 @@ mod tests {
         let router = collection_router(0, OLD_NAMES);
         assert_eq!(
             collected(&router),
-            vec![LEADER, CHILD, SLEEPY, "5741133700000000"]
+            vec![LEADER, BORDER_ROUTER, CHILD, SLEEPY, "5741133700000000"]
         );
         // Those that answer are asked once, and the others again when everyone has had a turn.
         // Of those whose address is known, the one not heard from lately comes last.
@@ -1499,7 +1548,28 @@ mod tests {
             .iter()
             .map(|task| task["destination"].clone())
             .collect();
-        assert_eq!(asked, vec![LEADER, SLEEPY, DEAD, CHILD, SLEEPY, DEAD]);
+        assert_eq!(
+            asked,
+            vec![LEADER, SLEEPY, BORDER_ROUTER, DEAD, CHILD, SLEEPY, DEAD]
+        );
+    }
+
+    #[test]
+    fn a_device_is_not_asked_for_what_it_never_answers() {
+        let router = collection_router(0, OLD_NAMES);
+        collected(&router);
+        let not_asked = |device: &str| -> Vec<&str> {
+            let tasks = posted(&router, "getNetworkDiagnosticTask");
+            let task = tasks.iter().find(|task| task["destination"] == device);
+            let types = task.unwrap()["types"].as_array().unwrap().clone();
+            let missing = |name: &&&str| !types.contains(&json!(name));
+            DIAGNOSTIC_TYPES.iter().filter(missing).copied().collect()
+        };
+        assert_eq!(not_asked(LEADER), vec!["timeout"]);
+        assert_eq!(
+            not_asked(CHILD),
+            vec!["connectivity", "route", "childTable", "maxChildTimeout"]
+        );
     }
 
     #[test]
@@ -1514,12 +1584,12 @@ mod tests {
         let router = collection_router(0, NEW_NAMES);
         assert_eq!(
             collected(&router),
-            vec![LEADER, CHILD, SLEEPY, "5741133700000000"]
+            vec![LEADER, BORDER_ROUTER, CHILD, SLEEPY, "5741133700000000"]
         );
         let tasks = posted(&router, "getNetworkDiagnosticTask");
         let refused = |task: &Value| task["types"].as_array().unwrap().contains(&json!("eui"));
         // One refusal, and every task after it in the names the router takes.
-        assert_eq!(tasks.len(), 7);
+        assert_eq!(tasks.len(), 8);
         assert!(refused(&tasks[0]) && !tasks[1..].iter().any(refused));
     }
 
