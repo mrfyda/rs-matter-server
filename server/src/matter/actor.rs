@@ -1093,6 +1093,36 @@ mod tests {
         );
     }
 
+    /// The monitor looks at a node again when a request to it was not answered.
+    /// An operation that is about no node says nothing of any.
+    #[test]
+    fn a_node_that_lets_an_operation_time_out_is_not_resolving() {
+        let write = MatterOp::WriteAttribute {
+            node_id: 1,
+            endpoint: 1,
+            cluster: 6,
+            attribute: 0,
+            value: TlvNode::Struct(Vec::new()),
+            timed_timeout_ms: None,
+        };
+        let invoke = MatterOp::Invoke {
+            node_id: 1,
+            endpoint: 1,
+            cluster: 6,
+            command: 1,
+            payload: TlvNode::Struct(Vec::new()),
+            timed_timeout_ms: None,
+            response_names: BTreeMap::new(),
+        };
+        for op in [write, invoke, MatterOp::Ping { node_id: 1 }] {
+            assert_eq!(op.timeout_code(), ErrorCode::NodeNotResolving, "{op:?}");
+        }
+        let label = MatterOp::SetFabricLabel { label: "".into() };
+        for op in [MatterOp::FabricInfo, label] {
+            assert_eq!(op.timeout_code(), ErrorCode::SdkStackError, "{op:?}");
+        }
+    }
+
     #[test]
     fn a_stopped_controller_reports_an_sdk_error() {
         let (handle, rx) = channel();

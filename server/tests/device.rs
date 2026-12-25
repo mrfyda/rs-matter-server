@@ -321,6 +321,49 @@ fn commands_keep_their_order_when_a_packet_is_lost() {
     });
 }
 
+/// Send a timed request to a light that has just lost power, and return the
+/// error code of the answer.
+fn asked_of_a_lost_light(command: &str, mut args: Value) -> Value {
+    let light = light();
+    let lose_next = Arc::new(AtomicBool::new(false));
+    let device = mesh(light, Duration::ZERO, lose_next.clone());
+    let (_, server) = server(device);
+    block_on(async {
+        let mut client = Client::commission(server, device).await;
+        Timer::after(Duration::from_millis(500)).await;
+        args["node_id"] = json!(client.node_id);
+        args["timed_request_timeout_ms"] = json!(5000);
+        lose_next.store(true, Ordering::SeqCst);
+        client.send("timed", command, args).await;
+        let lose_all = async {
+            loop {
+                lose_next.store(true, Ordering::SeqCst);
+                Timer::after(Duration::from_millis(1)).await;
+            }
+        };
+        or(client.answers(1), lose_all).await[0]["error_code"].clone()
+    })
+}
+
+/// A timed request starts with a handshake of its own, which is then what goes
+/// unanswered.
+#[test]
+fn a_timed_command_nobody_answers_is_not_resolving() {
+    let args = json!({
+        "endpoint_id": 1,
+        "cluster_id": 6,
+        "command_name": "On",
+        "payload": {},
+    });
+    assert_eq!(asked_of_a_lost_light("device_command", args), json!(4));
+}
+
+#[test]
+fn a_timed_write_nobody_answers_is_not_resolving() {
+    let args = json!({ "attribute_path": "0/40/5", "value": "lamp" });
+    assert_eq!(asked_of_a_lost_light("write_attribute", args), json!(4));
+}
+
 /// The light is subscribed to, and what it says of itself reaches the client.
 #[test]
 fn a_change_is_reported_by_the_device_itself() {

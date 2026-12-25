@@ -577,6 +577,102 @@ mod tests {
         assert_eq!(first_answer(5), None);
     }
 
+    /// The device may drop the first subscription as soon as it is asked for
+    /// another, so if it is lost at that moment neither can be counted on.
+    #[test]
+    fn a_sleepy_node_lost_while_asked_again_is_not_taken_to_be_reporting() {
+        let (context, requests) = monitored(1);
+        let driver = async {
+            let (_, request) = next_subscribed(&requests).await;
+            request.answer(Ok(actor::MatterOutcome::Subscribed(
+                crate::matter::interaction::Subscription {
+                    subscription_id: 1,
+                    max_interval_secs: 60,
+                    attributes: bulb(2),
+                },
+            )));
+            let (_, request) = next_subscribed(&requests).await;
+            // Being asked again is nothing a client has to know of.
+            assert!(context.nodes.get(1).unwrap().available);
+            request.answer(Err(ApiError::node_not_resolving(1)));
+            async_io::Timer::after(Duration::from_millis(50)).await;
+            assert!(!context.nodes.get(1).unwrap().available);
+            assert!(!context.subscriptions.is_live(1));
+
+            context.look_at(1);
+            next_subscribed(&requests).await;
+        };
+        block_on(or(driver, run(context.clone(), quick())));
+    }
+
+    /// Have `nodes` fail their first visit, so that none is due for a while.
+    async fn all_fail_once(nodes: u64, requests: &async_channel::Receiver<actor::Request>) {
+        for _ in 0..nodes {
+            let (id, request) = next_subscribed(requests).await;
+            request.answer(Err(ApiError::node_not_resolving(id)));
+        }
+        async_io::Timer::after(Duration::from_millis(50)).await;
+        assert!(requests.is_empty());
+    }
+
+    /// Lamps that all come back after a power cut wait for room, and then get
+    /// their turn in the order they came. A node that checks in cannot wait.
+    #[test]
+    fn nodes_to_look_at_wait_for_room_but_one_that_checks_in_does_not() {
+        let (context, requests) = monitored(7);
+        let driver = async {
+            all_fail_once(7, &requests).await;
+            for id in [6, 5, 4, 3, 2, 1] {
+                context.look_at(id);
+            }
+            let mut visits = Vec::new();
+            for expected in [6, 5, 4, 3] {
+                let (id, request) = next_subscribed(&requests).await;
+                assert_eq!(id, expected);
+                visits.push(request);
+            }
+            async_io::Timer::after(Duration::from_millis(100)).await;
+            assert!(requests.is_empty(), "more than {NODES_AT_ONCE} at once");
+
+            context.note_check_in(7, std::time::SystemTime::now());
+            let (id, request) = next_subscribed(&requests).await;
+            assert_eq!(id, 7);
+            request.answer(Err(ApiError::node_not_resolving(7)));
+
+            let mut last = Vec::new();
+            for (visit, expected) in visits.into_iter().zip([2, 1]) {
+                visit.answer(Err(ApiError::node_not_resolving(0)));
+                let (id, request) = next_subscribed(&requests).await;
+                assert_eq!(id, expected);
+                last.push(request);
+            }
+        };
+        block_on(or(driver, run(context.clone(), quick())));
+    }
+
+    #[test]
+    fn nodes_to_look_at_are_spaced_out() {
+        let (context, requests) = monitored(3);
+        let config = MonitorConfig {
+            stagger: Duration::from_millis(100),
+            ..MonitorConfig::default()
+        };
+        let driver = async {
+            all_fail_once(3, &requests).await;
+            async_io::Timer::after(config.stagger).await;
+            let started = Instant::now();
+            for id in 1..=3 {
+                context.look_at(id);
+            }
+            let (_, _first) = next_subscribed(&requests).await;
+            assert!(started.elapsed() < config.stagger, "there was room");
+            let (_, _second) = next_subscribed(&requests).await;
+            let (_, _third) = next_subscribed(&requests).await;
+            assert!(started.elapsed() >= 2 * config.stagger);
+        };
+        block_on(or(driver, run(context.clone(), config)));
+    }
+
     /// Whether a failure means "could not reach it" — which must not be
     /// followed by a read that would pay the same cost again — or "reached it
     /// and it said no", which polling can still work around.
