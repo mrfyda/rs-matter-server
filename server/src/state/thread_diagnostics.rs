@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -366,14 +367,12 @@ impl Run {
         self.collection.state.lock().unwrap().batch.source = ThreadDiagnosticsSource::OtbrRest;
 
         let client = Client::for_base_url(&capability.base_url);
-        let last_published = Mutex::new(Instant::now());
-        let result = otbr_rest::collect(&client, &capability, &|node| {
-            self.add_node(node);
-            let mut last = last_published.lock().unwrap();
-            if last.elapsed() >= PROGRESS_INTERVAL {
-                *last = Instant::now();
-                self.publish(self.collection.snapshot());
-            }
+        let result = thread::scope(|scope| {
+            let (found, nodes) = mpsc::channel();
+            scope.spawn(|| self.announce(nodes));
+            otbr_rest::collect(&client, &capability, &|node| {
+                let _ = found.send(node);
+            })
         });
 
         match result {
@@ -401,6 +400,31 @@ impl Run {
                     ThreadDiagnosticsSource::OtbrRest,
                     Some(error.partial_reason()),
                 );
+            }
+        }
+    }
+
+    /// Record nodes as they arrive, and announce each within `PROGRESS_INTERVAL`.
+    fn announce(&self, nodes: mpsc::Receiver<ThreadDiagnosticsNode>) {
+        let mut published = Instant::now();
+        let mut unpublished = false;
+        loop {
+            let wait = if unpublished {
+                PROGRESS_INTERVAL.saturating_sub(published.elapsed())
+            } else {
+                Duration::MAX
+            };
+            match nodes.recv_timeout(wait) {
+                Ok(node) => {
+                    self.add_node(node);
+                    unpublished = true;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.publish(self.collection.snapshot());
+                    published = Instant::now();
+                    unpublished = false;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }
@@ -559,6 +583,56 @@ mod tests {
             .filter(|r| r.path == "/node")
             .count();
         assert_eq!(probes_before, probes_after);
+    }
+
+    #[test]
+    fn nodes_are_announced_while_a_silent_one_is_waited_for() {
+        let answers = Arc::new(Mutex::new(false));
+        let router = {
+            let answers = answers.clone();
+            MockBorderRouter::start(move |request| {
+                let task = |id: &str| (200, json!({ "data": [{ "id": id }] }).to_string());
+                let status = |status: &str| {
+                    let result = json!({ "data": { "id": "item" } });
+                    let data = json!({ "attributes": { "status": status },
+                                       "relationships": { "result": result } });
+                    (200, json!({ "data": data }).to_string())
+                };
+                match request.path.as_str() {
+                    "/node" => (200, node_json()),
+                    "/api/actions" if request.body.contains("2a55d952bc7b4008") => task("silent"),
+                    "/api/actions" => task("done"),
+                    "/api/actions/silent" if !*answers.lock().unwrap() => status("active"),
+                    path if path.starts_with("/api/actions/") => status("completed"),
+                    "/api/devices" => (
+                        200,
+                        json!([{ "extAddress": "96518e5497d5b9f3" },
+                               { "extAddress": "2a55d952bc7b4008" }])
+                        .to_string(),
+                    ),
+                    "/api/diagnostics/item" => {
+                        (200, json!({ "extAddress": "96518e5497d5b9f3" }).to_string())
+                    }
+                    "/api/diagnostics" => (200, "[]".into()),
+                    _ => (404, String::new()),
+                }
+            })
+        };
+        let cache = ThreadDiagnosticsCache::with_rest_port(router.port);
+        let events = Arc::new(EventBus::new());
+        let received = events.subscribe();
+        let collection = cache.collection(&network(&["127.0.0.1"]), events, false);
+
+        block_on(collection.first_batch(PROGRESS_INTERVAL * 2));
+        assert!(!collection.is_finished());
+        let published = drain(&received);
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0]["partialReason"], json!("in_progress"));
+        assert_eq!(published[0]["nodes"].as_array().unwrap().len(), 1);
+
+        *answers.lock().unwrap() = true;
+        block_on(collection.first_batch(Duration::from_secs(5)));
+        assert!(collection.is_finished());
     }
 
     #[test]

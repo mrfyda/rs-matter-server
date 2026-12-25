@@ -20,10 +20,10 @@
 //! (`src/rest/names.hpp` and `diagnostic_types.hpp`), not the reference's,
 //! where the two disagree.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,13 +42,15 @@ pub const DEFAULT_PORT: u16 = 8081;
 /// network, most of which do not serve REST at all, so it is kept short.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often a task is asked whether it has settled.
+/// How often a task is asked whether it has settled, at first and at most.
+const FIRST_POLL: Duration = Duration::from_millis(50);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// How long one node's task may take before it is given up on here. The
-/// border router is told to give up on the mesh side sooner, so this is the
-/// margin for it to notice and say so.
-const ACTION_TIMEOUT: Duration = Duration::from_secs(15);
-const DIAG_TASK_TIMEOUT_S: u32 = 10;
+/// How long a node has to answer, and how long a node that did not gets once
+/// all others were asked: long enough for a sleepy one to wake up.
+const FIRST_TIMEOUT_S: u32 = 3;
+const SECOND_TIMEOUT_S: u32 = 15;
+/// What the border router gets on top of a task's timeout, to say it passed.
+const ACTION_MARGIN: Duration = Duration::from_secs(5);
 /// The device-directory refresh walks every router, so it is allowed longer.
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(20);
 const DISCOVER_TASK_TIMEOUT_S: u32 = 15;
@@ -57,12 +59,6 @@ const DISCOVER_TASK_TIMEOUT_S: u32 = 15;
 const DISCOVER_MAX_AGE_S: u32 = 30;
 const DISCOVER_MAX_RETRIES: u32 = 5;
 const DISCOVER_DEVICE_COUNT: u32 = 64;
-/// A node whose task stops is usually a mesh that was busy, so it is asked
-/// again — and then skipped, so one silent node never holds up the sweep.
-const ATTEMPTS_PER_NODE: usize = 3;
-/// Tasks in flight at once. The border router runs them one at a time anyway;
-/// this bounds how many are queued on it.
-const MAX_CONCURRENT: usize = 4;
 
 /// What every node is asked for: the types `translate_node` decodes, named as
 /// ot-br-posix names them. The border router recognises 27 in total and
@@ -150,7 +146,8 @@ pub struct Capability {
 /// How a settled task ended, and where its result is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionOutcome {
-    /// `completed`, `stopped` (the mesh-side timeout) or `failed`.
+    /// `completed`, `stopped` or `failed`. A silent node's task may end as any
+    /// of them: before v2026.11.0 also `completed`, with no result.
     pub status: String,
     /// The diagnostics item a completed task produced.
     pub result_id: Option<String>,
@@ -297,6 +294,7 @@ impl Client {
             .and_then(|result| result.get("data"))
             .and_then(|data| data.get("id"))
             .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
             .map(str::to_string);
         Ok(ActionOutcome { status, result_id })
     }
@@ -307,6 +305,7 @@ impl Client {
     /// poll: the work is done, and discarding it would only mean asking again.
     pub fn settle_action(&self, id: &str, timeout: Duration) -> Result<ActionOutcome, RestError> {
         let deadline = Instant::now() + timeout;
+        let mut pause = FIRST_POLL;
         loop {
             let outcome = self.action_status(id)?;
             if matches!(outcome.status.as_str(), "completed" | "stopped" | "failed") {
@@ -318,7 +317,8 @@ impl Client {
                     id, outcome.status, timeout
                 )));
             }
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(pause);
+            pause = (pause * 2).min(POLL_INTERVAL);
         }
     }
 
@@ -405,7 +405,7 @@ fn transport_error(method: &str, path: &str, error: ureq::Error) -> RestError {
 pub fn collect(
     client: &Client,
     capability: &Capability,
-    on_node: &(dyn Fn(ThreadDiagnosticsNode) + Sync),
+    on_node: &dyn Fn(ThreadDiagnosticsNode),
 ) -> Result<(), RestError> {
     match capability.diagnostics_api {
         DiagnosticsApi::None => Err(RestError::Protocol(
@@ -423,11 +423,14 @@ pub fn collect(
     }
 }
 
-/// The collection API: refresh the device directory, then one task per
-/// device, a few at a time, each node handed over as its task completes.
+/// The collection API: one task per device in the device directory, one after
+/// the other, each node handed over as its task completes.
+///
+/// The border router works on one task at a time, and a task's timeout also
+/// runs while it is queued: behind a silent node, others would never be asked.
 fn collect_via_tasks(
     client: &Client,
-    on_node: &(dyn Fn(ThreadDiagnosticsNode) + Sync),
+    on_node: &dyn Fn(ThreadDiagnosticsNode),
 ) -> Result<(), RestError> {
     // Best effort: a build that serves the read side but refuses the DELETE
     // must not fail every sweep. Stale items then sit beside fresh ones, and
@@ -435,6 +438,16 @@ fn collect_via_tasks(
     if let Err(error) = client.clear_diagnostics() {
         log::debug!("Could not clear the border router's diagnostics: {}", error);
     }
+
+    // The refresh waits up to 15 s for a router that has just gone, so the
+    // devices the directory already lists are asked before it.
+    let mut sweep = Sweep {
+        client,
+        on_node,
+        produced: BTreeSet::new(),
+    };
+    let known = listed_devices(client)?;
+    let mut silent = sweep.ask_in_turn(&known, FIRST_TIMEOUT_S)?;
 
     let discovery = client.post_action(
         "updateDeviceCollectionTask",
@@ -453,34 +466,18 @@ fn collect_via_tasks(
         );
     }
 
-    let destinations: VecDeque<String> = client
-        .devices()?
-        .iter()
-        .filter_map(|device| string(attributes_of(device)?, "extAddress"))
-        .collect();
-    let device_count = destinations.len();
-
-    let queue = Mutex::new(destinations);
-    let produced: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    let workers = MAX_CONCURRENT.min(device_count).max(1);
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                let Some(destination) = queue.lock().unwrap().pop_front() else {
-                    break;
-                };
-                query_node(client, &destination, on_node, &produced);
-            });
-        }
-    });
+    let mut found = listed_devices(client)?;
+    let device_count = found.len();
+    found.retain(|device| !known.contains(device));
+    silent.extend(sweep.ask_in_turn(&found, FIRST_TIMEOUT_S)?);
+    sweep.ask_in_turn(&silent, SECOND_TIMEOUT_S)?;
 
     // Whatever the per-task reads missed — an item a retry produced after
     // the first attempt was given up on, say.
-    let produced = produced.into_inner().unwrap();
     let mut missed = 0;
     for entry in client.diagnostics_collection()? {
         let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
-        if produced.contains(id) {
+        if sweep.produced.contains(id) {
             continue;
         }
         if let Some(node) = translate_item(&entry) {
@@ -488,7 +485,7 @@ fn collect_via_tasks(
             on_node(node);
         }
     }
-    if device_count > 0 && produced.is_empty() && missed == 0 {
+    if device_count > 0 && sweep.produced.is_empty() && missed == 0 {
         // An empty mesh and a mesh nothing answered for look the same in the
         // batch; the log tells them apart.
         log::warn!(
@@ -499,58 +496,91 @@ fn collect_via_tasks(
     Ok(())
 }
 
-/// One node's task, tried a few times, its result handed over on completion.
-fn query_node(
-    client: &Client,
-    destination: &str,
-    on_node: &(dyn Fn(ThreadDiagnosticsNode) + Sync),
-    produced: &Mutex<BTreeSet<String>>,
-) {
-    for attempt in 1..=ATTEMPTS_PER_NODE {
-        let settled = client
-            .post_action(
-                "getNetworkDiagnosticTask",
-                json!({
-                    "destination": destination,
-                    "types": DIAGNOSTIC_TYPES,
-                    "timeout": DIAG_TASK_TIMEOUT_S,
-                }),
-            )
-            .and_then(|id| client.settle_action(&id, ACTION_TIMEOUT));
-        match settled {
-            Ok(outcome) if outcome.status == "completed" => {
-                let Some(result_id) = outcome.result_id else {
-                    log::debug!("Node {} completed with no result item", destination);
-                    return;
-                };
-                match client.diagnostic(&result_id) {
-                    Ok(item) => {
-                        produced.lock().unwrap().insert(result_id);
-                        if let Some(node) = translate_item(&item) {
-                            on_node(node);
-                        }
-                    }
-                    Err(error) => {
-                        log::debug!("Node {}'s result could not be read: {}", destination, error)
-                    }
+/// The devices in the directory that can be asked. The one heard from last is
+/// first, as a device that is gone stays listed but is not updated, and of
+/// those heard from together the ones that are always awake.
+fn listed_devices(client: &Client) -> Result<Vec<String>, RestError> {
+    let mut devices = client.devices()?;
+    // A task goes to this address, which is zero until the border router learns it.
+    devices.retain(|device| {
+        let address = attributes_of(device).and_then(|attributes| string(attributes, "mlEidIid"));
+        address.as_deref() != Some("0000000000000000")
+    });
+    devices.sort_by_cached_key(|device| {
+        let attributes = attributes_of(device)?;
+        // A device listed for the first time has not been updated yet.
+        let heard = string(attributes, "updated").or_else(|| string(attributes, "created"));
+        let mode = attributes.get("mode").and_then(Value::as_object);
+        let awake = mode.and_then(|mode| flag(mode, &["rxOnWhenIdle"]));
+        Some(Reverse((heard, awake)))
+    });
+    Ok(devices
+        .iter()
+        .filter_map(|device| string(attributes_of(device)?, "extAddress"))
+        .collect())
+}
+
+/// One pass over the mesh through the task API.
+struct Sweep<'a> {
+    client: &'a Client,
+    on_node: &'a dyn Fn(ThreadDiagnosticsNode),
+    /// The diagnostics items our own tasks produced.
+    produced: BTreeSet<String>,
+}
+
+impl Sweep<'_> {
+    /// Ask one device after the other, and hand back those that stayed silent.
+    fn ask_in_turn(
+        &mut self,
+        devices: &[String],
+        timeout_s: u32,
+    ) -> Result<Vec<String>, RestError> {
+        let mut silent = Vec::new();
+        for device in devices {
+            match self.query_node(device, timeout_s) {
+                Ok(true) => {}
+                Ok(false) => silent.push(device.clone()),
+                Err(RestError::Protocol(detail)) => {
+                    log::debug!("Node {} could not be queried: {}", device, detail);
+                    silent.push(device.clone());
                 }
-                return;
+                Err(error) => return Err(error),
             }
-            Ok(outcome) => log::debug!(
-                "Node {} ended {} (attempt {}/{})",
-                destination,
-                outcome.status,
-                attempt,
-                ATTEMPTS_PER_NODE
-            ),
-            Err(error) => log::debug!(
-                "Node {} could not be queried (attempt {}/{}): {}",
-                destination,
-                attempt,
-                ATTEMPTS_PER_NODE,
-                error
-            ),
         }
+        Ok(silent)
+    }
+
+    /// One node's task, its result handed over on completion. Whether the node
+    /// answered in time.
+    fn query_node(&mut self, destination: &str, timeout_s: u32) -> Result<bool, RestError> {
+        let id = self.client.post_action(
+            "getNetworkDiagnosticTask",
+            json!({
+                "destination": destination,
+                "types": DIAGNOSTIC_TYPES,
+                "timeout": timeout_s,
+            }),
+        )?;
+        let timeout = Duration::from_secs(timeout_s.into()) + ACTION_MARGIN;
+        let outcome = self.client.settle_action(&id, timeout)?;
+        let result_id = match outcome.result_id {
+            Some(result_id) if outcome.status == "completed" => result_id,
+            _ => {
+                log::debug!(
+                    "Node {} did not answer within {} s: its task ended {}",
+                    destination,
+                    timeout_s,
+                    outcome.status
+                );
+                return Ok(false);
+            }
+        };
+        let item = self.client.diagnostic(&result_id)?;
+        self.produced.insert(result_id);
+        if let Some(node) = translate_item(&item) {
+            (self.on_node)(node);
+        }
+        Ok(true)
     }
 }
 
@@ -1011,8 +1041,7 @@ pub mod mock {
 mod tests {
     use super::mock::{MockBorderRouter, Seen};
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::Mutex;
 
     /// A node as the current build's collection API renders it: the example
     /// in ot-br-posix's own OpenAPI file, trimmed to what this reads.
@@ -1249,67 +1278,105 @@ mod tests {
         );
     }
 
-    /// A border router speaking the collection API, scripted end to end: the
-    /// device refresh, one task per device settling after one `pending` poll,
-    /// and the items those tasks point at.
-    fn collection_router() -> MockBorderRouter {
-        let tasks = Arc::new(AtomicUsize::new(0));
+    const LEADER: &str = "96518e5497d5b9f3";
+    const CHILD: &str = "2a55d952bc7b4008";
+    const SLEEPY: &str = "51ee900000000000";
+    const DEAD: &str = "dead000000000000";
+
+    /// A second of a task's timeout, sped up.
+    const SECOND: Duration = Duration::from_millis(10);
+
+    /// A border router speaking the collection API, scripted end to end: the device refresh, from
+    /// which it learns the address of `CHILD`, one task per device, and the items those tasks
+    /// point at. As ot-br-posix does, it works on one task at a time and counts a task's timeout
+    /// from the moment it was posted. `busy` is how many seconds of someone else's tasks are ahead
+    /// of ours.
+    fn collection_router(busy: u32) -> MockBorderRouter {
+        let free_at = Mutex::new(None);
+        let settles: Mutex<Vec<(Instant, Value)>> = Mutex::new(Vec::new());
+        let refreshed = Mutex::new(false);
         MockBorderRouter::start(move |request: &Seen| {
             match (request.method.as_str(), request.path.as_str()) {
                 ("GET", "/node") => (200, node_json()),
                 ("DELETE", "/api/diagnostics") => (204, String::new()),
                 ("POST", "/api/actions") => {
                     let body: Value = serde_json::from_str(&request.body).unwrap();
-                    let kind = body["data"][0]["type"].as_str().unwrap().to_string();
-                    let destination = body["data"][0]["attributes"]["destination"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
-                    let n = tasks.fetch_add(1, Ordering::Relaxed);
-                    // The task id carries what it is for, so the poll can
-                    // answer without state.
-                    let id = format!("task-{}-{}-{}", n, kind, destination);
+                    let kind = body["data"][0]["type"].as_str().unwrap();
+                    let attributes = &body["data"][0]["attributes"];
+                    let now = Instant::now();
+                    let settled = if kind == "updateDeviceCollectionTask" {
+                        *refreshed.lock().unwrap() = true;
+                        (now, json!({ "attributes": { "status": "completed" } }))
+                    } else {
+                        let destination = attributes["destination"].as_str().unwrap();
+                        let deadline =
+                            now + SECOND * attributes["timeout"].as_u64().unwrap() as u32;
+                        let mut free_at = free_at.lock().unwrap();
+                        let start = free_at.unwrap_or(now + SECOND * busy).max(now);
+                        let answer = match destination {
+                            DEAD => None,
+                            SLEEPY => Some(start + SECOND * 12),
+                            _ => Some(start),
+                        };
+                        match answer {
+                            _ if start >= deadline => {
+                                (deadline, json!({ "attributes": { "status": "stopped" } }))
+                            }
+                            Some(answer) if answer < deadline => {
+                                *free_at = Some(answer);
+                                (
+                                    answer,
+                                    json!({ "attributes": { "status": "completed" },
+                                            "relationships": { "result": { "data": {
+                                                "type": "diagnostics",
+                                                "id": format!("diag-{}", destination) } } } }),
+                                )
+                            }
+                            _ => {
+                                *free_at = Some(deadline);
+                                (deadline, json!({ "attributes": { "status": "failed" } }))
+                            }
+                        }
+                    };
+                    let mut settles = settles.lock().unwrap();
+                    settles.push(settled);
+                    let id = format!("task-{}", settles.len() - 1);
                     (
                         200,
                         json!({ "data": [{ "type": kind, "id": id }] }).to_string(),
                     )
                 }
                 ("GET", path) if path.starts_with("/api/actions/task-") => {
-                    let id = path.trim_start_matches("/api/actions/");
-                    let destination = id.rsplit('-').next().unwrap_or("");
-                    if id.contains("updateDeviceCollectionTask") {
-                        return (
-                            200,
-                            json!({ "data": { "id": id, "type": "updateDeviceCollectionTask",
-                                     "attributes": { "status": "completed" } } })
-                            .to_string(),
-                        );
-                    }
-                    let status = if destination == "dead000000000000" {
-                        "stopped"
+                    let n: usize = path["/api/actions/task-".len()..].parse().unwrap();
+                    let (at, outcome) = settles.lock().unwrap()[n].clone();
+                    let data = if Instant::now() < at {
+                        json!({ "attributes": { "status": "active" } })
                     } else {
-                        "completed"
+                        outcome
                     };
-                    let mut item = json!({ "data": { "id": id, "type": "getNetworkDiagnosticTask",
-                                            "attributes": { "status": status } } });
-                    if status == "completed" {
-                        item["data"]["relationships"] = json!({ "result": { "data": { "type": "diagnostics",
-                                                           "id": format!("diag-{}", destination) } } });
-                    }
-                    (200, item.to_string())
+                    (200, json!({ "data": data }).to_string())
                 }
-                ("GET", "/api/devices") => (
-                    200,
-                    json!({ "data": [
-                        { "id": "96518e5497d5b9f3", "type": "threadBorderRouter",
-                          "attributes": { "extAddress": "96518e5497d5b9f3", "role": "leader" } },
-                        { "id": "2a55d952bc7b4008", "type": "threadDevice",
-                          "attributes": { "extAddress": "2a55d952bc7b4008", "role": "child" } },
-                        { "id": "dead000000000000", "type": "threadDevice",
-                          "attributes": { "extAddress": "dead000000000000", "role": "child" } }
-                    ] })
-                    .to_string(),
-                ),
+                ("GET", "/api/devices") => {
+                    let device = |ext: &str, created: &str, updated: Option<&str>| {
+                        let router = matches!(ext, LEADER | DEAD);
+                        json!({ "id": ext, "type": "threadDevice", "attributes": {
+                            "extAddress": ext, "created": created, "updated": updated,
+                            "mode": { "rxOnWhenIdle": router, "fullThreadDevice": router,
+                                      "fullNetworkData": router } } })
+                    };
+                    let (before, now) = ("2026-12-25T22:13:05+00:00", "2026-12-25T22:22:59+00:00");
+                    let mut child = device(CHILD, now, None);
+                    if !*refreshed.lock().unwrap() {
+                        child["attributes"]["mlEidIid"] = json!("0000000000000000");
+                    }
+                    let devices = [
+                        device(DEAD, before, Some("2026-12-25T22:13:23+00:00")),
+                        device(SLEEPY, before, Some(now)),
+                        child,
+                        device(LEADER, before, Some(now)),
+                    ];
+                    (200, json!({ "data": devices }).to_string())
+                }
                 ("GET", path) if path.starts_with("/api/diagnostics/diag-") => {
                     let ext = path.trim_start_matches("/api/diagnostics/diag-");
                     (
@@ -1336,58 +1403,74 @@ mod tests {
         })
     }
 
-    #[test]
-    fn the_collection_api_is_driven_task_by_task() {
-        let router = collection_router();
+    /// The nodes a collection from `router` hands over, in order.
+    fn collected(router: &MockBorderRouter) -> Vec<String> {
         let client = Client::for_base_url(&router.base_url);
         let capability = client.probe().unwrap();
         assert_eq!(capability.diagnostics_api, DiagnosticsApi::Collection);
-
-        let nodes: Mutex<Vec<ThreadDiagnosticsNode>> = Mutex::new(Vec::new());
+        let macs = Mutex::new(Vec::new());
         collect(&client, &capability, &|node| {
-            nodes.lock().unwrap().push(node)
+            let mac = node.ext_mac_address.unwrap().to_lowercase();
+            macs.lock().unwrap().push(mac)
         })
         .unwrap();
+        macs.into_inner().unwrap()
+    }
 
-        let mut macs: Vec<String> = nodes
-            .lock()
-            .unwrap()
+    /// The attributes of every task of one kind `router` was given, in order.
+    fn posted(router: &MockBorderRouter, kind: &str) -> Vec<Value> {
+        router
+            .requests()
             .iter()
-            .map(|node| node.ext_mac_address.clone().unwrap())
-            .collect();
-        macs.sort();
-        // Two nodes answered, one never did (and was asked three times), and
-        // the stale item the router still held was read in the final pass.
-        assert_eq!(
-            macs,
-            vec!["2A55D952BC7B4008", "5741133700000000", "96518E5497D5B9F3"]
-        );
+            .filter(|request| request.method == "POST")
+            .map(|request| serde_json::from_str::<Value>(&request.body).unwrap())
+            .filter(|body| body["data"][0]["type"] == kind)
+            .map(|body| body["data"][0]["attributes"].clone())
+            .collect()
+    }
 
-        let requests = router.requests();
-        let posted = |kind: &str| {
-            requests
-                .iter()
-                .filter(|r| r.method == "POST" && r.body.contains(kind))
-                .count()
-        };
-        assert_eq!(posted("updateDeviceCollectionTask"), 1);
-        assert_eq!(posted("getNetworkDiagnosticTask"), 2 + ATTEMPTS_PER_NODE);
-        assert!(requests
+    #[test]
+    fn the_collection_api_is_driven_task_by_task() {
+        let router = collection_router(0);
+        let mut macs = collected(&router);
+        macs.sort();
+        // Everyone who answered, and the stale item the router still held,
+        // which was read in the final pass.
+        assert_eq!(macs, vec![CHILD, SLEEPY, "5741133700000000", LEADER]);
+
+        assert_eq!(posted(&router, "updateDeviceCollectionTask").len(), 1);
+        assert!(router
+            .requests()
             .iter()
             .any(|r| r.method == "DELETE" && r.path == "/api/diagnostics"));
         // Every type asked for is one the border router knows.
-        let task = requests
-            .iter()
-            .find(|r| r.method == "POST" && r.body.contains("getNetworkDiagnosticTask"))
-            .unwrap();
-        let body: Value = serde_json::from_str(&task.body).unwrap();
-        let types = body["data"][0]["attributes"]["types"].as_array().unwrap();
+        let task = &posted(&router, "getNetworkDiagnosticTask")[0];
+        let types = task["types"].as_array().unwrap();
         assert_eq!(types.len(), DIAGNOSTIC_TYPES.len());
         assert!(types.iter().any(|t| t == "eui") && !types.iter().any(|t| t == "eui64"));
+    }
+
+    #[test]
+    fn a_silent_device_keeps_nobody_waiting() {
+        let router = collection_router(0);
         assert_eq!(
-            body["data"][0]["attributes"]["timeout"],
-            json!(DIAG_TASK_TIMEOUT_S)
+            collected(&router),
+            vec![LEADER, CHILD, SLEEPY, "5741133700000000"]
         );
+        // Those that answer are asked once, and the others again when everyone has had a turn.
+        // Of those whose address is known, the one not heard from lately comes last.
+        let asked: Vec<Value> = posted(&router, "getNetworkDiagnosticTask")
+            .iter()
+            .map(|task| task["destination"].clone())
+            .collect();
+        assert_eq!(asked, vec![LEADER, SLEEPY, DEAD, CHILD, SLEEPY, DEAD]);
+    }
+
+    #[test]
+    fn a_task_stopped_behind_someone_elses_is_asked_again() {
+        let router = collection_router(10);
+        let macs = collected(&router);
+        assert!(macs.contains(&CHILD.to_string()) && macs.contains(&LEADER.to_string()));
     }
 
     #[test]
