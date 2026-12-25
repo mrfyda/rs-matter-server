@@ -26,6 +26,9 @@ const FEATURE_MAP_ATTRIBUTE: u32 = 65532;
 
 const REGISTER_CLIENT_COMMAND: u32 = 0;
 const UNREGISTER_CLIENT_COMMAND: u32 = 2;
+/// `ClientTypeEnum::Permanent`: a client that is always there to be checked in
+/// with.
+const CLIENT_TYPE_PERMANENT: u64 = 0;
 
 /// `LongIdleTimeSupport` in the ICD Management feature map.
 const FEATURE_LONG_IDLE_TIME: u64 = 0x4;
@@ -182,6 +185,7 @@ async fn register(node_id: u64, context: CallContext<'_>) -> Result<(), ApiError
                 (0, TlvNode::U64(fabric.node_id)),
                 (1, TlvNode::U64(fabric.node_id)),
                 (2, TlvNode::Bytes(key.clone())),
+                (4, TlvNode::U64(CLIENT_TYPE_PERMANENT)),
             ]),
             None,
             FieldKind::Other,
@@ -433,6 +437,23 @@ mod tests {
         assert_eq!(state["supported"], json!(true));
         assert_eq!(state["lit_supported"], json!(true));
         assert_eq!(state["registered"], json!(true));
+    }
+
+    #[test]
+    fn a_registration_has_every_field_a_device_requires() {
+        let context = test_context_with_device(|op| {
+            if let MatterOp::Invoke { payload, .. } = op {
+                let TlvNode::Struct(fields) = payload else {
+                    panic!("got {payload:?}");
+                };
+                let tags: Vec<_> = fields.iter().map(|(tag, _)| *tag).collect();
+                assert_eq!(tags, [0, 1, 2, 4]);
+            }
+            answers(op)
+        });
+        let args = Args::new(json!({ "node_id": 1 }));
+        block_on(register_icd(&args, call(&context))).unwrap();
+        assert!(holds_key(&context).is_some());
     }
 
     #[test]
