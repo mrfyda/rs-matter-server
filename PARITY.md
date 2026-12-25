@@ -59,7 +59,7 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `update_node` | ⚠️ | Invokes `AnnounceOTAProvider` on the node; the device then queries this server's OTA Provider cluster, where it is offered the version asked for and no other, downloads over BDX, and applies on its own schedule — visible as `attribute_updated` on the requestor's `UpdateState`. An image uploaded here is served as is. One only the ledger knows about is fetched from the vendor URL the ledger publishes, checked against the ledger's SHA-256 digest and its own OTA header, and stored before the device is told — so the call takes as long as that download. A mismatch on either check is refused with error 11 and a reason. |
 | `initiate_ota_upload` | ✅ | Single-use, client-bound, expiring ticket; the HTTP endpoint parses the OTA header and stores the image. |
 | `get_thread_border_routers` | ✅ | Passive `_meshcop._udp` browse reporting extended address, extended PAN id, network name, host name, addresses and vendor/model. |
-| `get_thread_diagnostics` | ⚠️ | Both forms answer in the reference's shape: `ext_pan_id` starts or joins that network's collection, waits up to 5 s, and returns the batch as it stands (or `null` when no discovered Border Router claims the network); the bare form returns the cache for every known network at once and refreshes behind it. Collection is over a Border Router's OpenThread REST API on port 8081, task by task, streaming `in_progress` batches as `thread_diagnostics_updated` and a complete one at the end; both the task API and the older one-shot `GET /diagnostics` are spoken. `force` bypasses the cache and re-probes, and only a *complete* batch is ever a cache hit. A network with no REST Border Router answers `source: "none"`, `partialReason: "no_credentials"`, as the reference does with neither source — MeshCoP is not spoken here. Unverified against a real Border Router: see the gaps below. |
+| `get_thread_diagnostics` | ⚠️ | Both forms answer in the reference's shape: `ext_pan_id` starts or joins that network's collection, waits up to 5 s, and returns the batch as it stands (or `null` when no discovered Border Router claims the network); the bare form returns the cache for every known network at once and refreshes behind it. Collection is over a Border Router's OpenThread REST API on port 8081, task by task, streaming `in_progress` batches as `thread_diagnostics_updated` and a complete one at the end; both the task API and the older one-shot `GET /diagnostics` are spoken. `force` bypasses the cache and re-probes, and only a *complete* batch is ever a cache hit. A network with no REST Border Router answers `source: "none"`, `partialReason: "no_credentials"`, as the reference does with neither source — MeshCoP is not spoken here. Not yet run against a physical Border Router: see the gaps below. |
 | `get_network_topology` | ✅ | Real graph derived from the nodes' Thread and Wi-Fi diagnostics: roles, neighbour links with per-direction LQI/RSSI, route-table fallback edges, unknown Thread neighbours, and synthetic Wi-Fi access points. `refresh` re-reads the diagnostics clusters. |
 | `send_webrtc_provider_command` | ⚠️ | The reference's four commands are invoked on the camera's provider cluster, over TCP, with payload fields resolved by name through the same metadata `device_command` uses. `originatingEndpointID` is always this server's own, whatever the client sends. The camera's reply arrives on the `WebRTCTransportRequestor` cluster this node hosts and reaches the client as `webrtc_callback`. Run against a virtual camera only; see gap 7. |
 | `subscribe_attribute` | ❌ | Error 9, matching the reference implementation (its docs call it a stub, but its dispatcher rejects it). |
@@ -219,15 +219,17 @@ What closing each one takes, and what it takes to prove closed, is in
 5. **Thread diagnostics have not met a Border Router.** Collection over the
    OpenThread REST API is built — probe `/node` on each Border Router's
    routable addresses, refresh the device directory, one
-   `getNetworkDiagnosticTask` per device with the type names ot-br-posix's
-   own source accepts, read each result item as it completes, and fall back
-   to the older `GET /diagnostics` on a build that predates the task API —
-   and it streams, publishing `in_progress` batches as nodes arrive and a
-   complete one when the sweep ends. All of it is exercised against a
-   scripted stand-in for the Border Router, built from ot-br-posix's OpenAPI
-   file and REST sources; none of it against the real thing, whose
-   timings, task failures and per-build quirks are what the stand-in
-   cannot know. See docs/HARDWARE-TESTING.md.
+   `getNetworkDiagnosticTask` per device with the type names that build of
+   ot-br-posix takes (two were renamed in v2026.08.0), read each result item
+   as it completes, and fall back to the older `GET /diagnostics` on a build
+   that predates the task API — and it streams, publishing `in_progress`
+   batches as nodes arrive and a complete one when the sweep ends. All of it
+   is exercised against a scripted stand-in for the Border Router. The task
+   API client was also run against `otbr-agent` itself, built from v2026.06.0,
+   v2026.12.0 and a later commit, with a simulated radio and a mesh of four
+   simulated devices, one of them sleepy and one of them killed. No physical
+   Border Router has been used, so real radio loss, large meshes and real
+   sleepy devices are what is left. See docs/HARDWARE-TESTING.md.
 
    **MeshCoP is not spoken.** The reference prefers it and it is the only way
    into a mesh behind an Apple or Google Border Router, which expose no REST

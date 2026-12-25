@@ -313,13 +313,20 @@ by `thread_diagnostics_updated` events and a final batch with no
 `partialReason` and one node per device, each with `extMacAddress`,
 `rloc16` and whatever else the device answered. Everything here was built
 against ot-br-posix's OpenAPI file and REST sources and a scripted stand-in,
-so what this run adds is the real border router: how long a task takes to
-settle, which devices' tasks end `stopped` and whether the retry catches
-them, and whether an older build is detected as the one-shot `GET
-/diagnostics` API. `Thread network <xp> has a REST border router at ...`
-in the log says which API was detected; a mesh where every task fails
-logs `none answered a diagnostic query`. The second ask within the hour must
-come back from the cache; `force=true` must probe and collect again.
+and the client was run against `otbr-agent` with a simulated radio, so what
+this run adds is a real mesh: how long a task takes to settle, which devices
+stay silent for the 3 s of the first round and whether the 15 s of the second
+catch them, and whether an older build is detected as the one-shot `GET
+/diagnostics` API. A silent device's task ends `failed`, or on a border router
+before v2026.11.0 `stopped` or `completed` without a result; all three are
+asked again. A device that is gone stays listed until the border router
+restarts, and must not delay the others by more than the 3 s: the final batch
+follows some 18 s later for each one that is gone, and up to 15 s later still
+while the border router has not yet noticed that a router has gone.
+`Thread network <xp> has a REST border router at ...` in the log says which
+API was detected; a mesh where every task fails logs `none answered a
+diagnostic query`. The second ask within the hour must come back from the
+cache; `force=true` must probe and collect again.
 
 ### The migration is real
 
