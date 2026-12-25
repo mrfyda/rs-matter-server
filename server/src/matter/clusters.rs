@@ -31,11 +31,15 @@ struct RawCluster {
     /// Event id (as a string key) -> kind, for the events that have fields.
     #[serde(default)]
     event_types: BTreeMap<String, String>,
+    #[serde(default)]
+    timed_attributes: BTreeSet<u32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawCommand {
     id: u32,
+    #[serde(default)]
+    timed: bool,
     #[serde(default)]
     req: BTreeMap<String, u32>,
     #[serde(default)]
@@ -65,6 +69,7 @@ pub struct ClusterMeta {
     commands: Vec<CommandMeta>,
     attr_kinds: BTreeMap<u32, FieldKind>,
     event_kinds: BTreeMap<u32, FieldKind>,
+    timed_attributes: BTreeSet<u32>,
 }
 
 /// What a payload field holds. TLV is self-describing except for names, so
@@ -237,6 +242,8 @@ impl Resolver {
 #[derive(Debug)]
 pub struct CommandMeta {
     pub id: u32,
+    /// Whether a device refuses the command unless it is a timed request.
+    pub timed: bool,
     /// Wire name, e.g. `moveToLevelWithOnOff`.
     pub name: String,
     /// Payload field wire name -> TLV context tag.
@@ -268,6 +275,11 @@ impl ClusterMeta {
     /// The kind of value a write to an attribute carries, if it is writable.
     pub fn attribute_kind(&self, id: u32) -> Option<&FieldKind> {
         self.attr_kinds.get(&id)
+    }
+
+    /// Whether a device refuses a write to an attribute unless it is timed.
+    pub fn writes_timed(&self, id: u32) -> bool {
+        self.timed_attributes.contains(&id)
     }
 
     /// The struct an event carries, or `Other` if it has no fields.
@@ -324,6 +336,7 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                     .into_iter()
                     .map(|(name, command)| CommandMeta {
                         id: command.id,
+                        timed: command.timed,
                         name: wire_field_name(&name),
                         request_fields: command
                             .req
@@ -354,6 +367,7 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                         commands,
                         attr_kinds: resolver.kinds(&cluster.attr_types, &definitions),
                         event_kinds: resolver.kinds(&cluster.event_types, &definitions),
+                        timed_attributes: cluster.timed_attributes,
                     },
                 ))
             })

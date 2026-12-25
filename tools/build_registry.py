@@ -39,6 +39,9 @@ response fields that hold structs, whose own fields have names to report, and
 `omit_null` lists the fields that may be left out but not be null. Clients send
 null for them all the same.
 
+`timed` marks a command that has to be sent as a timed request, and
+`timed_attributes` lists the attributes whose writes have to be.
+
 Most structs are defined in the cluster file that uses them. A few — the
 WebRTC ICE types among them — are shared across clusters and generated once
 into the root module, `clusters_generated.rs`, which sits beside the
@@ -124,6 +127,9 @@ def classify_type(rust_type: str, structs: set[str]) -> str:
     return "other"
 
 
+TIMED_RE = re.compile(
+    r"::new\((Command|Attribute)Id::(\w+) as _,(?:(?!::new\().)*?Access::TIMED_ONLY"
+)
 COMMAND_RESPONSE_RE = re.compile(
     r"Command::new\(CommandId::(\w+) as _,Some\(CommandResponseId::(\w+) as _\),"
 )
@@ -278,10 +284,13 @@ def main(generated_dir: str, out_path: str) -> None:
         scopes = [(source, enums), globals_scope]
 
         command_responses = parse_command_responses(source)
+        timed = set(TIMED_RE.findall(source))
         commands = {}
         definitions: dict[str, dict] = {}
         for command_name, command_id in enums.get("CommandId", {}).items():
             entry = {"id": command_id}
+            if ("Command", command_name) in timed:
+                entry["timed"] = True
             request = enums.get(f"{command_name}RequestTag")
             if request:
                 entry["req"] = request
@@ -329,6 +338,9 @@ def main(generated_dir: str, out_path: str) -> None:
             cluster["event_types"] = event_types
         if definitions:
             cluster["structs"] = definitions
+        timed_attributes = [id for name, id in attributes.items() if ("Attribute", name) in timed]
+        if timed_attributes:
+            cluster["timed_attributes"] = sorted(timed_attributes)
         registry[str(cluster_id)] = cluster
 
     Path(out_path).write_text(json.dumps(registry, separators=(",", ":"), sort_keys=True))

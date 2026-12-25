@@ -35,6 +35,9 @@ pub async fn read_attribute(args: &Args, context: CallContext<'_>) -> ApiResult 
     Ok(serde_json::to_value(attributes).unwrap_or(Value::Null))
 }
 
+/// matter.js gives a device this long when the client does not say.
+const DEFAULT_TIMED_TIMEOUT_MS: u64 = 10_000;
+
 /// Write one attribute.
 ///
 /// The response uses capitalised `Path`/`Status` keys. That differs from the
@@ -46,7 +49,9 @@ pub async fn write_attribute(args: &Args, context: CallContext<'_>) -> ApiResult
     let value = args
         .value("value")
         .ok_or_else(|| ApiError::invalid_args("Missing value"))?;
-    let timed_timeout_ms = timed_timeout(args)?;
+    let must_be_timed =
+        clusters::cluster(cluster).is_some_and(|cluster| cluster.writes_timed(attribute));
+    let timed_timeout_ms = timed_timeout(args, must_be_timed)?;
 
     let encoded = tlv_json::attribute_value_from_json(cluster, attribute, &value)?;
     let status = context
@@ -99,7 +104,6 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
         .or(args.u32("cluster")?)
         .ok_or_else(|| ApiError::invalid_args("Missing cluster_id"))?;
     let payload = args.value("payload").unwrap_or(Value::Null);
-    let timed_timeout_ms = timed_timeout(args)?;
 
     let name = args.str("command_name")?.or(args.str("command")?);
     let numeric_id = args.u32("command_id")?;
@@ -108,6 +112,7 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
         name.and_then(|name| cluster.command(name))
             .or_else(|| numeric_id.and_then(|id| cluster.command_by_id(id)))
     });
+    let timed_timeout_ms = timed_timeout(args, meta.is_some_and(|command| command.timed))?;
 
     let (command_id, encoded, response_kind) = match meta {
         Some(command) => (
@@ -183,14 +188,12 @@ fn look_if_unreachable(context: CallContext<'_>, node_id: u64, error: &ApiError)
 
 /// Timed interactions are requested in milliseconds and capped at what the
 /// Interaction Model can carry.
-fn timed_timeout(args: &Args) -> Result<Option<u16>, ApiError> {
-    let Some(timeout) = args.u64("timed_request_timeout_ms")? else {
-        return Ok(None);
-    };
-    if timeout == 0 {
-        return Ok(None);
-    }
-    Ok(Some(timeout.min(u16::MAX as u64) as u16))
+fn timed_timeout(args: &Args, must_be_timed: bool) -> Result<Option<u16>, ApiError> {
+    let timeout = args
+        .u64("timed_request_timeout_ms")?
+        .filter(|timeout| *timeout != 0)
+        .or(must_be_timed.then_some(DEFAULT_TIMED_TIMEOUT_MS));
+    Ok(timeout.map(|timeout| timeout.min(u16::MAX as u64) as u16))
 }
 
 #[cfg(test)]
@@ -357,18 +360,77 @@ mod tests {
         );
     }
 
+    /// A device refuses the untimed form with `NEEDS_TIMED_INTERACTION`.
+    #[test]
+    fn what_must_be_timed_is_timed_without_a_timeout_from_the_client() {
+        use crate::matter::actor::MatterOp;
+        let timeout = |write: bool, mut args: Value, timeout: Option<u16>| {
+            let (matter, requests) = crate::matter::actor::channel();
+            let mut context = context_with_node();
+            context.matter = matter;
+            args["node_id"] = json!(1);
+            args["timed_request_timeout_ms"] = json!(timeout);
+            let args = Args::new(args);
+            let client = async {
+                let answer = if write {
+                    write_attribute(&args, call(&context)).await
+                } else {
+                    device_command(&args, call(&context)).await
+                };
+                assert!(answer.is_err());
+            };
+            let device = async {
+                let request = requests.recv().await.unwrap();
+                let (MatterOp::Invoke {
+                    timed_timeout_ms, ..
+                }
+                | MatterOp::WriteAttribute {
+                    timed_timeout_ms, ..
+                }) = *request.op()
+                else {
+                    panic!("neither a command nor a write");
+                };
+                request.answer(Err(ApiError::sdk("refused")));
+                timed_timeout_ms
+            };
+            block_on(futures_lite::future::zip(client, device)).1
+        };
+
+        let lock = json!({ "endpoint_id": 1, "cluster_id": 257, "command_name": "LockDoor" });
+        assert_eq!(timeout(false, lock.clone(), None), Some(10_000));
+        assert_eq!(timeout(false, lock.clone(), Some(0)), Some(10_000));
+        assert_eq!(timeout(false, lock, Some(500)), Some(500));
+        let on = json!({ "endpoint_id": 1, "cluster_id": 6, "command_name": "On" });
+        assert_eq!(timeout(false, on, None), None);
+
+        // UnitTesting's TimedWriteBoolean, and its Boolean.
+        for (attribute, expected) in [(48, Some(10_000)), (0, None)] {
+            let path = format!("1/{}/{attribute}", 0xFFF1_FC05u32);
+            let args = json!({ "attribute_path": path, "value": true });
+            assert_eq!(timeout(true, args, None), expected);
+        }
+    }
+
     #[test]
     fn timed_requests_are_capped_and_zero_means_untimed() {
         assert_eq!(
-            timed_timeout(&Args::new(json!({ "timed_request_timeout_ms": 0 }))).unwrap(),
+            timed_timeout(&Args::new(json!({ "timed_request_timeout_ms": 0 })), false).unwrap(),
             None
         );
         assert_eq!(
-            timed_timeout(&Args::new(json!({ "timed_request_timeout_ms": 3000 }))).unwrap(),
+            timed_timeout(
+                &Args::new(json!({ "timed_request_timeout_ms": 3000 })),
+                false
+            )
+            .unwrap(),
             Some(3000)
         );
         assert_eq!(
-            timed_timeout(&Args::new(json!({ "timed_request_timeout_ms": 100000 }))).unwrap(),
+            timed_timeout(
+                &Args::new(json!({ "timed_request_timeout_ms": 100000 })),
+                false
+            )
+            .unwrap(),
             Some(u16::MAX)
         );
     }
