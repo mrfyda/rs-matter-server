@@ -81,7 +81,10 @@ pub enum FieldKind {
     /// A signed integer. TLV element types carry signedness, and strict devices
     /// refuse an unsigned element for a signed field.
     Signed,
-    Float,
+    /// A 32-bit float. A strict device refuses one of the other width.
+    Single,
+    /// A 64-bit float.
+    Double,
     Bool,
     /// A list, carrying what its elements are.
     List(Box<FieldKind>),
@@ -117,7 +120,8 @@ impl FieldKind {
             "string" => Self::String,
             "int" => Self::Int,
             "sint" => Self::Signed,
-            "float" => Self::Float,
+            "single" => Self::Single,
+            "double" => Self::Double,
             "bool" => Self::Bool,
             _ => Self::Other,
         }

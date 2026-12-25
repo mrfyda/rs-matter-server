@@ -27,7 +27,8 @@ The names it emits are rs-matter's PascalCase spellings; converting them to the
 wire form clients use is done at load time by server/src/matter/wire_naming.rs.
 
 A payload field's kind is one of the scalar names below (`int` is unsigned,
-`sint` signed), `list:<kind>` for an array, or `struct:<Name>` naming an entry in the same cluster's `structs`
+`sint` signed, `single` and `double` the two widths of a float), `list:<kind>`
+for an array, or `struct:<Name>` naming an entry in the same cluster's `structs`
 table. Structs are emitted by reference rather than inlined: the same struct is
 often reachable from several commands, and a reference cannot recurse forever
 if a definition ever becomes cyclic. A cluster's `attr_types` gives its writable
@@ -112,8 +113,8 @@ def classify_type(rust_type: str, structs: set[str]) -> str:
         return "sint"
     if re.match(r"^u(8|16|32|64)$", t):
         return "int"
-    if re.match(r"^f(32|64)$", t):
-        return "float"
+    if t in ("f32", "f64"):
+        return "single" if t == "f32" else "double"
     # A struct is named by its own type, and the generated code always gives it
     # a tag enum. Anything else — an enum, a bitmap, an unsigned alias like
     # `Percent` — encodes from the JSON shape alone.

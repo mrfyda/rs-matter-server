@@ -116,6 +116,7 @@ pub enum TlvNode {
     Bool(bool),
     U64(u64),
     I64(i64),
+    F32(f32),
     F64(f64),
     Utf8(String),
     Bytes(Vec<u8>),
@@ -130,6 +131,7 @@ impl TlvNode {
             Self::Bool(value) => w.bool(tag, *value),
             Self::U64(value) => w.u64(tag, *value),
             Self::I64(value) => w.i64(tag, *value),
+            Self::F32(value) => w.f32(tag, *value),
             Self::F64(value) => w.f64(tag, *value),
             Self::Utf8(value) => w.utf8(tag, value),
             Self::Bytes(value) => w.str(tag, value),
@@ -161,16 +163,21 @@ pub fn from_json(value: &Value, kind: &FieldKind) -> Result<TlvNode, ApiError> {
         Value::Null => TlvNode::Null,
         Value::Bool(value) => TlvNode::Bool(*value),
         Value::Number(number) => {
+            let float = number.as_f64().unwrap_or_default();
             if matches!(kind, FieldKind::Signed) {
                 TlvNode::I64(number.as_i64().ok_or_else(|| {
                     ApiError::invalid_args("Expected an integer value for a signed field")
                 })?)
+            } else if matches!(kind, FieldKind::Single) {
+                TlvNode::F32(float as f32)
+            } else if matches!(kind, FieldKind::Double) {
+                TlvNode::F64(float)
             } else if let Some(value) = number.as_u64() {
                 TlvNode::U64(value)
             } else if let Some(value) = number.as_i64() {
                 TlvNode::I64(value)
             } else {
-                TlvNode::F64(number.as_f64().unwrap_or_default())
+                TlvNode::F64(float)
             }
         }
         Value::String(text) => {
@@ -626,6 +633,39 @@ mod tests {
     fn signed_attributes_refuse_non_integer_values() {
         let error = attribute_value_from_json(513, 18, &json!(21.5)).unwrap_err();
         assert!(error.details.contains("integer"));
+    }
+
+    /// A strict device refuses a double for a single, and an integer for either.
+    #[test]
+    fn floats_keep_the_width_of_their_field_even_for_a_whole_number() {
+        let wire = |node: &TlvNode| {
+            let mut buf = [0u8; 16];
+            let len = encode(node, &mut buf);
+            buf[..len].to_vec()
+        };
+        // UnitTesting's FloatSingle and FloatDouble.
+        for value in [json!(2), json!(-1.5)] {
+            let float = value.as_f64().unwrap();
+            let single = attribute_value_from_json(0xFFF1_FC05, 23, &value).unwrap();
+            let double = attribute_value_from_json(0xFFF1_FC05, 24, &value).unwrap();
+            assert_eq!(wire(&single)[1..], (float as f32).to_le_bytes());
+            assert_eq!(wire(&double)[1..], float.to_le_bytes());
+        }
+
+        // The size of a ContentLauncher background is in standard doubles.
+        let launcher = crate::matter::clusters::cluster(1290).unwrap();
+        let background = json!({ "size": { "width": 2, "height": 1.5, "metric": 0 } });
+        let payload = json!({ "brandingInformation": { "background": background } });
+        let holding = |tag, node| TlvNode::Struct(vec![(tag, node)]);
+        let size = TlvNode::Struct(vec![
+            (0, TlvNode::F64(2.0)),
+            (1, TlvNode::F64(1.5)),
+            (2, TlvNode::U64(0)),
+        ]);
+        assert_eq!(
+            command_payload_from_json(launcher.command("launchUrl").unwrap(), &payload).unwrap(),
+            holding(2, holding(1, holding(2, size)))
+        );
     }
 
     #[test]
