@@ -138,22 +138,19 @@ pub async fn commission_at_address<C: Crypto>(
     // a self-referential long-lived structure, and the actor already
     // serializes the requests that use it.
     let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-    let mut noc_generator = matter
-        .with_state(|state| {
-            let fabric = state.fabrics.fabric(fab_idx)?;
-            // Two shapes of fabric reach this line. One created here has an
-            // ICAC and signs with the ICAC key; one imported from
-            // matterjs-server usually has none and signs with the root key.
-            // rs-matter picks the issuer from whether `icac` is empty, so both
-            // work as long as the stored key is the one that matches.
-            NocGenerator::create(
-                issuer_private_key.reference(),
-                fabric.root_ca(),
-                fabric.icac(),
-                &mut noc_buf,
-            )
-        })
-        .map_err(|e| ApiError::sdk(format!("Failed to prepare NOC issuance: {:?}", e.code())))?;
+    // Two shapes of fabric reach this line. One created here has an ICAC and
+    // signs with the ICAC key; one imported from matterjs-server usually has
+    // none and signs with the root key. rs-matter picks the issuer from whether
+    // the fabric has an ICAC, so both work as long as the stored key is the one
+    // that matches. The CA certificates of an imported fabric do not name its
+    // fabric id, so that comes from the fabric.
+    let mut noc_generator = NocGenerator::new(
+        matter,
+        issuer_private_key.reference(),
+        fab_idx,
+        &mut noc_buf,
+    )
+    .map_err(|e| ApiError::sdk(format!("Failed to prepare NOC issuance: {:?}", e.code())))?;
 
     let mut commissioner_buf = [0u8; MAX_CERT_TLV_LEN];
     let mut commissioner = Commissioner::new(
