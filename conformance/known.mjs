@@ -22,8 +22,6 @@ const withoutAliases = (reference, ours) => {
 export const known = [
     // This server's bugs. Remove an entry with the change that fixes it.
     { cause: BUG, count: 3, at: /^event .* data$/, when: ({ ours, tagged, reference }) => reference !== undefined && reference !== null && same(ours, tagged), reason: "The fields of an event that this server does not know are keyed by TLV tag." },
-    { cause: BUG, count: 50, at: /^command .* large$/, when: ({ ours }) => ours === false, reason: "A command that the specification allows over TCP only is sent over UDP." },
-    { cause: BUG, count: 1, at: /^check a command too large for a datagram arrives$/, reason: "A command that does not fit in a datagram, such as the offer of a camera stream, is not sent. The reference sends it over TCP." },
     { cause: BUG, count: 1, at: /^refusal of a write, cluster status/, reason: "The answer to a refused write leaves out the cluster status." },
     { cause: BUG, count: 18, at: /^write .* sent$/, when: ({ ours, reference }) => ours !== reference && withoutFabricIndex(ours) === reference, reason: "The fabric index a list entry was read with is written back; a client is not to send it." },
     { cause: BUG, count: 2, at: /^command GroupKeyManagement\.KeySetWrite /, when: reason(/Unknown field 'fabricIndex'/), reason: "A struct with a fabric index is refused in a command." },

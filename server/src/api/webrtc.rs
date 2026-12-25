@@ -6,38 +6,45 @@
 //! cluster `responder::webrtc` hosts, and reaches the client as a
 //! `webrtc_callback` event.
 //!
-//! Only `SolicitOffer` and `ProvideOffer` are accepted, as the reference
-//! accepts. The rest of the cluster — answering, trickling candidates, ending
-//! a session — is `device_command`'s job: those are ordinary invokes with
-//! nothing session-shaped about them, and narrowing this command to the two
-//! that start a negotiation is what the reference's own signature says.
+//! The commands a client may send this way are the four the reference takes.
+//! Ending a session is `device_command`'s job.
+
+use serde_json::Value;
 
 use crate::matter::{clusters, tlv_json};
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::message::Args;
+use crate::responder::webrtc::WEBRTC_REQUESTOR_ENDPOINT;
 
 use super::{require_node, CallContext};
 
 /// The camera's WebRTC Transport Provider cluster.
 const WEBRTC_PROVIDER_CLUSTER: u32 = 0x0553;
 
+const ORIGINATING_ENDPOINT: &str = "originatingEndpointID";
+
 /// The commands a client may send through this route.
-const NEGOTIATION_COMMANDS: [&str; 2] = ["ProvideOffer", "SolicitOffer"];
+const SIGNALLING_COMMANDS: [&str; 4] = [
+    "ProvideOffer",
+    "SolicitOffer",
+    "ProvideAnswer",
+    "ProvideIceCandidates",
+];
 
 pub async fn send_provider_command(args: &Args, context: CallContext<'_>) -> ApiResult {
     let node_id = require_node(args, context)?;
     let endpoint = args.req_u16("endpoint_id")?;
     let command_name = args.req_str("command_name")?;
-    let payload = args.value("payload").unwrap_or_default();
+    let mut payload = args.value("payload").unwrap_or_default();
 
-    if !NEGOTIATION_COMMANDS
+    if !SIGNALLING_COMMANDS
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(command_name))
     {
         return Err(ApiError::invalid_args(format!(
             "Unknown WebRTC provider command '{}'; expected one of {}",
             command_name,
-            NEGOTIATION_COMMANDS.join(", ")
+            SIGNALLING_COMMANDS.join(", ")
         )));
     }
 
@@ -53,9 +60,18 @@ pub async fn send_provider_command(args: &Args, context: CallContext<'_>) -> Api
             command_name
         ))
     })?;
+    // Only this server knows on which endpoint it takes the camera's calls.
+    let own_endpoint = command.request_tag(ORIGINATING_ENDPOINT);
+    if let (Some(fields), Some(_)) = (payload.as_object_mut(), own_endpoint) {
+        fields.retain(|name, _| command.request_tag(name) != own_endpoint);
+        fields.insert(
+            ORIGINATING_ENDPOINT.into(),
+            WEBRTC_REQUESTOR_ENDPOINT.into(),
+        );
+    }
     let encoded = tlv_json::command_payload_from_json(command, &payload)?;
 
-    context
+    let result = context
         .server
         .matter
         .invoke(
@@ -67,7 +83,10 @@ pub async fn send_provider_command(args: &Args, context: CallContext<'_>) -> Api
             None,
             command.response.clone(),
         )
-        .await
+        .await?;
+    // The reference answers null for a command that has no response of its own.
+    let empty = result.as_object().is_some_and(|fields| fields.is_empty());
+    Ok(if empty { Value::Null } else { result })
 }
 
 #[cfg(test)]
@@ -89,12 +108,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_negotiation_commands_are_accepted() {
+    fn only_the_signalling_commands_are_accepted() {
         let context = context_with_node();
         let args = Args::new(json!({
             "node_id": 1,
             "endpoint_id": 1,
-            "command_name": "ProvideAnswer",
+            "command_name": "EndSession",
             "payload": {},
         }));
         let error = block_on(send_provider_command(&args, call(&context))).unwrap_err();

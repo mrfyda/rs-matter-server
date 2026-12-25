@@ -32,6 +32,7 @@ use rs_matter::with;
 use serde_json::{json, Map, Value};
 
 use crate::protocol::events::Event;
+use crate::protocol::model::AttributesData;
 use crate::state::ServerContext;
 use rs_matter::{Matter, Transaction};
 
@@ -71,11 +72,14 @@ impl<'a> WebRtcRequestor<'a> {
     fn publish(&self, ctx: &impl InvokeContext, session_id: u16, kind: &str, data: Value) {
         let fabric_index = ctx.cmd().fab_idx;
         let node_id = self.caller(ctx);
+        let endpoint = node_id
+            .and_then(|node_id| self.context.nodes.get(node_id))
+            .and_then(|node| session_endpoint(&node.attributes, session_id));
 
         self.context.events.publish(Event::webrtc_callback(json!({
             "webrtc_session_id": session_id,
             "node_id": node_id,
-            "endpoint_id": ctx.cmd().endpoint_id,
+            "endpoint_id": endpoint,
             "fabric_index": fabric_index,
             "event_type": kind,
             "data": data,
@@ -182,6 +186,26 @@ impl ClusterAsyncHandler for WebRtcRequestor<'_> {
     }
 }
 
+/// Which endpoint of a camera a session is with. The camera does not say when it
+/// calls, but lists its sessions on the endpoint they belong to. Until it has
+/// reported a new one there, the first endpoint with such a list has to do.
+fn session_endpoint(attributes: &AttributesData, session_id: u16) -> Option<u16> {
+    let lists = || {
+        attributes.iter().filter_map(|(path, sessions)| {
+            let (endpoint, attribute) = path.split_once('/')?;
+            (attribute == "1363/0").then_some((endpoint.parse().ok()?, sessions))
+        })
+    };
+    let has_it = |sessions: &Value| {
+        let mut sessions = sessions.as_array().into_iter().flatten();
+        sessions.any(|session| session["0"] == json!(session_id))
+    };
+    lists()
+        .find(|(_, sessions)| has_it(sessions))
+        .or_else(|| lists().min_by_key(|(endpoint, _)| *endpoint))
+        .map(|(endpoint, _)| endpoint)
+}
+
 /// An offer's payload: the session description, plus the ICE configuration the
 /// camera wants used when one is offered.
 fn offer_data(request: &OfferRequest<'_>) -> Value {
@@ -282,6 +306,18 @@ mod tests {
 
         assert_eq!(value["sdpMid"], Value::Null);
         assert_eq!(value["sdpMLineIndex"], Value::Null);
+    }
+
+    #[test]
+    fn a_session_is_found_on_the_endpoint_that_lists_it() {
+        let attributes = AttributesData::from_iter([
+            ("0/1363/1".into(), json!([])),
+            ("10/1363/0".into(), json!([{ "0": 7, "1": 1 }])),
+            ("2/1363/0".into(), json!([{ "0": 5, "1": 1 }])),
+        ]);
+        assert_eq!(session_endpoint(&attributes, 7), Some(10));
+        assert_eq!(session_endpoint(&attributes, 8), Some(2), "not listed yet");
+        assert_eq!(session_endpoint(&AttributesData::new(), 7), None);
     }
 
     fn offer(buf: &mut [u8], policy: Option<&str>) -> usize {

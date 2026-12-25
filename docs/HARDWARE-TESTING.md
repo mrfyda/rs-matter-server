@@ -264,28 +264,35 @@ without a radio.
 
 Rig: `camera-app`. Matter cameras barely exist.
 
+No real camera has been used so far. A virtual one of matter.js, which does the
+signalling and no video, has taken and made offers of 300 bytes to 20 KB, and
+`server/tests/device.rs` has one of rs-matter. What a real one adds is its own
+TCP stack, its session descriptions, and a stream that plays.
+
 ```bash
 tools/ws.py --listen --for 120 send_webrtc_provider_command node_id=1 \
-    endpoint_id=1 command_name=SolicitOffer payload='{"streamUsage":1}'
+    endpoint_id=1 command_name=SolicitOffer payload='{"streamUsage":3,"videoStreamID":1}'
 ```
 
-A pass is `webrtc_callback` carrying the session id and the `data` object for
-its type. Then the same command with ICE servers in it:
+`videoStreamID` names a stream the camera has allocated, which is
+`VideoStreamAllocate` on its Camera AV Stream Management cluster.
+
+A pass is `webrtc_callback` carrying the session id, the camera's node and
+endpoint, and an `offer` with the whole session description. Then the same
+command with ICE servers in it:
 
 ```bash
 tools/ws.py send_webrtc_provider_command node_id=1 endpoint_id=1 \
     command_name=SolicitOffer \
-    payload='{"streamUsage":1,"IceServers":[{"UrLs":["stun:stun.example:3478"]}]}'
+    payload='{"streamUsage":3,"videoStreamID":1,"IceServers":[{"UrLs":["stun:stun.example:3478"]}]}'
 ```
 
-`IceServers` and `IceCandidates` are structs shared across clusters that the
-registry only recently learned to resolve; a pass is the device accepting the
-list with its members addressed by name, as the nested-payload test above
-proves for a struct the cluster defines itself. Two things are untested rather
-than unverified: an SDP is kilobytes
-and only reaches the device over the TCP transport, which so far only a
-synthetic handshake has exercised; and the node id on a callback is recovered
-by matching the accessor, so a camera not in the store reports `null` there.
+`IceServers` and `IceCandidates` are structs shared across clusters; a pass is
+the device accepting the list with its members addressed by name.
+
+A camera that does not announce TCP (`T` in its operational mDNS record) is
+tried all the same, and the error says so if it refuses. That is worth noting
+down, as Matter allows these commands over TCP only.
 
 ### Thread diagnostics collect
 

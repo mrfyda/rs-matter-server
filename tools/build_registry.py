@@ -37,7 +37,8 @@ response fields that hold structs, whose own fields have names to report, and
 `event_types` those of the events that have fields.
 
 `omit_null` lists the fields that may be left out but not be null. Clients send
-null for them all the same.
+null for them all the same. `large` marks a command that may only be sent over
+TCP, whatever its size.
 
 `timed` marks a command that has to be sent as a timed request, and
 `timed_attributes` lists the attributes whose writes have to be.
@@ -64,6 +65,11 @@ CLUSTER_ID_RE = re.compile(
 ACCESSOR_RE = re.compile(
     r"pub fn (\w+)\(&self,?\)->Result<([^{}]+?),crate::(?:error::Error|tlv::TlvError),?>"
     r"\{self\.0\.read(_opt)?\((\d+)\)"
+)
+
+# The commands that Matter lets travel over TCP only.
+LARGE_COMMAND_RE = re.compile(
+    r"crate::dm::Command::new\(CommandId::(\w+) as _,(?:(?!Command::new).)*?Access::LARGE_MESSAGE"
 )
 
 # Codegen gives the handler trait a setter for each writable attribute and no
@@ -285,6 +291,7 @@ def main(generated_dir: str, out_path: str) -> None:
 
         command_responses = parse_command_responses(source)
         timed = set(TIMED_RE.findall(source))
+        large_commands = set(LARGE_COMMAND_RE.findall(source))
         commands = {}
         definitions: dict[str, dict] = {}
         for command_name, command_id in enums.get("CommandId", {}).items():
@@ -313,6 +320,8 @@ def main(generated_dir: str, out_path: str) -> None:
                 definitions.update(collect_structs(scopes, types, structs))
             if omit_null:
                 entry["omit_null"] = omit_null
+            if command_name in large_commands:
+                entry["large"] = True
             commands[command_name] = entry
 
         attributes = enums.get("AttributeId", {})

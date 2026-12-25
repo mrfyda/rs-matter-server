@@ -55,6 +55,8 @@ struct RawCommand {
     resp_types: BTreeMap<String, String>,
     #[serde(default)]
     omit_null: BTreeSet<u32>,
+    #[serde(default)]
+    large: bool,
 }
 
 /// A struct a payload field can hold, named by the cluster that defines it.
@@ -256,6 +258,9 @@ pub struct CommandMeta {
     /// TLV context tag -> payload field kind.
     request_kinds: BTreeMap<u32, FieldKind>,
     omit_null: BTreeSet<u32>,
+    /// Whether it may be sent over TCP only. A device refuses it over UDP,
+    /// however small it is.
+    pub large: bool,
 }
 
 impl ClusterMeta {
@@ -372,6 +377,7 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                         },
                         request_kinds: resolver.kinds(&command.types, &definitions),
                         omit_null: command.omit_null,
+                        large: command.large,
                     })
                     .collect();
                 Some((
@@ -420,6 +426,12 @@ mod tests {
         assert_eq!(command.request_tag("transitionTime"), Some(1));
         assert_eq!(command.request_tag("optionsMask"), Some(2));
         assert_eq!(command.request_tag("nonexistent"), None);
+    }
+
+    #[test]
+    fn camera_signalling_is_marked_large() {
+        assert!(cluster(1363).unwrap().commands.iter().all(|c| c.large));
+        assert!(!cluster(6).unwrap().command("on").unwrap().large);
     }
 
     #[test]

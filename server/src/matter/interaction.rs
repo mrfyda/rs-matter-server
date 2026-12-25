@@ -16,9 +16,12 @@ use rs_matter::im::{
     AttrPath, AttrResp, CmdResp, EventDataTimestamp, EventPath, EventResp, GenericPath,
     IMStatusCode, ImClient, ReportDataResp, SubscribeOutcome, TxOutcome,
 };
+use rs_matter::sc::case::CaseInitiator;
 use rs_matter::sc::ExchangeInitiator;
 use rs_matter::tlv::TLVTag;
 use rs_matter::transport::exchange::Exchange;
+use rs_matter::transport::network::{Address, MatterRemoteService};
+use rs_matter::transport::Transport;
 use rs_matter::Matter;
 
 use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
@@ -48,6 +51,72 @@ async fn open<'a, C: Crypto>(
     Exchange::initiate(matter, crypto, fabric_index, node_id)
         .await
         .map_err(|error| reach_error(node_id, error))
+}
+
+/// [`open`], on a session over TCP.
+///
+/// rs-matter only chooses the transport of a node's first session, which here is
+/// the one over UDP its subscription came with. So the one over TCP is made
+/// next to it, and from then on rs-matter prefers that one.
+async fn open_over_tcp<'a, C: Crypto>(
+    matter: &'a Matter<'a>,
+    crypto: C,
+    fabric_index: NonZeroU8,
+    node_id: u64,
+) -> Result<Exchange<'a>, ApiError> {
+    let connected = matter.with_state(|state| {
+        let session = state.sessions.get_for_node(fabric_index, node_id);
+        session.is_some_and(|session| session.supports_large_payload())
+    });
+    if !connected {
+        connect_over_tcp(matter, &crypto, fabric_index, node_id).await?;
+    }
+    open(matter, crypto, fabric_index, node_id).await
+}
+
+async fn connect_over_tcp<C: Crypto>(
+    matter: &Matter<'_>,
+    crypto: &C,
+    fabric_index: NonZeroU8,
+    node_id: u64,
+) -> Result<(), ApiError> {
+    let compressed_fabric_id = matter
+        .with_state(|state| Ok(state.fabrics.fabric(fabric_index)?.compressed_fabric_id()))
+        .map_err(|error| reach_error(node_id, error))?;
+    let service = MatterRemoteService::Operational {
+        compressed_fabric_id,
+        node_id,
+    };
+    let node = matter
+        .transport()
+        .resolve(service, Transport::RESOLVE_TIMEOUT_MS)
+        .await
+        .map_err(|error| reach_error(node_id, error))?;
+
+    let mut outcome = Err(ErrorCode::NotFound.into());
+    for address in &node.addrs {
+        let peer = Address::Tcp(*address);
+        outcome = match Exchange::initiate_plaintext(matter.transport(), crypto, peer).await {
+            Ok(exchange) => {
+                let mrp = Some(&node.peer_mrp_params());
+                CaseInitiator::perform(matter, exchange, crypto, fabric_index, node_id, mrp).await
+            }
+            Err(error) => Err(error),
+        };
+        if outcome.is_ok() {
+            break;
+        }
+    }
+    // What the node announces only explains a failure: the record that says it
+    // takes TCP is not always in the answer that says where it is.
+    outcome.map_err(|error| match node.tcp_capable {
+        true => reach_error(node_id, error),
+        false => ApiError::sdk(format!(
+            "Node {} does not announce TCP, which this command needs, and refused it: {:?}",
+            node_id,
+            error.code()
+        )),
+    })
 }
 
 /// Map a failure to get *anything* out of a node onto the protocol's two
@@ -512,7 +581,14 @@ pub async fn invoke<C: Crypto>(
     timed_timeout_ms: Option<u16>,
     response_kind: &FieldKind,
 ) -> Result<Value, ApiError> {
-    let exchange = open(matter, crypto, fabric_index, node_id).await?;
+    let large = clusters::cluster(cluster)
+        .and_then(|cluster| cluster.command_by_id(command))
+        .is_some_and(|command| command.large);
+    let exchange = if large {
+        open_over_tcp(matter, crypto, fabric_index, node_id).await?
+    } else {
+        open(matter, crypto, fabric_index, node_id).await?
+    };
     let mut sender = exchange
         .invoke_sender(timed_timeout_ms)
         .await
