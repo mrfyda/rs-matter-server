@@ -229,6 +229,7 @@ fn struct_from_json(
     for (key, member) in members {
         let tag = match schema.tag(key) {
             Some(tag) => tag,
+            None if member.is_null() && key.parse::<u32>().is_err() => continue,
             None => key.parse::<u32>().map_err(|_| {
                 ApiError::invalid_args(format!(
                     "Unknown field '{}' for struct '{}'",
@@ -252,6 +253,8 @@ fn struct_from_json(
 ///
 /// Unknown field names are rejected rather than dropped: silently sending a
 /// command without the parameter the caller asked for is worse than an error.
+/// A null asks for nothing: clients send one for every field without a value,
+/// those of a newer Matter model included.
 pub fn command_payload_from_json(
     command: &CommandMeta,
     payload: &Value,
@@ -266,6 +269,7 @@ pub fn command_payload_from_json(
     for (name, value) in members {
         let tag = match command.request_tag(name) {
             Some(tag) => tag,
+            None if value.is_null() && name.parse::<u32>().is_err() => continue,
             // Numeric keys address a field directly, which is how a client
             // reaches a command this build has no metadata for.
             None => name.parse::<u32>().map_err(|_| {
@@ -478,6 +482,30 @@ mod tests {
             "{}",
             error.details
         );
+    }
+
+    /// A client with a newer Matter model sends null for its new fields too.
+    #[test]
+    fn a_null_for_an_unknown_field_is_left_out() {
+        let door_lock = crate::matter::clusters::cluster(257).unwrap();
+        let command = door_lock.command("setCredential").unwrap();
+        let encoded = |new_field: Value| {
+            let credential = json!({ "credentialIndex": 2, "newField": new_field });
+            let nested = command_payload_from_json(command, &json!({ "credential": credential }));
+            let payload = json!({ "userIndex": 3, "newField": new_field });
+            (nested, command_payload_from_json(command, &payload))
+        };
+
+        let (nested, top) = encoded(Value::Null);
+        let credential = TlvNode::Struct(vec![(1, TlvNode::U64(2))]);
+        assert_eq!(nested.unwrap(), TlvNode::Struct(vec![(1, credential)]));
+        assert_eq!(top.unwrap(), TlvNode::Struct(vec![(3, TlvNode::U64(3))]));
+
+        let (nested, top) = encoded(json!(false));
+        for error in [nested.unwrap_err(), top.unwrap_err()] {
+            assert_eq!(error.code.as_i64(), 8);
+            assert!(error.details.contains("Unknown field 'newField'"));
+        }
     }
 
     #[test]
