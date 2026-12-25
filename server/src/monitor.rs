@@ -34,7 +34,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
 use crate::protocol::events::Event;
-use crate::protocol::model::AttributesData;
+use crate::protocol::model::{AttributesData, MatterNodeData};
 use crate::state::ServerContext;
 use crate::storage::nodes::Coverage;
 use crate::updates;
@@ -61,7 +61,7 @@ fn max_report_interval(context: &ServerContext, node_id: u64) -> u16 {
     let sleepy = context
         .nodes
         .get(node_id)
-        .is_some_and(|node| is_sleepy(&node.attributes));
+        .is_some_and(|node| is_sleepy(&node));
     if sleepy {
         MAX_REPORT_INTERVAL_SLEEPY_SECS
     } else {
@@ -69,12 +69,13 @@ fn max_report_interval(context: &ServerContext, node_id: u64) -> u16 {
     }
 }
 
-/// Whether a node says it sleeps: it has the ICD Management cluster, or its
-/// Thread routing role is that of a sleepy end device.
+/// Whether a node says it sleeps: it has the ICD Management cluster, its Thread
+/// routing role is that of a sleepy end device, or it runs on a battery.
 ///
 /// A mains-powered bulb often has neither ICD Management nor a Power Source
 /// cluster, so what a node does not say counts as always on.
-fn is_sleepy(attributes: &AttributesData) -> bool {
+pub(crate) fn is_sleepy(node: &MatterNodeData) -> bool {
+    let attributes = &node.attributes;
     const ICD_MANAGEMENT: &str = "0/70/";
     const THREAD_ROUTING_ROLE: &str = "0/53/1";
     const SLEEPY_END_DEVICE: u64 = 2;
@@ -85,6 +86,28 @@ fn is_sleepy(attributes: &AttributesData) -> bool {
             .get(THREAD_ROUTING_ROLE)
             .and_then(|role| role.as_u64())
             == Some(SLEEPY_END_DEVICE)
+        || runs_on_battery(node)
+}
+
+/// Whether a node has a battery and no wired power source in use. The batteries
+/// a bridge reports are those of the devices behind it.
+fn runs_on_battery(node: &MatterNodeData) -> bool {
+    const WIRED: u64 = 1 << 0;
+    const BATTERY: u64 = 1 << 1;
+    const ACTIVE: u64 = 1;
+    let mut battery = false;
+    for (path, features) in &node.attributes {
+        let Some(endpoint) = path.strip_suffix("/47/65532") else {
+            continue;
+        };
+        let features = features.as_u64().unwrap_or(0);
+        let status = node.attributes.get(&format!("{endpoint}/47/0"));
+        if features & WIRED != 0 && status.and_then(|status| status.as_u64()) == Some(ACTIVE) {
+            return false;
+        }
+        battery |= features & BATTERY != 0;
+    }
+    battery && !node.is_bridge
 }
 
 /// How the monitor paces itself.
@@ -376,7 +399,6 @@ mod tests {
     use super::*;
     use crate::api::tests_support::test_context;
     use crate::matter::actor;
-    use crate::protocol::model::MatterNodeData;
     use crate::storage::StoredNode;
     use futures_lite::future::block_on;
     use serde_json::json;
@@ -565,6 +587,32 @@ mod tests {
         let mut icd = bulb(5);
         icd.insert("0/70/0".into(), json!(3600));
         assert_eq!(asked(1, icd), 300);
+    }
+
+    /// A Wi-Fi lock may have no ICD Management cluster, but does say that it has
+    /// a battery.
+    #[test]
+    fn a_node_on_a_battery_is_not_woken_every_minute() {
+        const BATTERY: (u8, u8) = (2, 1);
+        const WIRED: (u8, u8) = (1, 1);
+        const UNPLUGGED: (u8, u8) = (1, 3);
+        let node = |sources: &[(u8, u8)]| {
+            let mut node = MatterNodeData::new(1, "2026-01-01T00:00:00.000Z".into());
+            for (endpoint, (features, status)) in sources.iter().enumerate() {
+                let path = |attribute| format!("{endpoint}/47/{attribute}");
+                node.attributes.insert(path(65532), json!(features));
+                node.attributes.insert(path(0), json!(status));
+            }
+            node
+        };
+        assert_eq!(asked(1, node(&[BATTERY]).attributes), 300);
+        assert!(is_sleepy(&node(&[UNPLUGGED, BATTERY])));
+        assert!(!is_sleepy(&node(&[WIRED])));
+        assert!(!is_sleepy(&node(&[BATTERY, WIRED])));
+
+        let mut bridge = node(&[BATTERY, BATTERY]);
+        bridge.is_bridge = true;
+        assert!(!is_sleepy(&bridge), "the batteries are behind the bridge");
     }
 
     /// Nothing is known of a node before its first interview. It is asked for

@@ -172,9 +172,12 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
 
 /// A node that did not answer a request has probably lost power, whatever its
 /// subscription says. Have the monitor find out now rather than when the
-/// subscription runs out.
+/// subscription runs out. A sleepy node may only have been asleep, and would be
+/// again when the monitor tries.
 fn look_if_unreachable(context: CallContext<'_>, node_id: u64, error: &ApiError) {
-    if crate::monitor::unreachable(error) {
+    let node = context.server.nodes.get(node_id);
+    let sleepy = node.is_some_and(|node| crate::monitor::is_sleepy(&node));
+    if crate::monitor::unreachable(error) && !sleepy {
         context.server.subscriptions.forget(node_id);
         context.server.look_at(node_id);
     }
@@ -197,6 +200,7 @@ mod tests {
     use super::*;
     use crate::api::tests_support::{call, test_context};
     use crate::protocol::model::MatterNodeData;
+    use crate::storage::nodes::Coverage;
     use crate::storage::StoredNode;
     use futures_lite::future::block_on;
 
@@ -205,9 +209,13 @@ mod tests {
     #[test]
     fn a_command_nobody_answers_has_the_node_looked_at() {
         use futures_lite::future::{or, zip};
-        let looked_at = |error: ApiError| {
+        let looked_at = |error: ApiError, attributes: AttributesData| {
             let (matter, requests) = crate::matter::actor::channel();
             let mut context = context_with_node();
+            let known = context
+                .nodes
+                .merge_attributes(1, attributes, Coverage::Complete);
+            assert!(known.is_some());
             context.matter = matter;
             let minute = std::time::Duration::from_secs(60);
             context.subscriptions.established(1, 7, minute);
@@ -224,9 +232,14 @@ mod tests {
             assert_eq!(context.subscriptions.is_live(1), woken.is_none());
             woken
         };
-        assert_eq!(looked_at(ApiError::node_not_resolving(1)), Some(1));
+        let lamp = AttributesData::new;
+        let lost = || ApiError::node_not_resolving(1);
+        assert_eq!(looked_at(lost(), lamp()), Some(1));
         // It answered, so it is there.
-        assert_eq!(looked_at(ApiError::sdk("the device refused")), None);
+        assert_eq!(looked_at(ApiError::sdk("the device refused"), lamp()), None);
+        // It has ICD Management, so it may be asleep.
+        let sleepy = AttributesData::from([("0/70/0".into(), json!(3600))]);
+        assert_eq!(looked_at(lost(), sleepy), None);
     }
 
     fn context_with_node() -> crate::state::ServerContext {
