@@ -11,8 +11,8 @@ under the same workload, which matters on a small always-on host running Home
 Assistant alongside everything else.
 
 **Status:** running under Home Assistant against real devices. Commissioning,
-control, and the full command surface are implemented. OTA image delivery is
-not, and reports a specific error rather than failing quietly. Bluetooth
+control, and the full command surface are implemented. Firmware updates and
+check-ins from sleepy devices have only met virtual devices. Bluetooth
 commissioning is implemented but has only ever been compiled, never run
 against a device. See [PARITY.md](PARITY.md) for the command-by-command
 matrix, the measured hardware results, and every known gap.
