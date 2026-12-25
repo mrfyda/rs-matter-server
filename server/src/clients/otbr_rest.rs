@@ -17,8 +17,8 @@
 //! Everything here blocks — it is `ureq` — and runs on the collection thread
 //! `state::thread_diagnostics` spawns, never on the Matter executor. The names
 //! of the types asked for and the keys read back are ot-br-posix's own
-//! (`src/rest/names.hpp` and `diagnostic_types.hpp`), not the reference's,
-//! where the two disagree.
+//! (`src/rest/names.hpp` and `diagnostic_types.hpp`). The reference asks by the
+//! names used up to v2026.07.0; here those are the second try.
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -99,6 +99,8 @@ pub enum RestError {
     /// Something answered, and it was not what a border router says: a
     /// non-2xx status, a body that is not JSON, or JSON of the wrong shape.
     Protocol(String),
+    /// A 422: a task with an attribute, or a type name, it does not know.
+    Refused(String),
 }
 
 impl RestError {
@@ -106,7 +108,9 @@ impl RestError {
     pub fn partial_reason(&self) -> ThreadDiagnosticsPartial {
         match self {
             RestError::Unreachable(_) => ThreadDiagnosticsPartial::RestUnreachable,
-            RestError::Protocol(_) => ThreadDiagnosticsPartial::RestProtocol,
+            RestError::Protocol(_) | RestError::Refused(_) => {
+                ThreadDiagnosticsPartial::RestProtocol
+            }
         }
     }
 }
@@ -115,7 +119,7 @@ impl fmt::Display for RestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RestError::Unreachable(detail) => write!(f, "border router unreachable: {}", detail),
-            RestError::Protocol(detail) => {
+            RestError::Protocol(detail) | RestError::Refused(detail) => {
                 write!(f, "border router answered unexpectedly: {}", detail)
             }
         }
@@ -389,6 +393,9 @@ impl Client {
 
 fn transport_error(method: &str, path: &str, error: ureq::Error) -> RestError {
     match error {
+        ureq::Error::Status(422, _) => {
+            RestError::Refused(format!("{} {} returned 422", method, path))
+        }
         ureq::Error::Status(status, _) => {
             RestError::Protocol(format!("{} {} returned {}", method, path, status))
         }
@@ -444,6 +451,7 @@ fn collect_via_tasks(
     let mut sweep = Sweep {
         client,
         on_node,
+        types: DIAGNOSTIC_TYPES.to_vec(),
         produced: BTreeSet::new(),
     };
     let known = listed_devices(client)?;
@@ -520,10 +528,24 @@ fn listed_devices(client: &Client) -> Result<Vec<String>, RestError> {
         .collect())
 }
 
+/// `DIAGNOSTIC_TYPES` as ot-br-posix named them up to v2026.07.0.
+fn older_names() -> Vec<&'static str> {
+    DIAGNOSTIC_TYPES
+        .iter()
+        .map(|name| match *name {
+            "eui" => "eui64",
+            "threadVersion" => "version",
+            name => name,
+        })
+        .collect()
+}
+
 /// One pass over the mesh through the task API.
 struct Sweep<'a> {
     client: &'a Client,
     on_node: &'a dyn Fn(ThreadDiagnosticsNode),
+    /// What to ask for, in the names this border router takes.
+    types: Vec<&'static str>,
     /// The diagnostics items our own tasks produced.
     produced: BTreeSet<String>,
 }
@@ -537,7 +559,12 @@ impl Sweep<'_> {
     ) -> Result<Vec<String>, RestError> {
         let mut silent = Vec::new();
         for device in devices {
-            match self.query_node(device, timeout_s) {
+            let mut answered = self.query_node(device, timeout_s);
+            if matches!(answered, Err(RestError::Refused(_))) && self.types == DIAGNOSTIC_TYPES {
+                self.types = older_names();
+                answered = self.query_node(device, timeout_s);
+            }
+            match answered {
                 Ok(true) => {}
                 Ok(false) => silent.push(device.clone()),
                 Err(RestError::Protocol(detail)) => {
@@ -557,7 +584,7 @@ impl Sweep<'_> {
             "getNetworkDiagnosticTask",
             json!({
                 "destination": destination,
-                "types": DIAGNOSTIC_TYPES,
+                "types": self.types,
                 "timeout": timeout_s,
             }),
         )?;
@@ -692,11 +719,12 @@ pub fn translate_node(node: &Map<String, Value>) -> ThreadDiagnosticsNode {
 }
 
 /// The current build says `fullThreadDevice` and `fullNetworkData` as
-/// booleans; the legacy one said `deviceType` and `networkData` as numbers.
+/// booleans, and up to v2026.07.0 the first was `deviceTypeFTD`; the legacy
+/// one said `deviceType` and `networkData` as numbers.
 fn mode(object: &Map<String, Value>) -> Option<ThreadMode> {
     Some(ThreadMode {
         rx_on_when_idle: flag(object, &["rxOnWhenIdle"])?,
-        ftd: flag(object, &["fullThreadDevice", "deviceType"])?,
+        ftd: flag(object, &["fullThreadDevice", "deviceTypeFTD", "deviceType"])?,
         full_network_data: flag(object, &["fullNetworkData", "networkData"])?,
     })
 }
@@ -1283,6 +1311,10 @@ mod tests {
     const SLEEPY: &str = "51ee900000000000";
     const DEAD: &str = "dead000000000000";
 
+    /// The renamed types, as a build since the rename and one before it refuse them.
+    const OLD_NAMES: &[&str] = &["eui64", "version"];
+    const NEW_NAMES: &[&str] = &["eui", "threadVersion"];
+
     /// A second of a task's timeout, sped up.
     const SECOND: Duration = Duration::from_millis(10);
 
@@ -1290,8 +1322,8 @@ mod tests {
     /// which it learns the address of `CHILD`, one task per device, and the items those tasks
     /// point at. As ot-br-posix does, it works on one task at a time and counts a task's timeout
     /// from the moment it was posted. `busy` is how many seconds of someone else's tasks are ahead
-    /// of ours.
-    fn collection_router(busy: u32) -> MockBorderRouter {
+    /// of ours, and `unknown` the types it refuses.
+    fn collection_router(busy: u32, unknown: &'static [&'static str]) -> MockBorderRouter {
         let free_at = Mutex::new(None);
         let settles: Mutex<Vec<(Instant, Value)>> = Mutex::new(Vec::new());
         let refreshed = Mutex::new(false);
@@ -1303,6 +1335,10 @@ mod tests {
                     let body: Value = serde_json::from_str(&request.body).unwrap();
                     let kind = body["data"][0]["type"].as_str().unwrap();
                     let attributes = &body["data"][0]["attributes"];
+                    let mut types = attributes["types"].as_array().into_iter().flatten();
+                    if types.any(|name| unknown.contains(&name.as_str().unwrap())) {
+                        return (422, String::new());
+                    }
                     let now = Instant::now();
                     let settled = if kind == "updateDeviceCollectionTask" {
                         *refreshed.lock().unwrap() = true;
@@ -1431,7 +1467,7 @@ mod tests {
 
     #[test]
     fn the_collection_api_is_driven_task_by_task() {
-        let router = collection_router(0);
+        let router = collection_router(0, OLD_NAMES);
         let mut macs = collected(&router);
         macs.sort();
         // Everyone who answered, and the stale item the router still held,
@@ -1452,7 +1488,7 @@ mod tests {
 
     #[test]
     fn a_silent_device_keeps_nobody_waiting() {
-        let router = collection_router(0);
+        let router = collection_router(0, OLD_NAMES);
         assert_eq!(
             collected(&router),
             vec![LEADER, CHILD, SLEEPY, "5741133700000000"]
@@ -1468,9 +1504,54 @@ mod tests {
 
     #[test]
     fn a_task_stopped_behind_someone_elses_is_asked_again() {
-        let router = collection_router(10);
+        let router = collection_router(10, OLD_NAMES);
         let macs = collected(&router);
         assert!(macs.contains(&CHILD.to_string()) && macs.contains(&LEADER.to_string()));
+    }
+
+    #[test]
+    fn a_build_before_the_rename_is_asked_by_its_own_names() {
+        let router = collection_router(0, NEW_NAMES);
+        assert_eq!(
+            collected(&router),
+            vec![LEADER, CHILD, SLEEPY, "5741133700000000"]
+        );
+        let tasks = posted(&router, "getNetworkDiagnosticTask");
+        let refused = |task: &Value| task["types"].as_array().unwrap().contains(&json!("eui"));
+        // One refusal, and every task after it in the names the router takes.
+        assert_eq!(tasks.len(), 7);
+        assert!(refused(&tasks[0]) && !tasks[1..].iter().any(refused));
+    }
+
+    #[test]
+    fn a_build_that_takes_no_known_names_is_not_an_empty_mesh() {
+        let router = collection_router(0, &["mode"]);
+        let client = Client::for_base_url(&router.base_url);
+        let error = collect(&client, &client.probe().unwrap(), &|_| {}).unwrap_err();
+        assert_eq!(
+            error.partial_reason(),
+            ThreadDiagnosticsPartial::RestProtocol
+        );
+    }
+
+    /// What ot-br-posix v2026.06.0 answered for a simulated router, trimmed.
+    #[test]
+    fn a_build_before_the_rename_is_read_by_its_own_names() {
+        let node = translate_item(&json!({
+            "id": "93b1c75e-23d1-432e-b979-a97c5669f633", "type": "networkDiagnostics",
+            "attributes": {
+                "extAddress": "1e4bc441a162bf41", "rloc16": "0x5400",
+                "mode": { "rxOnWhenIdle": true, "deviceTypeFTD": true, "fullNetworkData": true },
+                "childTable": [ { "childId": 3, "timeout": 12, "linkQuality": 3, "mode": {
+                    "rxOnWhenIdle": false, "deviceTypeFTD": false, "fullNetworkData": false } } ],
+                "eui64": "18b4300000000001", "version": 5
+            }
+        }))
+        .unwrap();
+        assert_eq!(node.eui64.as_deref(), Some("18B4300000000001"));
+        assert_eq!(node.version, Some(5));
+        assert!(node.mode.unwrap().ftd);
+        assert!(!node.child_table.unwrap()[0].mode.ftd);
     }
 
     #[test]
