@@ -137,6 +137,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
     let mut busy: BTreeSet<u64> = BTreeSet::new();
     let mut running = FuturesUnordered::new();
     let mut awake: BTreeSet<u64> = BTreeSet::new();
+    let mut due: Vec<u64> = Vec::new();
     let mut next_start = Instant::now();
 
     loop {
@@ -152,10 +153,17 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
 
         let has_room = running.len() < NODES_AT_ONCE && Instant::now() >= next_start;
         // One being visited stays until that is over: it may have been too early.
-        awake.retain(|node_id| {
+        let still_wanted = |node_id: &u64| {
             context.nodes.contains(*node_id) && !context.subscriptions.is_live(*node_id)
-        });
+        };
+        awake.retain(still_wanted);
+        due.retain(still_wanted);
+        // A node that checked in is asleep again before there is room.
         let next = awake.iter().find(|id| !busy.contains(id)).copied();
+        let next = next.or_else(|| {
+            let mut due = due.iter();
+            due.find(|id| has_room && !busy.contains(id)).copied()
+        });
         let next = next.or_else(|| {
             let devices = context.nodes.devices().into_iter();
             devices
@@ -174,6 +182,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
         });
         if let Some(node_id) = next {
             awake.remove(&node_id);
+            due.retain(|id| *id != node_id);
             busy.insert(node_id);
             next_start = Instant::now() + config.stagger;
             let context = &context;
@@ -191,6 +200,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
             }
         };
         let checked_in = async { Wake::CheckedIn(context.next_awake().await) };
+        let look_at = async { Wake::LookAt(context.next_due().await) };
         let time = async {
             // Not before the next node may start, and then once a second.
             let look_again = Instant::now() + Duration::from_secs(1);
@@ -198,7 +208,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
             async_io::Timer::at(if paced { next_start } else { look_again }).await;
             Wake::Time
         };
-        match or(finished, or(checked_in, time)).await {
+        match or(finished, or(checked_in, or(look_at, time))).await {
             Wake::Finished(node_id, at) => {
                 busy.remove(&node_id);
                 let answered = context.nodes.get(node_id).is_some_and(|n| n.available);
@@ -212,6 +222,11 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
             Wake::CheckedIn(node_id) => {
                 awake.insert(node_id);
             }
+            Wake::LookAt(node_id) => {
+                if !due.contains(&node_id) {
+                    due.push(node_id);
+                }
+            }
             Wake::Time => {}
         }
     }
@@ -220,6 +235,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
 enum Wake {
     Finished(u64, Instant),
     CheckedIn(u64),
+    LookAt(u64),
     Time,
 }
 
@@ -239,6 +255,8 @@ pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
     // The first report of a node nothing was known of may show it to be sleepy.
     let known = max_report_interval(context, node_id);
     if known != ceiling && context.subscriptions.is_live(node_id) {
+        // It may drop the first subscription before it confirms the second.
+        context.subscriptions.forget(node_id);
         subscribe_node(context, node_id, known).await;
     }
 }

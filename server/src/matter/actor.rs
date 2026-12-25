@@ -175,12 +175,13 @@ impl MatterOp {
         }
     }
 
-    /// What a timeout means: for an op that only reads from a node, that the
-    /// node is not there.
+    /// What a timeout means: for an op on a node, that the node is not there.
     fn timeout_code(&self) -> ErrorCode {
         match self {
             Self::ReadAttributes { .. }
             | Self::Subscribe { .. }
+            | Self::WriteAttribute { .. }
+            | Self::Invoke { .. }
             | Self::Interview { .. }
             | Self::Ping { .. } => ErrorCode::NodeNotResolving,
             _ => ErrorCode::SdkStackError,
@@ -258,8 +259,8 @@ impl MatterHandle {
     /// for its reply.
     ///
     /// A timeout here means the actor is stuck on Matter I/O, not that the
-    /// caller's request was invalid, so it maps to the SDK error rather than
-    /// an argument error.
+    /// caller's request was invalid, so it never maps to an argument error; see
+    /// [`MatterOp::timeout_code`].
     pub async fn call(&self, op: MatterOp) -> Result<MatterOutcome, ApiError> {
         let turn = op.turn();
         self.call_in_turn(op, turn).await

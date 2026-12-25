@@ -217,7 +217,7 @@ mod tests {
             let device = async { requests.recv().await.unwrap().answer(Err(error)) };
             let (answer, ()) = block_on(zip(device_command(&args, call(&context)), device));
             assert!(answer.is_err());
-            let woken = block_on(or(async { Some(context.next_awake().await) }, async {
+            let woken = block_on(or(async { Some(context.next_due().await) }, async {
                 async_io::Timer::after(std::time::Duration::from_millis(20)).await;
                 None
             }));

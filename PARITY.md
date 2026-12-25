@@ -151,7 +151,7 @@ What closing each one takes, and what it takes to prove closed, is in
    timestamp path in particular is asserted only by unit tests.
 
    Polling remains for the two cases where it is the answer: a node that will
-   not subscribe, and a subscription silent for twice its `max_interval`.
+   not subscribe, and a subscription that has gone silent.
    Changes this controller *caused* are left to the device's own report, and
    read back only if none comes within two seconds. Reading back at once raced
    the report, and a stale answer that landed last stayed. A node without a
@@ -175,7 +175,7 @@ What closing each one takes, and what it takes to prove closed, is in
    and the node to come back on one of the monitor's next attempts: 15 seconds
    after being marked unavailable, then at doubling intervals up to
    `offline_interval` (five minutes). A device that remembers its subscription
-   over the reboot reports on it, and is then visited at once.
+   over the reboot reports on it, and is then the next to be visited.
 
    Seen with rs-matter's example light, restarted under a running server:
    controllable again after 10 s. The run that proves it on a device is in
