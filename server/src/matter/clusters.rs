@@ -7,7 +7,7 @@
 //! naming rule, so `command_name: "moveToLevelWithOnOff"` and a payload of
 //! `{"level": 128}` resolve to the same ids on both servers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
@@ -24,10 +24,6 @@ struct RawCluster {
     /// Struct definitions the commands above refer to by name.
     #[serde(default)]
     structs: BTreeMap<String, RawStruct>,
-    /// Attribute id (as a string key) -> `us` or `s`, for the attributes the
-    /// Matter IDL types as an epoch.
-    #[serde(default)]
-    epoch: BTreeMap<String, String>,
     /// Writable attribute id (as a string key) -> kind, spelled as in
     /// `RawCommand::types`.
     #[serde(default)]
@@ -44,6 +40,11 @@ struct RawCommand {
     /// TLV tag (as a string key) -> field kind, used when encoding a payload.
     #[serde(default)]
     types: BTreeMap<String, String>,
+    /// The same for the response fields that hold structs.
+    #[serde(default)]
+    resp_types: BTreeMap<String, String>,
+    #[serde(default)]
+    omit_null: BTreeSet<u32>,
 }
 
 /// A struct a payload field can hold, named by the cluster that defines it.
@@ -52,40 +53,21 @@ struct RawStruct {
     fields: BTreeMap<String, u32>,
     #[serde(default)]
     types: BTreeMap<String, String>,
+    #[serde(default)]
+    omit_null: BTreeSet<u32>,
 }
 
 #[derive(Debug)]
 pub struct ClusterMeta {
     commands: Vec<CommandMeta>,
-    epoch: BTreeMap<u32, EpochUnit>,
     attr_kinds: BTreeMap<u32, FieldKind>,
 }
 
-/// How an epoch-typed attribute counts.
-///
-/// Matter measures both from 2000-01-01T00:00:00 UTC; the reference reports
-/// them as Unix time, so the conversion happens at the codec boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EpochUnit {
-    Seconds,
-    Micros,
-}
-
-impl EpochUnit {
-    /// How far the Matter epoch sits after the Unix one, in this unit.
-    pub const fn unix_offset(self) -> u64 {
-        const MATTER_EPOCH_UNIX_SECS: u64 = 946_684_800;
-        match self {
-            Self::Seconds => MATTER_EPOCH_UNIX_SECS,
-            Self::Micros => MATTER_EPOCH_UNIX_SECS * 1_000_000,
-        }
-    }
-}
-
-/// What a payload field holds. TLV is self-describing on read, so this is
-/// only consulted when encoding: it is what tells a JSON string destined for
-/// an octet-string field to be decoded from base64 rather than sent as text,
-/// and a JSON object destined for a struct field which of its keys are names.
+/// What a payload field holds. TLV is self-describing except for names, so
+/// this is mostly consulted when encoding: it is what tells a JSON string
+/// destined for an octet-string field to be decoded from base64 rather than sent
+/// as text, and a JSON object destined for a struct field which of its keys are
+/// names. When decoding a response, it names the fields of its structs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldKind {
     Bytes,
@@ -156,6 +138,7 @@ pub struct StructMeta {
     fields: Vec<(String, u32)>,
     /// TLV context tag -> field kind.
     kinds: BTreeMap<u32, FieldKind>,
+    omit_null: BTreeSet<u32>,
 }
 
 impl StructMeta {
@@ -169,8 +152,22 @@ impl StructMeta {
             .map(|(_, tag)| *tag)
     }
 
+    /// The wire name of the field with a TLV tag.
+    pub fn field(&self, tag: u32) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(_, field_tag)| *field_tag == tag)
+            .map(|(name, _)| name.as_str())
+    }
+
     pub fn kind(&self, tag: u32) -> &FieldKind {
         self.kinds.get(&tag).unwrap_or(&FieldKind::Other)
+    }
+
+    /// Whether a null for this field has to be left out: see
+    /// [`CommandMeta::omits_null`].
+    pub fn omits_null(&self, tag: u32) -> bool {
+        self.omit_null.contains(&tag)
     }
 }
 
@@ -184,6 +181,20 @@ struct Resolver {
 }
 
 impl Resolver {
+    /// TLV tag -> kind, for the fields of a command or a struct.
+    fn kinds(
+        &mut self,
+        types: &BTreeMap<String, String>,
+        definitions: &BTreeMap<String, RawStruct>,
+    ) -> BTreeMap<u32, FieldKind> {
+        types
+            .iter()
+            .filter_map(|(tag, kind)| {
+                Some((tag.parse().ok()?, FieldKind::parse(kind, definitions, self)))
+            })
+            .collect()
+    }
+
     fn resolve(
         &mut self,
         name: &str,
@@ -197,13 +208,7 @@ impl Resolver {
         }
         let definition = definitions.get(name)?;
         self.active.push(name.to_string());
-        let kinds = definition
-            .types
-            .iter()
-            .filter_map(|(tag, kind)| {
-                Some((tag.parse().ok()?, FieldKind::parse(kind, definitions, self)))
-            })
-            .collect();
+        let kinds = self.kinds(&definition.types, definitions);
         self.active.pop();
 
         let meta = Arc::new(StructMeta {
@@ -214,6 +219,7 @@ impl Resolver {
                 .map(|(field, tag)| (wire_field_name(field), *tag))
                 .collect(),
             kinds,
+            omit_null: definition.omit_null.clone(),
         });
         self.done.insert(name.to_string(), Arc::clone(&meta));
         Some(meta)
@@ -227,10 +233,11 @@ pub struct CommandMeta {
     pub name: String,
     /// Payload field wire name -> TLV context tag.
     pub request_fields: Vec<(String, u32)>,
-    /// TLV context tag -> response field wire name.
-    pub response_fields: BTreeMap<u32, String>,
+    /// The struct the command is answered with, or `Other` if there is none.
+    pub response: FieldKind,
     /// TLV context tag -> payload field kind.
     request_kinds: BTreeMap<u32, FieldKind>,
+    omit_null: BTreeSet<u32>,
 }
 
 impl ClusterMeta {
@@ -248,11 +255,6 @@ impl ClusterMeta {
 
     pub fn command_by_id(&self, id: u32) -> Option<&CommandMeta> {
         self.commands.iter().find(|command| command.id == id)
-    }
-
-    /// The epoch unit an attribute is typed with, if any.
-    pub fn attribute_epoch(&self, id: u32) -> Option<EpochUnit> {
-        self.epoch.get(&id).copied()
     }
 
     /// The kind of value a write to an attribute carries, if it is writable.
@@ -273,6 +275,13 @@ impl CommandMeta {
 
     pub fn request_kind(&self, tag: u32) -> &FieldKind {
         self.request_kinds.get(&tag).unwrap_or(&FieldKind::Other)
+    }
+
+    /// Whether a payload field may be left out but not be null. Home Assistant
+    /// sends null for every field it has no value for, and a device refuses the
+    /// command if it gets one here.
+    pub fn omits_null(&self, tag: u32) -> bool {
+        self.omit_null.contains(&tag)
     }
 }
 
@@ -308,39 +317,28 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                             .into_iter()
                             .map(|(field, tag)| (wire_field_name(&field), tag))
                             .collect(),
-                        response_fields: command
-                            .resp
-                            .into_iter()
-                            .map(|(field, tag)| (tag, wire_field_name(&field)))
-                            .collect(),
-                        request_kinds: command
-                            .types
-                            .iter()
-                            .filter_map(|(tag, kind)| {
-                                Some((
-                                    tag.parse().ok()?,
-                                    FieldKind::parse(kind, &definitions, &mut resolver),
-                                ))
-                            })
-                            .collect(),
+                        response: if command.resp.is_empty() {
+                            FieldKind::Other
+                        } else {
+                            FieldKind::Struct(Arc::new(StructMeta {
+                                name: wire_field_name(&format!("{name}Response")),
+                                fields: command
+                                    .resp
+                                    .iter()
+                                    .map(|(field, tag)| (wire_field_name(field), *tag))
+                                    .collect(),
+                                kinds: resolver.kinds(&command.resp_types, &definitions),
+                                omit_null: BTreeSet::new(),
+                            }))
+                        },
+                        request_kinds: resolver.kinds(&command.types, &definitions),
+                        omit_null: command.omit_null,
                     })
                     .collect();
                 Some((
                     cluster_id,
                     ClusterMeta {
                         commands,
-                        epoch: cluster
-                            .epoch
-                            .into_iter()
-                            .filter_map(|(id, unit)| {
-                                let unit = match unit.as_str() {
-                                    "us" => EpochUnit::Micros,
-                                    "s" => EpochUnit::Seconds,
-                                    _ => return None,
-                                };
-                                Some((id.parse().ok()?, unit))
-                            })
-                            .collect(),
                         attr_kinds: cluster
                             .attr_types
                             .iter()
@@ -393,11 +391,29 @@ mod tests {
     }
 
     #[test]
-    fn response_fields_are_indexed_by_tag() {
+    fn response_fields_are_named_down_to_their_structs() {
         let general_commissioning = cluster(48).unwrap();
         let command = general_commissioning.command("armFailSafe").unwrap();
-        assert_eq!(command.response_fields.get(&0).unwrap(), "errorCode");
-        assert_eq!(command.response_fields.get(&1).unwrap(), "debugText");
+        let FieldKind::Struct(response) = &command.response else {
+            panic!("got {:?}", command.response);
+        };
+        assert_eq!(response.field(0), Some("errorCode"));
+        assert_eq!(response.field(1), Some("debugText"));
+        assert_eq!(response.field(2), None);
+
+        let get_user = cluster(257).unwrap().command("getUser").unwrap();
+        let FieldKind::Struct(response) = &get_user.response else {
+            panic!("got {:?}", get_user.response);
+        };
+        assert_eq!(response.field(6), Some("credentials"));
+        let FieldKind::Struct(credential) = response.kind(6).element() else {
+            panic!("got {:?}", response.kind(6));
+        };
+        assert_eq!(credential.field(1), Some("credentialIndex"));
+
+        // Answered with a status only.
+        let toggle = cluster(6).unwrap().command("toggle").unwrap();
+        assert_eq!(toggle.response, FieldKind::Other);
     }
 
     #[test]
@@ -465,29 +481,6 @@ mod tests {
         // Clients send this as PINCode or pinCode depending on their SDK.
         assert_eq!(lock.request_tag("PINCode"), lock.request_tag("pinCode"));
         assert!(lock.request_tag("PINCode").is_some());
-    }
-
-    #[test]
-    fn epoch_typed_attributes_are_labelled_with_their_unit() {
-        let time_sync = cluster(56).unwrap();
-        // UTCTime.
-        assert_eq!(time_sync.attribute_epoch(0), Some(EpochUnit::Micros));
-
-        let evse = cluster(153).unwrap();
-        // NextChargeStartTime.
-        assert_eq!(evse.attribute_epoch(35), Some(EpochUnit::Seconds));
-
-        // An ordinary integer attribute is not an epoch, and neither is an
-        // attribute id that belongs to a different cluster.
-        assert_eq!(cluster(6).unwrap().attribute_epoch(0), None);
-        assert_eq!(time_sync.attribute_epoch(1), None);
-    }
-
-    #[test]
-    fn the_matter_epoch_offset_is_the_2000_01_01_boundary() {
-        // 1970-01-01 to 2000-01-01 is 30 years with 7 leap days.
-        assert_eq!(EpochUnit::Seconds.unix_offset(), 946_684_800);
-        assert_eq!(EpochUnit::Micros.unix_offset(), 946_684_800_000_000);
     }
 
     #[test]

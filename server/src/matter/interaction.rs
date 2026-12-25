@@ -6,7 +6,6 @@
 //! see [`crate::matter::tlv_json`] — and Matter failures are mapped onto the
 //! protocol's error codes here rather than leaking rs-matter errors upward.
 
-use std::collections::BTreeMap;
 use std::num::NonZeroU8;
 
 use serde_json::{Map, Value};
@@ -26,6 +25,7 @@ use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
 use crate::protocol::model::AttributesData;
 use crate::protocol::paths::{format_path, ParsedPath};
 
+use super::clusters::FieldKind;
 use super::tlv_json::{self, TlvNode};
 
 /// Status code the protocol reports for a successful write.
@@ -238,7 +238,7 @@ pub async fn subscribe<C: Crypto>(
 ///
 /// Shared by the read path, the subscribe priming report, and the ongoing
 /// reports the responder receives, because all three carry the same shape and
-/// must decode it the same way — epoch conversion included.
+/// must decode it the same way.
 ///
 /// A value that cannot be decoded is left out, and costs none of the others.
 ///
@@ -260,7 +260,7 @@ pub fn collect_attributes(
                 let cluster = data.path.cluster.unwrap_or(0);
                 let attribute = data.path.attr.unwrap_or(0);
                 let path = format_path(data.path.endpoint.unwrap_or(0), cluster, attribute);
-                let value = match tlv_json::attribute_to_json(cluster, attribute, &data.data) {
+                let value = match tlv_json::to_json(&data.data) {
                     Ok(value) => value,
                     Err(error) => {
                         log::warn!(
@@ -417,7 +417,7 @@ pub async fn write_attribute<C: Crypto>(
 
 /// Invoke a command.
 ///
-/// `response_names` names the top-level response fields; when it is empty the
+/// `response_kind` names the response fields; when it is not a struct the
 /// response decodes tag-based, matching how the reference treats a command it
 /// has no schema for.
 #[allow(clippy::too_many_arguments)]
@@ -431,7 +431,7 @@ pub async fn invoke<C: Crypto>(
     command: u32,
     payload: TlvNode,
     timed_timeout_ms: Option<u16>,
-    response_names: &BTreeMap<u32, String>,
+    response_kind: &FieldKind,
 ) -> Result<Value, ApiError> {
     let exchange = open(matter, crypto, fabric_index, node_id).await?;
     let mut sender = exchange
@@ -481,12 +481,8 @@ pub async fn invoke<C: Crypto>(
                 for entry in responses.iter() {
                     match entry.map_err(|e| im_error("invoke response entry", e))? {
                         CmdResp::Cmd(data) => {
-                            result = if response_names.is_empty() {
-                                tlv_json::to_json(&data.data)
-                            } else {
-                                tlv_json::to_json_named(&data.data, response_names)
-                            }
-                            .map_err(|e| im_error("invoke response value", e))?;
+                            result = tlv_json::to_json_named(&data.data, response_kind)
+                                .map_err(|e| im_error("invoke response value", e))?;
                         }
                         CmdResp::Status(status) => {
                             if status.status.status != IMStatusCode::Success {

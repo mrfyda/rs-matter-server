@@ -36,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::matter::clusters::FieldKind;
 use crate::matter::tlv_json::TlvNode;
 use crate::protocol::events::Event;
 use crate::protocol::model::MatterNodeData;
@@ -217,7 +218,7 @@ async fn sync_node(
                 SET_UTC_TIME_COMMAND,
                 payload,
                 None,
-                BTreeMap::new(),
+                FieldKind::Other,
             )
             .await
         {

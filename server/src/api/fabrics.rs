@@ -5,10 +5,9 @@
 //! they compose from the actor's read/write/invoke rather than needing their
 //! own transport support.
 
-use std::collections::BTreeMap;
-
 use serde_json::{json, Value};
 
+use crate::matter::clusters::FieldKind;
 use crate::matter::tlv_json::TlvNode;
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::message::Args;
@@ -118,7 +117,7 @@ pub async fn remove_fabric(
             REMOVE_FABRIC_COMMAND,
             TlvNode::Struct(vec![(0, TlvNode::U64(fabric_index as u64))]),
             None,
-            BTreeMap::new(),
+            FieldKind::Other,
         )
         .await?;
 
@@ -165,7 +164,7 @@ pub async fn push_fabric_label(
             UPDATE_FABRIC_LABEL_COMMAND,
             TlvNode::Struct(vec![(0, TlvNode::Utf8(label.to_string()))]),
             None,
-            BTreeMap::new(),
+            FieldKind::Other,
         )
         .await?;
 

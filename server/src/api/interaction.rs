@@ -1,7 +1,5 @@
 //! Attribute reads and writes, and command invocation.
 
-use std::collections::BTreeMap;
-
 use serde_json::{json, Value};
 
 use crate::matter::clusters;
@@ -110,11 +108,11 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
             .or_else(|| numeric_id.and_then(|id| cluster.command_by_id(id)))
     });
 
-    let (command_id, encoded, response_names) = match meta {
+    let (command_id, encoded, response_kind) = match meta {
         Some(command) => (
             command.id,
             tlv_json::command_payload_from_json(command, &payload)?,
-            command.response_fields.clone(),
+            command.response.clone(),
         ),
         None => {
             // No metadata: the caller must address the command numerically,
@@ -130,7 +128,7 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
             (
                 command_id,
                 tlv_json::from_json(&payload, &clusters::FieldKind::Other)?,
-                BTreeMap::new(),
+                clusters::FieldKind::Other,
             )
         }
     };
@@ -152,7 +150,7 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
             command_id,
             encoded,
             timed_timeout_ms,
-            response_names,
+            response_kind,
         )
         .await?;
 
