@@ -31,8 +31,9 @@ A payload field's kind is one of the scalar names below (`int` is unsigned,
 table. Structs are emitted by reference rather than inlined: the same struct is
 often reachable from several commands, and a reference cannot recurse forever
 if a definition ever becomes cyclic. A cluster's `attr_types` gives its writable
-attributes' kinds in the same terms, and a command's `resp_types` those of the
-response fields that hold structs, whose own fields have names to report.
+attributes' kinds in the same terms, a command's `resp_types` those of the
+response fields that hold structs, whose own fields have names to report, and
+`event_types` those of the events that have fields.
 
 `omit_null` lists the fields that may be left out but not be null. Clients send
 null for them all the same.
@@ -308,15 +309,23 @@ def main(generated_dir: str, out_path: str) -> None:
         attr_types = parse_attribute_types(source, attributes, structs)
         definitions.update(collect_structs(scopes, attr_types, structs))
 
+        events = enums.get("EventId", {})
+        event_types = {
+            str(id): f"struct:{name}" for name, id in events.items() if name in structs
+        }
+        definitions.update(collect_structs(scopes, event_types, structs))
+
         cluster = {
             "name": pascal(path.stem),
             "revision": revision,
             "commands": commands,
             "attributes": attributes,
-            "events": enums.get("EventId", {}),
+            "events": events,
         }
         if attr_types:
             cluster["attr_types"] = attr_types
+        if event_types:
+            cluster["event_types"] = event_types
         if definitions:
             cluster["structs"] = definitions
         registry[str(cluster_id)] = cluster

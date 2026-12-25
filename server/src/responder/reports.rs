@@ -30,6 +30,7 @@ use crate::protocol::model::{AttributesData, MatterNodeEvent};
 use crate::state::ServerContext;
 use crate::storage::nodes::Coverage;
 
+use crate::matter::clusters::{self, FieldKind};
 use crate::matter::interaction::collect_attributes;
 use crate::matter::tlv_json;
 use crate::state::subscriptions::Registry;
@@ -214,7 +215,10 @@ fn node_events(node_id: u64, report: &ReportDataResp<'_>) -> Vec<MatterNodeEvent
             }
         };
 
-        let value = match tlv_json::to_json(&data.data) {
+        let (cluster_id, event_id) = (data.path.cluster.unwrap_or(0), data.path.event.unwrap_or(0));
+        let kind =
+            clusters::cluster(cluster_id).map_or(&FieldKind::Other, |c| c.event_kind(event_id));
+        let value = match tlv_json::to_json_named(&data.data, kind) {
             Ok(value) => value,
             Err(error) => {
                 log::warn!(
@@ -229,8 +233,8 @@ fn node_events(node_id: u64, report: &ReportDataResp<'_>) -> Vec<MatterNodeEvent
         events.push(MatterNodeEvent {
             node_id,
             endpoint_id: data.path.endpoint.unwrap_or(0),
-            cluster_id: data.path.cluster.unwrap_or(0),
-            event_id: data.path.event.unwrap_or(0),
+            cluster_id,
+            event_id,
             event_number: data.event_number,
             priority: data.priority as u8,
             timestamp,
@@ -431,7 +435,24 @@ mod tests {
         assert_eq!(event.priority, EventPriority::Info as u8);
         assert_eq!(event.timestamp, 1_700_000_000_000);
         assert_eq!(event.timestamp_type, TIMESTAMP_EPOCH);
-        assert_eq!(event.data, json!({ "0": 1 }));
+        assert_eq!(event.data, json!({ "newPosition": 1 }));
+    }
+
+    #[test]
+    fn the_fields_of_an_event_nobody_describes_keep_their_tags() {
+        let mut data = [0u8; 32];
+        let len = payload(&mut data);
+        let entry = EventResp::Data(EventData::new(
+            path(1, 0xFFF1_FC00, 1),
+            7,
+            EventPriority::Info,
+            EventDataTimestamp::EpochTimestamp(1),
+            TLVElement::new(&data[..len]),
+        ));
+
+        let mut buf = [0u8; 256];
+        let len = report(&[entry], &mut buf);
+        assert_eq!(decode(&buf[..len], 42)[0].data, json!({ "0": 1 }));
     }
 
     #[test]
