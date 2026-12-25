@@ -5,7 +5,7 @@ on:
   schedule:
     - cron: '43 5 * * 1'
   pull_request:
-    paths: ['conformance/**', '.github/workflows/conformance.yml']
+    paths: ['conformance/**', 'server/src/matter/vendor_clusters.json', '.github/workflows/conformance.yml']
   workflow_dispatch:
 
 concurrency:

@@ -13,6 +13,13 @@ This product includes data derived from third-party Apache-2.0 projects:
       Copyright the Project CHIP Authors, Apache-2.0
     Regenerate with tools/build_registry.py; see that file for the procedure.
 
+  server/src/matter/vendor_clusters.json
+    The same for the clusters, attributes, commands and events that vendors add,
+    extracted from packages/custom-clusters.
+      matterjs-server — https://github.com/matter-js/matterjs-server
+      Copyright 2025-2026 Open Home Foundation, Apache-2.0
+    Regenerate with conformance/vendor-clusters.mjs.
+
   server/src/api/vendors.json
     The Matter vendor-id to vendor-name table, extracted from
     packages/ws-controller/src/data/VendorIDs.ts.

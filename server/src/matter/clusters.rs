@@ -3,9 +3,10 @@
 //! `device_command` addresses commands and their payload fields by *name*, so
 //! the server needs the same cluster metadata the reference gets from
 //! matter.js. The table is lifted from rs-matter's own generated cluster code
-//! (see `clusters.json`) and the names are converted with the reference's wire
-//! naming rule, so `command_name: "moveToLevelWithOnOff"` and a payload of
-//! `{"level": 128}` resolve to the same ids on both servers.
+//! (see `clusters.json`), what vendors add to that from the reference's own
+//! definitions (see `vendor_clusters.json`), and the names are converted with
+//! the reference's wire naming rule, so `command_name: "moveToLevelWithOnOff"`
+//! and a payload of `{"level": 128}` resolve to the same ids on both servers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -16,8 +17,10 @@ use super::wire_naming::wire_field_name;
 
 /// Generated from rs-matter's cluster definitions; see the module docs.
 const REGISTRY_JSON: &str = include_str!("clusters.json");
+/// The same for what vendors add, from the reference's definitions.
+const VENDOR_JSON: &str = include_str!("vendor_clusters.json");
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RawCluster {
     #[serde(default)]
     commands: BTreeMap<String, RawCommand>,
@@ -321,8 +324,18 @@ fn normalize(name: &str) -> String {
 fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
     static REGISTRY: OnceLock<BTreeMap<u32, ClusterMeta>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        let raw: BTreeMap<String, RawCluster> =
-            serde_json::from_str(REGISTRY_JSON).expect("bundled cluster registry is valid JSON");
+        let parse = |json| -> BTreeMap<String, RawCluster> {
+            serde_json::from_str(json).expect("bundled cluster registry is valid JSON")
+        };
+        let mut raw = parse(REGISTRY_JSON);
+        for (id, vendor) in parse(VENDOR_JSON) {
+            let cluster = raw.entry(id).or_default();
+            cluster.commands.extend(vendor.commands);
+            cluster.structs.extend(vendor.structs);
+            cluster.attr_types.extend(vendor.attr_types);
+            cluster.event_types.extend(vendor.event_types);
+            cluster.timed_attributes.extend(vendor.timed_attributes);
+        }
         raw.into_iter()
             .filter_map(|(cluster_id, cluster)| {
                 let cluster_id = cluster_id.parse::<u32>().ok()?;
@@ -452,6 +465,13 @@ mod tests {
             panic!("got {:?}", changed.kind(4));
         };
         assert_eq!(entry.field(1), Some("privilege"));
+
+        // Aqara's VisitCountDelta, which rs-matter does not define.
+        let aqara = cluster(0x115F_FC0B).unwrap();
+        let FieldKind::Struct(visits) = aqara.event_kind(1) else {
+            panic!("got {:?}", aqara.event_kind(1));
+        };
+        assert_eq!(visits.field(0), Some("countDelta"));
 
         // PumpConfigurationAndControl's AirDetection says nothing more.
         assert_eq!(*cluster(512).unwrap().event_kind(15), FieldKind::Other);

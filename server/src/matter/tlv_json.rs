@@ -696,6 +696,51 @@ mod tests {
         );
     }
 
+    /// rs-matter does not define these; the reference's own definitions do.
+    #[test]
+    fn vendor_clusters_encode_by_name_and_kind() {
+        const HEIMAN: u32 = 0x120B_FC01;
+        const AQARA_SENSING: u32 = 0x115F_FC0A;
+        const HEIMAN_CLIMATE: u32 = 0x120B_FE90;
+        const EVE: u32 = 0x130A_FC01;
+        let command = |cluster, name: &str, payload| {
+            let cluster = crate::matter::clusters::cluster(cluster).unwrap();
+            command_payload_from_json(cluster.command(name).unwrap(), &payload).unwrap()
+        };
+        assert_eq!(
+            command(HEIMAN, "MutingSensor", json!({ "mutingTime": 60 })),
+            TlvNode::Struct(vec![(0, TlvNode::U64(60))])
+        );
+        let zone = TlvNode::Struct(vec![(2, TlvNode::Bytes(vec![0xDE, 0xAD]))]);
+        assert_eq!(
+            command(
+                AQARA_SENSING,
+                "AppendZone",
+                json!({ "zone": { "zoneBitmask": "3q0=" } })
+            ),
+            TlvNode::Struct(vec![(0, zone)])
+        );
+
+        let written = |cluster, attribute, value| {
+            attribute_value_from_json(cluster, attribute, &value).unwrap()
+        };
+        assert_eq!(written(HEIMAN_CLIMATE, 0, json!(150)), TlvNode::I64(150));
+        let set_config = written(EVE, 0x130A_0001, json!("3q0="));
+        assert_eq!(set_config, TlvNode::Bytes(vec![0xDE, 0xAD]));
+
+        // Apple's presets in the standard Thermostat, whose own attributes stay.
+        let preset = json!([{ "presetHandle": "3q0=", "systemMode": 4, "enabled": true }]);
+        assert_eq!(
+            written(513, 0x1349_0010, preset),
+            TlvNode::Array(vec![TlvNode::Struct(vec![
+                (0, TlvNode::Bytes(vec![0xDE, 0xAD])),
+                (1, TlvNode::U64(4)),
+                (2, TlvNode::Bool(true)),
+            ])])
+        );
+        assert_eq!(written(513, 18, json!(2100)), TlvNode::I64(2100));
+    }
+
     #[test]
     fn octet_string_attributes_are_base64_decoded() {
         // ThreadNetworkDirectory's PreferredExtendedPanID.

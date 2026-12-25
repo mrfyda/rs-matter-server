@@ -24,7 +24,7 @@ npm ci --ignore-scripts
 npm test
 ```
 
-It takes about half a minute, or a minute on a busy machine. Nothing in the build, in CI or in a release depends on it: `.github/workflows/conformance.yml` runs it every week, on demand, and for changes to this folder.
+It takes about half a minute, or a minute on a busy machine. Nothing in the build, in CI or in a release depends on it: `.github/workflows/conformance.yml` runs it every week, on demand, and for changes to this folder or to `vendor_clusters.json`.
 
 | Variable | Default | |
 |---|---|---|
@@ -39,6 +39,10 @@ It takes about half a minute, or a minute on a busy machine. Nothing in the buil
 `known.mjs` lists every accepted difference with its reason and the number of times it occurs. The suite fails on a difference that is not in the list, and on an entry that occurs more or less often than it says. If you fix a bug from the list, remove its entry or correct its count.
 
 A new difference is shown with the value that the model calls for, which tells which of the two servers is right.
+
+## Vendor clusters
+
+`server/src/matter/vendor_clusters.json` has the clusters, attributes, commands and events that the reference adds for vendors. `npm run vendor-clusters` generates it from `@matter-server/custom-clusters`, at the version that `package-lock.json` pins. Run it after a change of that version. `npm test` fails first if the file is out of date.
 
 ## What it does not cover
 
