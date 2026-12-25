@@ -22,23 +22,15 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use rs_matter::im::{EventDataTimestamp, EventResp, IMStatusCode, ReportDataResp};
-use rs_matter::im::{ReportContext, ReportDataHandler};
+use rs_matter::im::{IMStatusCode, ReportContext, ReportDataHandler, ReportDataResp};
 
 use crate::protocol::error::ApiError;
-use crate::protocol::model::{AttributesData, MatterNodeEvent};
+use crate::protocol::model::AttributesData;
 use crate::state::ServerContext;
 use crate::storage::nodes::Coverage;
 
-use crate::matter::clusters::{self, FieldKind};
-use crate::matter::interaction::collect_attributes;
-use crate::matter::tlv_json;
+use crate::matter::interaction::{collect_attributes, node_events};
 use crate::state::subscriptions::Registry;
-
-/// `timestamp` counts milliseconds since the device booted.
-const TIMESTAMP_SYSTEM: u8 = 0;
-/// `timestamp` counts milliseconds since the Unix epoch.
-const TIMESTAMP_EPOCH: u8 = 1;
 
 /// Turns incoming reports into the protocol's events.
 pub struct ReportReceiver {
@@ -159,90 +151,11 @@ impl ReportDataHandler for ReportReceiver {
         }
 
         for event in node_events(node_id, report) {
-            self.context
-                .events
-                .publish(crate::protocol::events::Event::node_event(&event));
-            self.context.record_node_event(event);
+            crate::updates::event_reported(&self.context, event);
         }
 
         Ok(())
     }
-}
-
-/// Turn a report's event entries into the protocol's `node_event` payloads.
-///
-/// A per-event decode failure drops that event and keeps the rest: one
-/// unreadable event is not a reason to lose a lock's audit trail.
-fn node_events(node_id: u64, report: &ReportDataResp<'_>) -> Vec<MatterNodeEvent> {
-    let Some(reports) = report.event_reports.as_ref() else {
-        return Vec::new();
-    };
-
-    let mut events = Vec::new();
-    // A device may delta-encode a timestamp against the previous event of the
-    // same kind, so the previous one has to be remembered while walking the
-    // list.
-    let mut last_epoch: Option<u64> = None;
-    let mut last_system: Option<u64> = None;
-
-    for entry in reports.iter() {
-        let Ok(EventResp::Data(data)) = entry else {
-            // A status entry means the node declined one event path — normal
-            // on a wildcard subscription, and nothing to report.
-            continue;
-        };
-
-        let (timestamp, timestamp_type) = match data.timestamp {
-            EventDataTimestamp::EpochTimestamp(value) => {
-                last_epoch = Some(value);
-                (value, TIMESTAMP_EPOCH)
-            }
-            EventDataTimestamp::SystemTimestamp(value) => {
-                last_system = Some(value);
-                (value, TIMESTAMP_SYSTEM)
-            }
-            // A delta with nothing to add to is reported as it arrived; the
-            // alternative is inventing a base for it.
-            EventDataTimestamp::DeltaEpochTimestamp(delta) => {
-                let value = last_epoch.map_or(delta, |base| base.saturating_add(delta));
-                last_epoch = Some(value);
-                (value, TIMESTAMP_EPOCH)
-            }
-            EventDataTimestamp::DeltaSystemTimestamp(delta) => {
-                let value = last_system.map_or(delta, |base| base.saturating_add(delta));
-                last_system = Some(value);
-                (value, TIMESTAMP_SYSTEM)
-            }
-        };
-
-        let (cluster_id, event_id) = (data.path.cluster.unwrap_or(0), data.path.event.unwrap_or(0));
-        let kind =
-            clusters::cluster(cluster_id).map_or(&FieldKind::Other, |c| c.event_kind(event_id));
-        let value = match tlv_json::to_json_named(&data.data, kind) {
-            Ok(value) => value,
-            Err(error) => {
-                log::warn!(
-                    "Node {} sent an event this server could not decode: {:?}",
-                    node_id,
-                    error.code()
-                );
-                continue;
-            }
-        };
-
-        events.push(MatterNodeEvent {
-            node_id,
-            endpoint_id: data.path.endpoint.unwrap_or(0),
-            cluster_id,
-            event_id,
-            event_number: data.event_number,
-            priority: data.priority as u8,
-            timestamp,
-            timestamp_type,
-            data: value,
-        });
-    }
-    events
 }
 
 #[cfg(test)]
@@ -251,12 +164,15 @@ mod tests {
     use std::time::Duration;
 
     use rs_matter::im::{
-        AttrData, AttrPath, AttrResp, EventData, EventPath, EventPriority, EventStatus,
-        GenericPath, IMStatusCode, ReportDataRespTag,
+        AttrData, AttrPath, AttrResp, EventData, EventDataTimestamp, EventPath, EventPriority,
+        EventResp, EventStatus, GenericPath, IMStatusCode, ReportDataRespTag,
     };
     use rs_matter::tlv::{FromTLV, Nullable, TLVElement, TLVTag, TLVWrite, ToTLV};
     use rs_matter::utils::storage::WriteBuf;
     use serde_json::{json, Value};
+
+    use crate::matter::interaction::{TIMESTAMP_EPOCH, TIMESTAMP_SYSTEM};
+    use crate::protocol::model::MatterNodeEvent;
 
     const MINUTE: Duration = Duration::from_secs(60);
 

@@ -5,7 +5,7 @@
 
 use crate::protocol::error::ApiError;
 use crate::protocol::events::Event;
-use crate::protocol::model::{AttributesData, MatterNodeData};
+use crate::protocol::model::{AttributesData, MatterNodeData, MatterNodeEvent};
 use crate::protocol::now_iso;
 use crate::state::ServerContext;
 use crate::storage::nodes::Coverage;
@@ -33,6 +33,12 @@ pub fn reported(
     announce(context, &diff);
     context.events.publish(Event::node_updated(&diff.node));
     context.nodes.save_soon();
+}
+
+/// Something that happened at a node.
+pub fn event_reported(context: &ServerContext, event: MatterNodeEvent) {
+    context.events.publish(Event::node_event(&event));
+    context.record_node_event(event);
 }
 
 /// Values a client read or wrote. Returns whether any of them changed.
