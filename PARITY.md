@@ -72,7 +72,7 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `node_updated` | ✅ | Interviews, reported and polled changes, and availability transitions. |
 | `node_removed` | ✅ | Bare node id as the payload. |
 | `attribute_updated` | ✅ | `[node_id, path, value]`. Produced by a node's own subscription reports, and by reads, writes, interviews and polling. |
-| `endpoint_added` / `endpoint_removed` | ✅ | Derived from the endpoints an interview or poll reports. |
+| `endpoint_added` / `endpoint_removed` | ✅ | Derived from the endpoints an interview or poll reports, and from a node's subscription reports: an endpoint that is taken off the root endpoint's `PartsList` is removed. |
 | `server_info_updated` | ✅ | After credential and fabric-label changes. |
 | `server_shutdown` | ✅ | Published before the listener closes. |
 | `node_event` | ✅ | Emitted from the event reports a node's subscription produces, with the endpoint, cluster, event id, number, priority and timestamp the device sent. A delta-encoded timestamp is resolved against the previous event in the same report. |

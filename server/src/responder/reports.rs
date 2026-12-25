@@ -19,7 +19,8 @@
 //! button press, a lock operation, a node booting. They become `node_event`,
 //! which until now had a shape and a history and nothing to put in them.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use rs_matter::im::{EventDataTimestamp, EventResp, IMStatusCode, ReportDataResp};
 use rs_matter::im::{ReportContext, ReportDataHandler};
@@ -27,7 +28,7 @@ use rs_matter::im::{ReportContext, ReportDataHandler};
 use crate::protocol::error::ApiError;
 use crate::protocol::model::{AttributesData, MatterNodeEvent};
 use crate::state::ServerContext;
-use crate::storage::nodes::{Coverage, NodeStore};
+use crate::storage::nodes::Coverage;
 
 use crate::matter::interaction::collect_attributes;
 use crate::matter::tlv_json;
@@ -41,11 +42,47 @@ const TIMESTAMP_EPOCH: u8 = 1;
 /// Turns incoming reports into the protocol's events.
 pub struct ReportReceiver {
     context: Arc<ServerContext>,
+    unfinished: Unfinished,
 }
 
 impl ReportReceiver {
     pub fn new(context: Arc<ServerContext>) -> Self {
-        Self { context }
+        Self {
+            context,
+            unfinished: Unfinished::default(),
+        }
+    }
+}
+
+/// The attributes of reports that take more than one message, by node, with the
+/// subscription they belong to.
+///
+/// They are applied together: a list may continue in the next message, and half
+/// a PartsList would look as if the other endpoints were gone.
+#[derive(Default)]
+struct Unfinished(Mutex<BTreeMap<u64, (Option<u32>, AttributesData)>>);
+
+impl Unfinished {
+    /// Add a message to its report. Returns what the report holds once that was
+    /// the last one.
+    fn add(
+        &self,
+        node_id: u64,
+        subscription_id: Option<u32>,
+        report: &ReportDataResp<'_>,
+    ) -> Result<AttributesData, ApiError> {
+        let mut unfinished = self.0.lock().unwrap();
+        // One of another subscription was never finished.
+        let mut attributes = match unfinished.remove(&node_id) {
+            Some((id, attributes)) if id == subscription_id => attributes,
+            _ => AttributesData::new(),
+        };
+        collect_attributes(&mut attributes, report, &mut None)?;
+        if report.more_chunks == Some(true) {
+            unfinished.insert(node_id, (subscription_id, attributes));
+            return Ok(AttributesData::new());
+        }
+        Ok(attributes)
     }
 }
 
@@ -103,8 +140,10 @@ impl ReportDataHandler for ReportReceiver {
         // liveness note comes before anything that might decline to publish.
         self.context.subscriptions.note_report(node_id);
 
-        let attributes =
-            report_attributes(&self.context.nodes, node_id, report).map_err(|error| {
+        let attributes = self
+            .unfinished
+            .add(node_id, subscription.subscription_id, report)
+            .map_err(|error| {
                 log::warn!("Node {}'s report could not be decoded: {}", node_id, error);
                 IMStatusCode::Failure
             })?;
@@ -123,20 +162,6 @@ impl ReportDataHandler for ReportReceiver {
 
         Ok(())
     }
-}
-
-/// Decode one message of a subscription report. Earlier messages are already in
-/// the store, so that is where the start of a split list is found.
-fn report_attributes(
-    nodes: &NodeStore,
-    node_id: u64,
-    report: &ReportDataResp<'_>,
-) -> Result<AttributesData, ApiError> {
-    let mut attributes = AttributesData::new();
-    collect_attributes(&mut attributes, report, &mut None, |path| {
-        nodes.attribute(node_id, path)
-    })?;
-    Ok(attributes)
 }
 
 /// Turn a report's event entries into the protocol's `node_event` payloads.
@@ -223,10 +248,7 @@ mod tests {
     };
     use rs_matter::tlv::{FromTLV, Nullable, TLVElement, TLVTag, TLVWrite, ToTLV};
     use rs_matter::utils::storage::WriteBuf;
-    use serde_json::json;
-
-    use crate::protocol::model::MatterNodeData;
-    use crate::storage::StoredNode;
+    use serde_json::{json, Value};
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -294,7 +316,7 @@ mod tests {
 
         let element = TLVElement::new(&buf[..len]);
         let report = ReportDataResp::from_tlv(&element).unwrap();
-        let attributes = report_attributes(&NodeStore::new(), 1, &report).unwrap();
+        let attributes = Unfinished::default().add(1, Some(7), &report).unwrap();
         assert_eq!(attributes.len(), 1);
         assert_eq!(attributes["0/40/5"], json!(true));
     }
@@ -304,8 +326,14 @@ mod tests {
         Append(u8),
     }
 
-    /// Receive one report message about PartsList as `handle_report` does.
-    fn receive(store: &NodeStore, entries: &[Entry]) {
+    /// Receive one message of a report about PartsList. Returns the list once the
+    /// report is complete.
+    fn receive(
+        unfinished: &Unfinished,
+        subscription_id: u32,
+        entries: &[Entry],
+        more_chunks: bool,
+    ) -> Option<Value> {
         let mut buf = [0u8; 256];
         let mut wb = WriteBuf::new(&mut buf);
         wb.start_struct(&TLVTag::Anonymous).unwrap();
@@ -334,30 +362,43 @@ mod tests {
                 .unwrap();
         }
         wb.end_container().unwrap();
+        wb.bool(
+            &TLVTag::Context(ReportDataRespTag::MoreChunkedMsgs as u8),
+            more_chunks,
+        )
+        .unwrap();
         wb.end_container().unwrap();
         let len = wb.get_tail();
 
         let element = TLVElement::new(&buf[..len]);
         let report = ReportDataResp::from_tlv(&element).expect("a readable report");
-        let attributes = report_attributes(store, 1, &report).unwrap();
-        store.merge_attributes(1, attributes, Coverage::Partial);
+        let mut attributes = unfinished.add(1, Some(subscription_id), &report).unwrap();
+        attributes.remove(PARTS_LIST)
     }
 
     #[test]
     fn a_list_split_across_report_messages_is_put_back_together() {
-        let store = NodeStore::new();
-        let mut node = MatterNodeData::new(1, "2026-01-01T00:00:00.000Z".into());
-        node.attributes.insert(PARTS_LIST.into(), json!([7, 8, 9]));
-        store.upsert(StoredNode::new(node));
+        let unfinished = Unfinished::default();
+        let first = [Entry::Whole(&[]), Entry::Append(1)];
+        assert_eq!(receive(&unfinished, 7, &first, true), None);
+        assert_eq!(receive(&unfinished, 7, &[Entry::Append(2)], true), None);
+        let last = [Entry::Append(3)];
+        assert_eq!(
+            receive(&unfinished, 7, &last, false),
+            Some(json!([1, 2, 3]))
+        );
 
-        // The new list replaces the cached one, and its later items join it.
-        receive(&store, &[Entry::Whole(&[]), Entry::Append(1)]);
-        assert_eq!(store.attribute(1, PARTS_LIST), Some(json!([1])));
-        receive(&store, &[Entry::Append(2), Entry::Append(3)]);
-        assert_eq!(store.attribute(1, PARTS_LIST), Some(json!([1, 2, 3])));
+        // The next report starts afresh.
+        let whole = [Entry::Whole(&[4])];
+        assert_eq!(receive(&unfinished, 7, &whole, false), Some(json!([4])));
+    }
 
-        receive(&store, &[Entry::Whole(&[4])]);
-        assert_eq!(store.attribute(1, PARTS_LIST), Some(json!([4])));
+    /// A node that is lost in the middle of a report is subscribed to again.
+    #[test]
+    fn a_report_that_was_never_finished_does_not_leak_into_the_next() {
+        let unfinished = Unfinished::default();
+        assert_eq!(receive(&unfinished, 7, &[Entry::Whole(&[1])], true), None);
+        assert_eq!(receive(&unfinished, 8, &[], false), None);
     }
 
     #[test]
