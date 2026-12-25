@@ -17,7 +17,7 @@
 //!   subscription slots left, or one that refuses a wildcard, still produces
 //!   the same events; only the latency differs.
 //! * **Went quiet?** A device owes a report every `max_interval` even when
-//!   nothing changes, so silence for twice that long means the subscription is
+//!   nothing changes, so silence for well over that means the subscription is
 //!   gone. It is forgotten and re-established from scratch.
 //!
 //! The observable protocol behaviour is identical either way: a change
@@ -34,7 +34,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
 use crate::protocol::events::Event;
-use crate::protocol::model::AttributesData;
+use crate::protocol::model::{AttributesData, MatterNodeData};
 use crate::state::ServerContext;
 use crate::storage::nodes::Coverage;
 use crate::updates;
@@ -49,10 +49,66 @@ const MIN_REPORT_INTERVAL_SECS: u16 = 0;
 /// How long a device may stay silent before it owes a report anyway.
 ///
 /// This is the subscription's keepalive, not its change latency: a change is
-/// reported when it happens. Five minutes is long enough that an idle device
-/// (and a sleepy one) is not woken for nothing, and short enough that a
-/// subscription which died silently is noticed within ten.
-const MAX_REPORT_INTERVAL_SECS: u16 = 300;
+/// reported when it happens. It decides how soon a lamp switched off at the
+/// wall is noticed, so a device that is always on is asked for a minute, as the
+/// reference does. A sleepy one is not woken that often.
+const MAX_REPORT_INTERVAL_SECS: u16 = 60;
+const MAX_REPORT_INTERVAL_SLEEPY_SECS: u16 = 300;
+
+/// The keepalive to ask of a node. Up to ten seconds, by node id, are added so
+/// that the nodes of a home do not all report at the same moment.
+fn max_report_interval(context: &ServerContext, node_id: u64) -> u16 {
+    let sleepy = context
+        .nodes
+        .get(node_id)
+        .is_some_and(|node| is_sleepy(&node));
+    if sleepy {
+        MAX_REPORT_INTERVAL_SLEEPY_SECS
+    } else {
+        MAX_REPORT_INTERVAL_SECS + (node_id % 11) as u16
+    }
+}
+
+/// Whether a node says it sleeps: it has the ICD Management cluster, its Thread
+/// routing role is that of a sleepy end device, or it runs on a battery.
+///
+/// A mains-powered bulb often has neither ICD Management nor a Power Source
+/// cluster, so what a node does not say counts as always on.
+pub(crate) fn is_sleepy(node: &MatterNodeData) -> bool {
+    let attributes = &node.attributes;
+    const ICD_MANAGEMENT: &str = "0/70/";
+    const THREAD_ROUTING_ROLE: &str = "0/53/1";
+    const SLEEPY_END_DEVICE: u64 = 2;
+    attributes
+        .keys()
+        .any(|path| path.starts_with(ICD_MANAGEMENT))
+        || attributes
+            .get(THREAD_ROUTING_ROLE)
+            .and_then(|role| role.as_u64())
+            == Some(SLEEPY_END_DEVICE)
+        || runs_on_battery(node)
+}
+
+/// Whether a node has a battery and no wired power source in use. The batteries
+/// a bridge reports are those of the devices behind it.
+fn runs_on_battery(node: &MatterNodeData) -> bool {
+    const WIRED: u64 = 1 << 0;
+    const BATTERY: u64 = 1 << 1;
+    const ACTIVE: u64 = 1;
+    let mut battery = false;
+    for (path, features) in &node.attributes {
+        let Some(endpoint) = path.strip_suffix("/47/65532") else {
+            continue;
+        };
+        let features = features.as_u64().unwrap_or(0);
+        let status = node.attributes.get(&format!("{endpoint}/47/0"));
+        if features & WIRED != 0 && status.and_then(|status| status.as_u64()) == Some(ACTIVE) {
+            return false;
+        }
+        battery |= features & BATTERY != 0;
+    }
+    battery && !node.is_bridge
+}
 
 /// How the monitor paces itself.
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +160,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
     let mut busy: BTreeSet<u64> = BTreeSet::new();
     let mut running = FuturesUnordered::new();
     let mut awake: BTreeSet<u64> = BTreeSet::new();
+    let mut due: Vec<u64> = Vec::new();
     let mut next_start = Instant::now();
 
     loop {
@@ -119,8 +176,17 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
 
         let has_room = running.len() < NODES_AT_ONCE && Instant::now() >= next_start;
         // One being visited stays until that is over: it may have been too early.
-        awake.retain(|node_id| !context.subscriptions.is_live(*node_id));
+        let still_wanted = |node_id: &u64| {
+            context.nodes.contains(*node_id) && !context.subscriptions.is_live(*node_id)
+        };
+        awake.retain(still_wanted);
+        due.retain(still_wanted);
+        // A node that checked in is asleep again before there is room.
         let next = awake.iter().find(|id| !busy.contains(id)).copied();
+        let next = next.or_else(|| {
+            let mut due = due.iter();
+            due.find(|id| has_room && !busy.contains(id)).copied()
+        });
         let next = next.or_else(|| {
             let devices = context.nodes.devices().into_iter();
             devices
@@ -139,6 +205,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
         });
         if let Some(node_id) = next {
             awake.remove(&node_id);
+            due.retain(|id| *id != node_id);
             busy.insert(node_id);
             next_start = Instant::now() + config.stagger;
             let context = &context;
@@ -156,6 +223,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
             }
         };
         let checked_in = async { Wake::CheckedIn(context.next_awake().await) };
+        let look_at = async { Wake::LookAt(context.next_due().await) };
         let time = async {
             // Not before the next node may start, and then once a second.
             let look_again = Instant::now() + Duration::from_secs(1);
@@ -163,7 +231,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
             async_io::Timer::at(if paced { next_start } else { look_again }).await;
             Wake::Time
         };
-        match or(finished, or(checked_in, time)).await {
+        match or(finished, or(checked_in, or(look_at, time))).await {
             Wake::Finished(node_id, at) => {
                 busy.remove(&node_id);
                 let answered = context.nodes.get(node_id).is_some_and(|n| n.available);
@@ -177,6 +245,11 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
             Wake::CheckedIn(node_id) => {
                 awake.insert(node_id);
             }
+            Wake::LookAt(node_id) => {
+                if !due.contains(&node_id) {
+                    due.push(node_id);
+                }
+            }
             Wake::Time => {}
         }
     }
@@ -185,6 +258,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
 enum Wake {
     Finished(u64, Instant),
     CheckedIn(u64),
+    LookAt(u64),
     Time,
 }
 
@@ -199,9 +273,21 @@ enum Wake {
 /// success, and on failure it stays until the pass that finds it silent, which
 /// is the pass that logs it.
 pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
+    let ceiling = max_report_interval(context, node_id);
+    subscribe_node(context, node_id, ceiling).await;
+    // The first report of a node nothing was known of may show it to be sleepy.
+    let known = max_report_interval(context, node_id);
+    if known != ceiling && context.subscriptions.is_live(node_id) {
+        // It may drop the first subscription before it confirms the second.
+        context.subscriptions.forget(node_id);
+        subscribe_node(context, node_id, known).await;
+    }
+}
+
+async fn subscribe_node(context: &Arc<ServerContext>, node_id: u64, ceiling: u16) {
     match context
         .matter
-        .subscribe(node_id, MIN_REPORT_INTERVAL_SECS, MAX_REPORT_INTERVAL_SECS)
+        .subscribe(node_id, MIN_REPORT_INTERVAL_SECS, ceiling)
         .await
     {
         Ok(subscription) => {
@@ -244,7 +330,7 @@ pub async fn maintain_node(context: &Arc<ServerContext>, node_id: u64) {
 
 /// Whether an error means the node could not be reached at all, as opposed to
 /// having answered and declined.
-fn unreachable(error: &ApiError) -> bool {
+pub(crate) fn unreachable(error: &ApiError) -> bool {
     matches!(
         error.code,
         ProtocolError::NodeNotResolving | ProtocolError::NodeNotReady
@@ -313,7 +399,6 @@ mod tests {
     use super::*;
     use crate::api::tests_support::test_context;
     use crate::matter::actor;
-    use crate::protocol::model::MatterNodeData;
     use crate::storage::StoredNode;
     use futures_lite::future::block_on;
     use serde_json::json;
@@ -434,6 +519,224 @@ mod tests {
             run(context.clone(), quick()).await;
         };
         block_on(or(driver, monitor));
+    }
+
+    /// A node that was removed may still report, and is none of our business.
+    #[test]
+    fn a_node_that_is_not_known_is_not_visited() {
+        let (context, requests) = monitored(0);
+        context.note_check_in(1, std::time::SystemTime::now());
+        let wait = async {
+            async_io::Timer::after(Duration::from_millis(50)).await;
+        };
+        block_on(or(wait, run(context.clone(), quick())));
+        assert!(requests.is_empty());
+    }
+
+    /// What a mains-powered Thread bulb reports: a router, with neither ICD
+    /// Management nor a Power Source cluster.
+    fn bulb(role: u8) -> AttributesData {
+        AttributesData::from([
+            (
+                "0/29/1".into(),
+                json!([29, 31, 40, 48, 49, 51, 53, 60, 62, 63]),
+            ),
+            ("0/53/1".into(), json!(role)),
+            ("1/6/0".into(), json!(true)),
+        ])
+    }
+
+    fn ceiling(request: &actor::Request) -> u16 {
+        match request.op() {
+            actor::MatterOp::Subscribe {
+                max_interval_secs, ..
+            } => *max_interval_secs,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The ceiling the monitor asks of a node with these attributes.
+    fn asked(node_id: u64, attributes: AttributesData) -> u16 {
+        let (context, requests) = monitored(0);
+        let mut node = MatterNodeData::new(node_id, "2026-01-01T00:00:00.000Z".into());
+        node.attributes = attributes;
+        context.nodes.upsert(StoredNode::new(node));
+        let driver = async { ceiling(&next_subscribed(&requests).await.1) };
+        block_on(or(driver, async {
+            run(context.clone(), quick()).await;
+            unreachable!()
+        }))
+    }
+
+    #[test]
+    fn a_node_that_is_always_on_must_report_every_minute() {
+        for role in [3, 4, 5, 6] {
+            assert!((60..=70).contains(&asked(1, bulb(role))), "role {role}");
+        }
+        // No Thread at all: Wi-Fi or Ethernet.
+        let wifi = AttributesData::from([("1/6/0".into(), json!(true))]);
+        assert!((60..=70).contains(&asked(1, wifi)));
+        // Nodes commissioned one after the other do not all report together.
+        let asked: BTreeSet<u16> = (1..=11).map(|id| asked(id, bulb(5))).collect();
+        assert_eq!(asked, (60..=70).collect());
+    }
+
+    #[test]
+    fn a_sleepy_node_is_not_woken_every_minute() {
+        assert_eq!(asked(1, bulb(2)), 300);
+        let mut icd = bulb(5);
+        icd.insert("0/70/0".into(), json!(3600));
+        assert_eq!(asked(1, icd), 300);
+    }
+
+    /// A Wi-Fi lock may have no ICD Management cluster, but does say that it has
+    /// a battery.
+    #[test]
+    fn a_node_on_a_battery_is_not_woken_every_minute() {
+        const BATTERY: (u8, u8) = (2, 1);
+        const WIRED: (u8, u8) = (1, 1);
+        const UNPLUGGED: (u8, u8) = (1, 3);
+        let node = |sources: &[(u8, u8)]| {
+            let mut node = MatterNodeData::new(1, "2026-01-01T00:00:00.000Z".into());
+            for (endpoint, (features, status)) in sources.iter().enumerate() {
+                let path = |attribute| format!("{endpoint}/47/{attribute}");
+                node.attributes.insert(path(65532), json!(features));
+                node.attributes.insert(path(0), json!(status));
+            }
+            node
+        };
+        assert_eq!(asked(1, node(&[BATTERY]).attributes), 300);
+        assert!(is_sleepy(&node(&[UNPLUGGED, BATTERY])));
+        assert!(!is_sleepy(&node(&[WIRED])));
+        assert!(!is_sleepy(&node(&[BATTERY, WIRED])));
+
+        let mut bridge = node(&[BATTERY, BATTERY]);
+        bridge.is_bridge = true;
+        assert!(!is_sleepy(&bridge), "the batteries are behind the bridge");
+    }
+
+    /// Nothing is known of a node before its first interview. It is asked for
+    /// the short interval, and asked again at once if it proves to be sleepy.
+    #[test]
+    fn a_node_that_proves_to_be_sleepy_is_asked_again() {
+        let first_answer = |role| {
+            let (context, requests) = monitored(1);
+            let driver = async {
+                let (_, request) = next_subscribed(&requests).await;
+                assert!((60..=70).contains(&ceiling(&request)));
+                request.answer(Ok(actor::MatterOutcome::Subscribed(
+                    crate::matter::interaction::Subscription {
+                        subscription_id: 1,
+                        max_interval_secs: 60,
+                        attributes: bulb(role),
+                    },
+                )));
+                async_io::Timer::after(Duration::from_millis(100)).await;
+                requests.try_recv().ok().map(|request| ceiling(&request))
+            };
+            block_on(or(driver, async {
+                run(context.clone(), quick()).await;
+                unreachable!()
+            }))
+        };
+        assert_eq!(first_answer(2), Some(300));
+        assert_eq!(first_answer(5), None);
+    }
+
+    /// The device may drop the first subscription as soon as it is asked for
+    /// another, so if it is lost at that moment neither can be counted on.
+    #[test]
+    fn a_sleepy_node_lost_while_asked_again_is_not_taken_to_be_reporting() {
+        let (context, requests) = monitored(1);
+        let driver = async {
+            let (_, request) = next_subscribed(&requests).await;
+            request.answer(Ok(actor::MatterOutcome::Subscribed(
+                crate::matter::interaction::Subscription {
+                    subscription_id: 1,
+                    max_interval_secs: 60,
+                    attributes: bulb(2),
+                },
+            )));
+            let (_, request) = next_subscribed(&requests).await;
+            // Being asked again is nothing a client has to know of.
+            assert!(context.nodes.get(1).unwrap().available);
+            request.answer(Err(ApiError::node_not_resolving(1)));
+            async_io::Timer::after(Duration::from_millis(50)).await;
+            assert!(!context.nodes.get(1).unwrap().available);
+            assert!(!context.subscriptions.is_live(1));
+
+            context.look_at(1);
+            next_subscribed(&requests).await;
+        };
+        block_on(or(driver, run(context.clone(), quick())));
+    }
+
+    /// Have `nodes` fail their first visit, so that none is due for a while.
+    async fn all_fail_once(nodes: u64, requests: &async_channel::Receiver<actor::Request>) {
+        for _ in 0..nodes {
+            let (id, request) = next_subscribed(requests).await;
+            request.answer(Err(ApiError::node_not_resolving(id)));
+        }
+        async_io::Timer::after(Duration::from_millis(50)).await;
+        assert!(requests.is_empty());
+    }
+
+    /// Lamps that all come back after a power cut wait for room, and then get
+    /// their turn in the order they came. A node that checks in cannot wait.
+    #[test]
+    fn nodes_to_look_at_wait_for_room_but_one_that_checks_in_does_not() {
+        let (context, requests) = monitored(7);
+        let driver = async {
+            all_fail_once(7, &requests).await;
+            for id in [6, 5, 4, 3, 2, 1] {
+                context.look_at(id);
+            }
+            let mut visits = Vec::new();
+            for expected in [6, 5, 4, 3] {
+                let (id, request) = next_subscribed(&requests).await;
+                assert_eq!(id, expected);
+                visits.push(request);
+            }
+            async_io::Timer::after(Duration::from_millis(100)).await;
+            assert!(requests.is_empty(), "more than {NODES_AT_ONCE} at once");
+
+            context.note_check_in(7, std::time::SystemTime::now());
+            let (id, request) = next_subscribed(&requests).await;
+            assert_eq!(id, 7);
+            request.answer(Err(ApiError::node_not_resolving(7)));
+
+            let mut last = Vec::new();
+            for (visit, expected) in visits.into_iter().zip([2, 1]) {
+                visit.answer(Err(ApiError::node_not_resolving(0)));
+                let (id, request) = next_subscribed(&requests).await;
+                assert_eq!(id, expected);
+                last.push(request);
+            }
+        };
+        block_on(or(driver, run(context.clone(), quick())));
+    }
+
+    #[test]
+    fn nodes_to_look_at_are_spaced_out() {
+        let (context, requests) = monitored(3);
+        let config = MonitorConfig {
+            stagger: Duration::from_millis(100),
+            ..MonitorConfig::default()
+        };
+        let driver = async {
+            all_fail_once(3, &requests).await;
+            async_io::Timer::after(config.stagger).await;
+            let started = Instant::now();
+            for id in 1..=3 {
+                context.look_at(id);
+            }
+            let (_, _first) = next_subscribed(&requests).await;
+            assert!(started.elapsed() < config.stagger, "there was room");
+            let (_, _second) = next_subscribed(&requests).await;
+            let (_, _third) = next_subscribed(&requests).await;
+            assert!(started.elapsed() >= 2 * config.stagger);
+        };
+        block_on(or(driver, run(context.clone(), config)));
     }
 
     /// Whether a failure means "could not reach it" — which must not be

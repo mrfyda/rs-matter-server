@@ -62,7 +62,8 @@ pub async fn write_attribute(args: &Args, context: CallContext<'_>) -> ApiResult
             encoded,
             timed_timeout_ms,
         )
-        .await?;
+        .await
+        .inspect_err(|error| look_if_unreachable(context, node_id, error))?;
 
     if status == 0 {
         let path = format_path(endpoint, cluster, attribute);
@@ -154,7 +155,8 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
             timed_timeout_ms,
             response_names,
         )
-        .await?;
+        .await
+        .inspect_err(|error| look_if_unreachable(context, node_id, error))?;
 
     let after = if context.server.subscriptions.holds(node_id) {
         crate::confirm::REPORT_WITHIN
@@ -166,6 +168,19 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
         .confirmations
         .request(node_id, endpoint, sent, after);
     Ok(response)
+}
+
+/// A node that did not answer a request has probably lost power, whatever its
+/// subscription says. Have the monitor find out now rather than when the
+/// subscription runs out. A sleepy node may only have been asleep, and would be
+/// again when the monitor tries.
+fn look_if_unreachable(context: CallContext<'_>, node_id: u64, error: &ApiError) {
+    let node = context.server.nodes.get(node_id);
+    let sleepy = node.is_some_and(|node| crate::monitor::is_sleepy(&node));
+    if crate::monitor::unreachable(error) && !sleepy {
+        context.server.subscriptions.forget(node_id);
+        context.server.look_at(node_id);
+    }
 }
 
 /// Timed interactions are requested in milliseconds and capped at what the
@@ -185,8 +200,47 @@ mod tests {
     use super::*;
     use crate::api::tests_support::{call, test_context};
     use crate::protocol::model::MatterNodeData;
+    use crate::storage::nodes::Coverage;
     use crate::storage::StoredNode;
     use futures_lite::future::block_on;
+
+    /// A lamp switched off at the wall: the command is the first to notice, and
+    /// the monitor need not wait for the subscription to run out.
+    #[test]
+    fn a_command_nobody_answers_has_the_node_looked_at() {
+        use futures_lite::future::{or, zip};
+        let looked_at = |error: ApiError, attributes: AttributesData| {
+            let (matter, requests) = crate::matter::actor::channel();
+            let mut context = context_with_node();
+            let known = context
+                .nodes
+                .merge_attributes(1, attributes, Coverage::Complete);
+            assert!(known.is_some());
+            context.matter = matter;
+            let minute = std::time::Duration::from_secs(60);
+            context.subscriptions.established(1, 7, minute);
+            let args = json!({"node_id": 1, "endpoint_id": 1, "cluster_id": 6,
+                "command_name": "On", "payload": {}});
+            let args = Args::new(args);
+            let device = async { requests.recv().await.unwrap().answer(Err(error)) };
+            let (answer, ()) = block_on(zip(device_command(&args, call(&context)), device));
+            assert!(answer.is_err());
+            let woken = block_on(or(async { Some(context.next_due().await) }, async {
+                async_io::Timer::after(std::time::Duration::from_millis(20)).await;
+                None
+            }));
+            assert_eq!(context.subscriptions.is_live(1), woken.is_none());
+            woken
+        };
+        let lamp = AttributesData::new;
+        let lost = || ApiError::node_not_resolving(1);
+        assert_eq!(looked_at(lost(), lamp()), Some(1));
+        // It answered, so it is there.
+        assert_eq!(looked_at(ApiError::sdk("the device refused"), lamp()), None);
+        // It has ICD Management, so it may be asleep.
+        let sleepy = AttributesData::from([("0/70/0".into(), json!(3600))]);
+        assert_eq!(looked_at(lost(), sleepy), None);
+    }
 
     fn context_with_node() -> crate::state::ServerContext {
         let context = test_context();

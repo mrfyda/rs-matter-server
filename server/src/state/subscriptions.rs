@@ -97,16 +97,14 @@ impl Registry {
     /// Whether a node is subscribed and still reporting.
     ///
     /// A device owes a report every `max_interval` even when nothing changed,
-    /// so silence for twice that long means the subscription is gone — the
-    /// device rebooted, or dropped it to make room. Twice, rather than once,
-    /// because a report is due *at* the interval and a slow network is not a
-    /// dead subscription.
+    /// so silence for longer than [`silent_after`] means the subscription is
+    /// gone — the device lost power, or dropped it to make room.
     pub fn is_live(&self, node_id: u64) -> bool {
         self.entries
             .lock()
             .unwrap()
             .get(&node_id)
-            .is_some_and(|entry| entry.last_report.elapsed() < entry.max_interval * 2)
+            .is_some_and(|entry| entry.last_report.elapsed() < silent_after(entry.max_interval))
     }
 
     /// Drop every subscription that has stopped reporting, and say which.
@@ -114,7 +112,7 @@ impl Registry {
         let mut entries = self.entries.lock().unwrap();
         let silent: Vec<u64> = entries
             .iter()
-            .filter(|(_, entry)| entry.last_report.elapsed() >= entry.max_interval * 2)
+            .filter(|(_, entry)| entry.last_report.elapsed() >= silent_after(entry.max_interval))
             .map(|(node_id, _)| *node_id)
             .collect();
         for node_id in &silent {
@@ -129,6 +127,21 @@ impl Registry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// How long a silence means the subscription is gone. A report is due *at* the
+/// interval and may have to be retransmitted, so some grace comes on top: 40
+/// seconds, about what the reference allows, for a device that is always
+/// on. The long intervals belong to sleepy devices, which retransmit slowly,
+/// and those get a whole second interval.
+fn silent_after(max_interval: Duration) -> Duration {
+    const GRACE: Duration = Duration::from_secs(40);
+    const SHORT: Duration = Duration::from_secs(120);
+    if max_interval > SHORT {
+        max_interval * 2
+    } else {
+        max_interval + max_interval.min(GRACE)
     }
 }
 
@@ -183,6 +196,31 @@ mod tests {
         registry.established(2, 8, MINUTE);
         assert!(registry.is_live(2));
         assert!(registry.forget_silent().is_empty());
+    }
+
+    /// One lost report is retransmitted within seconds; waiting a whole second
+    /// interval only keeps an unplugged lamp looking available for longer.
+    #[test]
+    fn a_silent_node_is_given_up_soon_after_its_report_was_due() {
+        let live_after = |silence: u64, max_interval: u64| {
+            let registry = Registry::new();
+            registry.entries.lock().unwrap().insert(
+                1,
+                Entry {
+                    subscription_id: 7,
+                    max_interval: Duration::from_secs(max_interval),
+                    last_report: Instant::now() - Duration::from_secs(silence),
+                },
+            );
+            let live = registry.is_live(1);
+            assert_eq!(registry.forget_silent().is_empty(), live);
+            live
+        };
+        assert!(live_after(95, 60));
+        assert!(!live_after(101, 60));
+        // Long intervals belong to sleepy nodes, which retransmit slowly.
+        assert!(live_after(595, 300));
+        assert!(!live_after(601, 300));
     }
 
     #[test]
