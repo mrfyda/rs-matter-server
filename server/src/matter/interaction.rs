@@ -565,12 +565,13 @@ pub async fn ping<C: Crypto>(
 ///
 /// A controller cannot know which events matter to a client, and the protocol
 /// forwards all of them as `node_event`, so the subscription asks for the lot.
-/// Unlike attributes there is no priming burst to pay for: events are only
-/// reported as they occur.
+/// They are asked for as urgent, because a device keeps any other event back
+/// until it has something else to report.
 pub fn event_paths() -> Vec<EventPath> {
-    vec![EventPath::from_gp(&rs_matter::im::GenericPath::new(
-        None, None, None,
-    ))]
+    vec![EventPath {
+        is_urgent: Some(true),
+        ..EventPath::default()
+    }]
 }
 
 impl ParsedPath {
@@ -592,6 +593,13 @@ pub fn interview_paths() -> Vec<AttrPath> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_are_asked_for_as_they_happen() {
+        let paths = event_paths();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].is_urgent, Some(true));
+    }
 
     #[test]
     fn an_interview_reads_every_path() {
