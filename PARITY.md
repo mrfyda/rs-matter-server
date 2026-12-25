@@ -131,9 +131,9 @@ to leave in a compose file.
 Two things this cannot verify without hardware, both stated plainly: that a
 device commissioned by matterjs-server accepts the imported identity, and that
 a device commissioned *after* the import accepts a NOC signed by the imported
-CA. Everything that decides those outcomes is asserted in `tests/migrate.rs`
-against certificates rs-matter generates, but the devices themselves are the
-only real proof.
+CA. Everything that decides those outcomes is asserted in `tests/migrate.rs`, and
+`tests/device.rs` commissions rs-matter's own light after an import, but the
+devices themselves are the only real proof.
 
 ## Known gaps
 

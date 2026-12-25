@@ -97,3 +97,30 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
 tempfile = "3"
+
+# rs-matter 0.5.1 with one fix: issuing certificates in a fabric whose CA
+# certificates do not name the fabric id, as those of matter.js. To be dropped
+# with the first release that has it. All of its crates have to come from the
+# same place.
+[patch.crates-io]
+rs-matter = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-bdx = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-cert = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-codegen = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-crypto = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-dm = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-dm-clusters = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-dm-core = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-im = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-im-core = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-macros = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-node = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-node-core = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-onboard = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-pairing = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-respond = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-sc = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-stack = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-tlv = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-transport = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
+rs-matter-utils = { git = "https://github.com/vringar/rs-matter", rev = "e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825" }
