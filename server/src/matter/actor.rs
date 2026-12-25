@@ -175,12 +175,13 @@ impl MatterOp {
         }
     }
 
-    /// What a timeout means: for an op that only reads from a node, that the
-    /// node is not there.
+    /// What a timeout means: for an op on a node, that the node is not there.
     fn timeout_code(&self) -> ErrorCode {
         match self {
             Self::ReadAttributes { .. }
             | Self::Subscribe { .. }
+            | Self::WriteAttribute { .. }
+            | Self::Invoke { .. }
             | Self::Interview { .. }
             | Self::Ping { .. } => ErrorCode::NodeNotResolving,
             _ => ErrorCode::SdkStackError,
@@ -258,8 +259,8 @@ impl MatterHandle {
     /// for its reply.
     ///
     /// A timeout here means the actor is stuck on Matter I/O, not that the
-    /// caller's request was invalid, so it maps to the SDK error rather than
-    /// an argument error.
+    /// caller's request was invalid, so it never maps to an argument error; see
+    /// [`MatterOp::timeout_code`].
     pub async fn call(&self, op: MatterOp) -> Result<MatterOutcome, ApiError> {
         let turn = op.turn();
         self.call_in_turn(op, turn).await
@@ -1091,6 +1092,36 @@ mod tests {
             .timeout(),
             COMMISSIONING_TIMEOUT
         );
+    }
+
+    /// The monitor looks at a node again when a request to it was not answered.
+    /// An operation that is about no node says nothing of any.
+    #[test]
+    fn a_node_that_lets_an_operation_time_out_is_not_resolving() {
+        let write = MatterOp::WriteAttribute {
+            node_id: 1,
+            endpoint: 1,
+            cluster: 6,
+            attribute: 0,
+            value: TlvNode::Struct(Vec::new()),
+            timed_timeout_ms: None,
+        };
+        let invoke = MatterOp::Invoke {
+            node_id: 1,
+            endpoint: 1,
+            cluster: 6,
+            command: 1,
+            payload: TlvNode::Struct(Vec::new()),
+            timed_timeout_ms: None,
+            response_kind: FieldKind::Other,
+        };
+        for op in [write, invoke, MatterOp::Ping { node_id: 1 }] {
+            assert_eq!(op.timeout_code(), ErrorCode::NodeNotResolving, "{op:?}");
+        }
+        let label = MatterOp::SetFabricLabel { label: "".into() };
+        for op in [MatterOp::FabricInfo, label] {
+            assert_eq!(op.timeout_code(), ErrorCode::SdkStackError, "{op:?}");
+        }
     }
 
     #[test]

@@ -194,8 +194,10 @@ the same line should follow its return to `available: true`.
 
 ### A quiet subscription is logged and re-established
 
-Rig: `all-clusters-app`, stopped for longer than twice the subscription's
-keepalive — the server asks for five minutes, so stop it for eleven.
+Rig: `all-clusters-app`, stopped for longer than the subscription's keepalive
+and the grace on top. The server asks for about a minute and allows 40 seconds
+more, so stop it for three minutes. A sleepy device is asked for five minutes
+and given twice that.
 
 At the default log level, a pass is one line:
 
@@ -206,7 +208,7 @@ Node 1 stopped reporting; will re-subscribe
 followed by a re-subscribe attempt on the next pass. Before this, the entry
 was forgotten just ahead of the sweep that would have named it, so the line
 could never be logged and a subscription dying silently left no trace at
-`info`. Restarting the app before the eleven minutes are up is the second
+`info`. Restarting the app before the three minutes are up is the second
 half: the priming report of the new subscription should arrive and the node
 should return to `available: true`.
 

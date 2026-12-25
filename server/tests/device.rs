@@ -321,6 +321,49 @@ fn commands_keep_their_order_when_a_packet_is_lost() {
     });
 }
 
+/// Send a timed request to a light that has just lost power, and return the
+/// error code of the answer.
+fn asked_of_a_lost_light(command: &str, mut args: Value) -> Value {
+    let light = light();
+    let lose_next = Arc::new(AtomicBool::new(false));
+    let device = mesh(light, Duration::ZERO, lose_next.clone());
+    let (_, server) = server(device);
+    block_on(async {
+        let mut client = Client::commission(server, device).await;
+        Timer::after(Duration::from_millis(500)).await;
+        args["node_id"] = json!(client.node_id);
+        args["timed_request_timeout_ms"] = json!(5000);
+        lose_next.store(true, Ordering::SeqCst);
+        client.send("timed", command, args).await;
+        let lose_all = async {
+            loop {
+                lose_next.store(true, Ordering::SeqCst);
+                Timer::after(Duration::from_millis(1)).await;
+            }
+        };
+        or(client.answers(1), lose_all).await[0]["error_code"].clone()
+    })
+}
+
+/// A timed request starts with a handshake of its own, which is then what goes
+/// unanswered.
+#[test]
+fn a_timed_command_nobody_answers_is_not_resolving() {
+    let args = json!({
+        "endpoint_id": 1,
+        "cluster_id": 6,
+        "command_name": "On",
+        "payload": {},
+    });
+    assert_eq!(asked_of_a_lost_light("device_command", args), json!(4));
+}
+
+#[test]
+fn a_timed_write_nobody_answers_is_not_resolving() {
+    let args = json!({ "attribute_path": "0/40/5", "value": "lamp" });
+    assert_eq!(asked_of_a_lost_light("write_attribute", args), json!(4));
+}
+
 /// The light is subscribed to, and what it says of itself reaches the client.
 #[test]
 fn a_change_is_reported_by_the_device_itself() {
@@ -347,5 +390,35 @@ fn a_change_is_reported_by_the_device_itself() {
                 break;
             }
         }
+    });
+}
+
+/// A light back from a long power cut reports on the subscription it still
+/// remembers. The server gave that one up meanwhile, but the light is there, so
+/// a new subscription is due now and not at the next retry.
+#[test]
+fn a_report_on_a_subscription_given_up_brings_a_new_one() {
+    let light = light();
+    let (context, server) = server(light);
+    block_on(async {
+        let mut client = Client::commission(server, light).await;
+        let node_id = client.node_id;
+        let watched = context.clone();
+        thread::spawn(move || block_on(monitor::run(watched, MonitorConfig::default())));
+        while !context.subscriptions.is_live(node_id) {
+            Timer::after(Duration::from_millis(20)).await;
+        }
+
+        context.subscriptions.forget(node_id);
+        client.turn(1, true).await;
+        client.answers(1).await;
+        // Well before the 30 seconds after which the monitor would try anyway.
+        for _ in 0..50 {
+            if context.subscriptions.is_live(node_id) {
+                return;
+            }
+            Timer::after(Duration::from_millis(100)).await;
+        }
+        panic!("the light was not subscribed to again");
     });
 }

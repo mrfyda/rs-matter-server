@@ -350,12 +350,12 @@ pub async fn write_attribute<C: Crypto>(
     let mut sender = exchange
         .write_sender(timed_timeout_ms)
         .await
-        .map_err(|e| im_error("write exchange", e))?;
+        .map_err(|e| no_answer(node_id, "write exchange", e))?;
     let handle = loop {
         match sender
             .tx()
             .await
-            .map_err(|e| im_error("write request", e))?
+            .map_err(|e| no_answer(node_id, "write request", e))?
         {
             TxOutcome::BuildRequest(builder) => {
                 sender = builder
@@ -430,12 +430,12 @@ pub async fn invoke<C: Crypto>(
     let mut sender = exchange
         .invoke_sender(timed_timeout_ms)
         .await
-        .map_err(|e| im_error("invoke exchange", e))?;
+        .map_err(|e| no_answer(node_id, "invoke exchange", e))?;
     let mut chunk = loop {
         match sender
             .tx()
             .await
-            .map_err(|e| im_error("invoke request", e))?
+            .map_err(|e| no_answer(node_id, "invoke request", e))?
         {
             TxOutcome::BuildRequest(builder) => {
                 sender = builder

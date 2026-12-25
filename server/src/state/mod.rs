@@ -103,6 +103,8 @@ pub struct ServerContext {
     check_ins: Mutex<BTreeMap<u64, SystemTime>>,
     /// Devices that are awake now, for the monitor.
     awake: (Sender<u64>, Receiver<u64>),
+    /// Devices to look at as soon as there is room, for the monitor.
+    due: (Sender<u64>, Receiver<u64>),
     dcl: Arc<DclClient>,
     test_dcl: Option<Arc<DclClient>>,
     console_loglevel: Mutex<String>,
@@ -141,6 +143,7 @@ impl ServerContext {
             thread_diagnostics: ThreadDiagnosticsCache::new(),
             check_ins: Mutex::new(BTreeMap::new()),
             awake: async_channel::bounded(64),
+            due: async_channel::bounded(64),
             dcl: Arc::new(DclClient::main_net()),
             test_dcl,
             console_loglevel: Mutex::new(console_loglevel),
@@ -246,9 +249,24 @@ impl ServerContext {
         let _ = self.awake.0.try_send(node_id);
     }
 
+    /// Have the monitor look at a node as soon as there is room: something
+    /// suggests that what is known of it is out of date. A node with a live
+    /// subscription is left be.
+    pub fn look_at(&self, node_id: u64) {
+        let _ = self.due.0.try_send(node_id);
+    }
+
     /// The next node to check in.
     pub async fn next_awake(&self) -> u64 {
         match self.awake.1.recv().await {
+            Ok(node_id) => node_id,
+            Err(_) => std::future::pending().await,
+        }
+    }
+
+    /// The next node to look at before those whose turn it is.
+    pub async fn next_due(&self) -> u64 {
+        match self.due.1.recv().await {
             Ok(node_id) => node_id,
             Err(_) => std::future::pending().await,
         }
