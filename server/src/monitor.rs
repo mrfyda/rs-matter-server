@@ -297,6 +297,8 @@ async fn subscribe_node(context: &Arc<ServerContext>, node_id: u64, ceiling: u16
                 subscription.subscription_id,
                 subscription.max_interval_secs
             );
+            // Told apart before the node may report any more.
+            let missed = context.missed_events(node_id, subscription.events);
             context.subscriptions.established(
                 node_id,
                 subscription.subscription_id,
@@ -308,6 +310,9 @@ async fn subscribe_node(context: &Arc<ServerContext>, node_id: u64, ceiling: u16
                 read_in_full(context, node_id, subscription.attributes);
             }
             mark_available(context, node_id, true);
+            for event in missed {
+                updates::event_reported(context, event);
+            }
         }
         Err(error) if unreachable(&error) => {
             log::debug!(
@@ -629,6 +634,7 @@ mod tests {
                         subscription_id: 1,
                         max_interval_secs: 60,
                         attributes: bulb(role),
+                        events: Vec::new(),
                     },
                 )));
                 async_io::Timer::after(Duration::from_millis(100)).await;
@@ -655,6 +661,7 @@ mod tests {
                     subscription_id: 1,
                     max_interval_secs: 60,
                     attributes: bulb(2),
+                    events: Vec::new(),
                 },
             )));
             let (_, request) = next_subscribed(&requests).await;
@@ -669,6 +676,52 @@ mod tests {
             next_subscribed(&requests).await;
         };
         block_on(or(driver, run(context.clone(), quick())));
+    }
+
+    /// A device remembers its last events, and tells them all to a new
+    /// subscriber. Those from before the server knew it are old, and those the
+    /// server has heard of are not news.
+    #[test]
+    fn what_happened_while_a_node_was_not_subscribed_to_is_made_up_for() {
+        let (context, requests) = monitored(1);
+        let events = context.events.subscribe();
+        let remembers = |numbers: std::ops::RangeInclusive<u64>| {
+            let event = |event_number| crate::protocol::model::MatterNodeEvent {
+                node_id: 1,
+                endpoint_id: 1,
+                cluster_id: 59,
+                event_id: 1,
+                event_number,
+                priority: 1,
+                timestamp: 0,
+                timestamp_type: 1,
+                data: json!({ "newPosition": 1 }),
+            };
+            crate::matter::interaction::Subscription {
+                subscription_id: 1,
+                max_interval_secs: 60,
+                attributes: AttributesData::new(),
+                events: numbers.map(event).collect(),
+            }
+        };
+        let driver = async {
+            for subscription in [remembers(1..=3), remembers(1..=5), remembers(4..=5)] {
+                let (_, request) = next_subscribed(&requests).await;
+                request.answer(Ok(actor::MatterOutcome::Subscribed(subscription)));
+                async_io::Timer::after(Duration::from_millis(50)).await;
+                context.subscriptions.forget(1);
+                context.look_at(1);
+            }
+        };
+        block_on(or(driver, run(context.clone(), quick())));
+        let mut heard = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let event: serde_json::Value = serde_json::from_str(event.text()).unwrap();
+            if event["event"] == json!("node_event") {
+                heard.push(event["data"]["event_number"].clone());
+            }
+        }
+        assert_eq!(heard, [4, 5]);
     }
 
     /// Have `nodes` fail their first visit, so that none is due for a while.

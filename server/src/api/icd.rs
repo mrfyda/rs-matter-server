@@ -26,6 +26,9 @@ const FEATURE_MAP_ATTRIBUTE: u32 = 65532;
 
 const REGISTER_CLIENT_COMMAND: u32 = 0;
 const UNREGISTER_CLIENT_COMMAND: u32 = 2;
+/// `ClientTypeEnum::Permanent`: a client that is always there to be checked in
+/// with.
+const CLIENT_TYPE_PERMANENT: u64 = 0;
 
 /// `LongIdleTimeSupport` in the ICD Management feature map.
 const FEATURE_LONG_IDLE_TIME: u64 = 0x4;
@@ -110,7 +113,12 @@ async fn read_icd_state(node_id: u64, context: CallContext<'_>) -> Result<IcdSta
     // thousand times too far away.
     let idle_secs = attribute(IDLE_MODE_DURATION_ATTRIBUTE).and_then(Value::as_u64);
     let active_ms = attribute(ACTIVE_MODE_DURATION_ATTRIBUTE).and_then(Value::as_u64);
-    let last_check_in = context.server.last_check_in(node_id);
+    let last_check_in = context.server.last_check_in(node_id).filter(|_| registered);
+    let next_expected_checkin = if context.server.subscriptions.is_live(node_id) {
+        None
+    } else {
+        next_expected_checkin(last_check_in, idle_secs)
+    };
 
     Ok(IcdStateData {
         supported: true,
@@ -119,7 +127,7 @@ async fn read_icd_state(node_id: u64, context: CallContext<'_>) -> Result<IcdSta
         operating_mode,
         awake: awake(last_check_in, active_ms),
         available,
-        next_expected_checkin: next_expected_checkin(last_check_in, idle_secs),
+        next_expected_checkin,
     })
 }
 
@@ -134,10 +142,11 @@ fn awake(last_check_in: Option<SystemTime>, active_ms: Option<u64>) -> Option<bo
     Some(elapsed < Duration::from_millis(active_ms?))
 }
 
-/// When the device is next due to check in: one idle period after the last
-/// one, in epoch milliseconds.
+/// When a device without a subscription is next due to check in: one idle
+/// period after the last one, in epoch milliseconds. `None` once it is overdue.
 fn next_expected_checkin(last_check_in: Option<SystemTime>, idle_secs: Option<u64>) -> Option<u64> {
     let next = last_check_in?.checked_add(Duration::from_secs(idle_secs?))?;
+    next.duration_since(SystemTime::now()).ok()?;
     next.duration_since(UNIX_EPOCH)
         .ok()
         .map(|since| since.as_millis() as u64)
@@ -182,6 +191,7 @@ async fn register(node_id: u64, context: CallContext<'_>) -> Result<(), ApiError
                 (0, TlvNode::U64(fabric.node_id)),
                 (1, TlvNode::U64(fabric.node_id)),
                 (2, TlvNode::Bytes(key.clone())),
+                (4, TlvNode::U64(CLIENT_TYPE_PERMANENT)),
             ]),
             None,
             FieldKind::Other,
@@ -360,15 +370,45 @@ mod tests {
 
     #[test]
     fn the_next_check_in_is_one_idle_period_after_the_last() {
-        // 2026-01-01T00:00:00Z, in epoch milliseconds.
-        let last = UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+        let last = SystemTime::now() - Duration::from_secs(60);
+        let since_epoch = last.duration_since(UNIX_EPOCH).unwrap();
         assert_eq!(
             next_expected_checkin(Some(last), Some(3_600)),
-            Some((1_767_225_600 + 3_600) * 1_000)
+            Some(since_epoch.as_millis() as u64 + 3_600_000)
         );
         assert_eq!(next_expected_checkin(None, Some(3_600)), None);
         assert_eq!(next_expected_checkin(Some(last), None), None);
         assert_eq!(next_expected_checkin(Some(last), Some(u64::MAX)), None);
+        assert_eq!(next_expected_checkin(Some(last), Some(30)), None, "overdue");
+    }
+
+    /// A device only checks in with a client that is registered and has no
+    /// subscription.
+    #[test]
+    fn no_check_in_is_expected_from_a_device_that_will_not_send_one() {
+        let context = test_context_with_device(|_| Err(ApiError::node_not_resolving(1)));
+        let registered = json!([{ "1": 112233 }]);
+        for (path, value) in [
+            ("0/70/0", json!(3_600)),
+            ("0/70/1", json!(5_000)),
+            ("0/70/3", registered),
+        ] {
+            context.nodes.set_attribute(1, path, value);
+        }
+        context.note_check_in(1, SystemTime::now());
+        let args = Args::new(json!({ "node_id": 1 }));
+        let state = || block_on(get_icd_state(&args, call(&context))).unwrap();
+        assert!(state()["next_expected_checkin"].is_u64());
+
+        let interval = Duration::from_secs(300);
+        context.subscriptions.established(1, 7, interval);
+        assert_eq!(state()["next_expected_checkin"], Value::Null);
+        assert_eq!(state()["awake"], json!(true));
+
+        context.subscriptions.forget(1);
+        context.nodes.set_attribute(1, "0/70/3", json!([]));
+        assert_eq!(state()["next_expected_checkin"], Value::Null);
+        assert_eq!(state()["awake"], Value::Null);
     }
 
     #[test]
@@ -433,6 +473,23 @@ mod tests {
         assert_eq!(state["supported"], json!(true));
         assert_eq!(state["lit_supported"], json!(true));
         assert_eq!(state["registered"], json!(true));
+    }
+
+    #[test]
+    fn a_registration_has_every_field_a_device_requires() {
+        let context = test_context_with_device(|op| {
+            if let MatterOp::Invoke { payload, .. } = op {
+                let TlvNode::Struct(fields) = payload else {
+                    panic!("got {payload:?}");
+                };
+                let tags: Vec<_> = fields.iter().map(|(tag, _)| *tag).collect();
+                assert_eq!(tags, [0, 1, 2, 4]);
+            }
+            answers(op)
+        });
+        let args = Args::new(json!({ "node_id": 1 }));
+        block_on(register_icd(&args, call(&context))).unwrap();
+        assert!(holds_key(&context).is_some());
     }
 
     #[test]

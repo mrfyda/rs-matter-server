@@ -51,7 +51,7 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `remove_matter_fabric` | ✅ | `RemoveFabric` invoke. |
 | `set_acl_entry` | ✅ | Writes the fabric-scoped ACL; returns the snake_case `AttributeWriteResult`. |
 | `set_node_binding` | ✅ | Writes the endpoint's binding list; a target must name a node or a group, not both. |
-| `get_icd_state` | ✅ | From `IcdManagement`, or what the device last reported when it is asleep; a node without the cluster reports `supported: false`. `awake` and `next_expected_checkin` are derived from the device's own check-ins, against `ActiveModeDuration` and `IdleModeDuration`; both are `null` until it has checked in since this server started. |
+| `get_icd_state` | ✅ | From `IcdManagement`, or what the device last reported when it is asleep; a node without the cluster reports `supported: false`. `awake` and `next_expected_checkin` are derived from the device's own check-ins, against `ActiveModeDuration` and `IdleModeDuration`; both are `null` until it has checked in since this server started, and for a device this server is not registered with. The second is also `null` while the device is subscribed to, because it then reports instead of checking in, and once a check-in is overdue. |
 | `register_icd` | ✅ | Rejects other-vendor administrators with error 100 and the vendor list unless `allow_multi_admin`. The check-in key is kept, with the other credentials, because it is the only thing that can read — or attribute — a check-in from that device. |
 | `unregister_icd` | ✅ | `force` skips the peer round-trip. The stored check-in key is dropped once the device confirms, or at once with `force`. |
 | `resync_icd` | ✅ | Registers again with a new key, if this server was registered, and reconnects; answers `null`. |
@@ -75,7 +75,7 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `endpoint_added` / `endpoint_removed` | ✅ | Derived from the endpoints an interview or poll reports, and from a node's subscription reports: an endpoint that is taken off the root endpoint's `PartsList` is removed. |
 | `server_info_updated` | ✅ | After credential and fabric-label changes. |
 | `server_shutdown` | ✅ | Published before the listener closes. |
-| `node_event` | ✅ | Emitted from the event reports a node's subscription produces, with the endpoint, cluster, event id, number, priority and timestamp the device sent. A delta-encoded timestamp is resolved against the previous event in the same report. |
+| `node_event` | ✅ | Emitted from the event reports a node's subscription produces, with the endpoint, cluster, event id, number, priority and timestamp the device sent. The fields of `data` have names, except those of events rs-matter does not define, which keep their TLV tags. A delta-encoded timestamp is resolved against the previous event in the same report. Events are asked for as urgent, so a device sends them at once. What happened while a node was not subscribed to is announced with the next subscription, but not after a start of this server. |
 | `thread_diagnostics_updated` | ⚠️ | Published for each network as its batch is produced, gated as the reference gates it. Every batch is currently the empty one described above. |
 | `network_topology_updated` | ✅ | Published when a node change moves the graph — a node added or removed, one coming or going, or a poll bringing back different Thread or Wi-Fi diagnostics. A rebuild that produces the same graph is not announced, and `collected_at` is excluded from that comparison so a rebuild alone is not a change. |
 | `webrtc_callback` | ⚠️ | Raised for each of the four commands a camera invokes on the hosted `WebRTCTransportRequestor`: `offer`, `answer`, `ice_candidates` and `end`, carrying the session id, node, endpoint and fabric index, and the `data` object the reference's model defines for that type. Unverified against a camera. |
@@ -140,15 +140,14 @@ only real proof.
 What closing each one takes, and what it takes to prove closed, is in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
-1. **Subscriptions run; node events do not.** Every node is subscribed to — a
-   wildcard subscription over attributes *and* events, established by
+1. **Node events have only met virtual devices.** Every node is subscribed to —
+   a wildcard subscription over attributes *and* events, established by
    `crate::monitor`, its reports consumed by `responder::reports`. The attribute
    half is proven on hardware: the plug accepts the subscription and a change
    made at the device arrives as `attribute_updated` with no poll involved.
 
-   The event half is not. The plug raises no `Switch` cluster events, so
-   nothing has exercised `node_event` against a device, and the delta-encoded
-   timestamp path in particular is asserted only by unit tests.
+   The event half is proven with matter.js's virtual button only: see
+   [Virtual devices](#virtual-devices). No real button or switch has been tried.
 
    Polling remains for the two cases where it is the answer: a node that will
    not subscribe, and a subscription that has gone silent.
@@ -236,21 +235,20 @@ What closing each one takes, and what it takes to prove closed, is in
    reference does when it has neither source. Adding MeshCoP is a
    dependency decision — CoAP over DTLS — before it is a coding one; the
    roadmap has the options.
-6. **No update has run against a device.** The whole provider side is built —
-   `responder` hosts the OTA Software Update Provider cluster,
-   `update_node` grants the device access and announces this server to it,
-   and the image goes out over BDX — for an image uploaded here through
-   `POST /ota-upload/<id>` and, now, for one the CSA ledger publishes: it is
-   fetched from the vendor's URL, checked against the ledger's SHA-256 digest
-   and its own OTA header, and stored as though it had been uploaded. Only
-   SHA-256 (`otaChecksumType` 1) is verified; a version published with any
-   other type is refused rather than served unchecked.
+6. **An update has only run against a virtual device.** `responder` hosts the
+   OTA Software Update Provider cluster, `update_node` announces this server to
+   the node, and the image goes out over BDX — for an image uploaded here through
+   `POST /ota-upload/<id>` and for one the CSA ledger publishes, which is
+   fetched from the vendor's URL, checked against the ledger's SHA-256 digest and
+   its own OTA header, and stored as though it had been uploaded. Only SHA-256
+   (`otaChecksumType` 1) is verified; a version published with any other type is
+   refused rather than served unchecked.
 
-   The image store, the digest check, the fetch and the access grant are
-   unit-tested, the fetch against a local server standing in for a CDN. The
-   flow through a real requestor is not, and neither is a real vendor's CDN —
-   which may redirect, throttle, or serve something whose header disagrees
-   with the ledger. See docs/HARDWARE-TESTING.md.
+   matter.js's virtual requestor takes an uploaded image: see
+   [Virtual devices](#virtual-devices). No real device has been updated, over a
+   radio or otherwise, and the fetch from the ledger has only met a local server
+   standing in for a CDN. A real one may redirect, throttle, or serve something
+   whose header disagrees with the ledger. See docs/HARDWARE-TESTING.md.
 
    Note that a Matter update is not the same thing as a vendor update: a device
    can be current in the ledger while the vendor's own app offers newer
@@ -318,6 +316,25 @@ only devices from 1.3 onwards report. Older ones fall back to
 `DataModelRevision`: revision 17 reads as "1.2.0", anything lower as
 "<1.2.0", and a higher revision reports nothing rather than guess at a version
 it cannot map to one release.
+
+## Virtual devices
+
+What matter.js 0.18.2 has shown, playing the device on the same machine. These
+runs prove the protocol, not the radio, the battery or a vendor's firmware: **no
+real button, sleepy sensor or updating device has been tried.** Entries marked
+**fixed** failed on first contact.
+
+| Claim | What the virtual device did |
+|---|---|
+| `node_event` | Single, triple and long presses and a latching switch, 25 events, the same in every field as matterjs-server 1.6.2 sent for the same device. **fixed** — events were not asked for as urgent, so `MultiPressComplete` waited for the next report, and the fields of `data` had tags for names |
+| Several events in one report | Eight events with delta timestamps in one report, on the epoch and on the system clock. matter.js sends no deltas itself; its reports were rewritten on the way out |
+| Events between two subscriptions | **fixed** — presses made while the device had no subscription arrived with the next one, 111 s later. They were dropped before |
+| `update_node` | Images of 20 kB, 5 MB and 40 MB (4,884 BDX blocks for 5 MB) downloaded, checked against their SHA-256, applied, and the new version reported after the reboot. 112 lamp commands sent during the 49 s download all succeeded |
+| A server restarted during an update | Between upload and update: `update_node` answers error 11, as the images are gone. During the download: the device waits for the five minutes of its BDX timeout, reports `DownloadError`, and takes the image once it is uploaded and announced again |
+| `register_icd` | **fixed** — refused with `InvalidCommand` for want of `ClientType` |
+| Check-ins | A SIT and a LIT device, silent for 6 to 25 s, were subscribed to within 0.1 s of a check-in. After a command that failed meanwhile, which costs the session, it took from 0.7 s to more than 2 s. The press that woke the device was delivered |
+| `get_icd_state` | `awake` true after a check-in, and false once the active period was over. **fixed** — `next_expected_checkin` named a time for a device that would not check in |
+| `resync_icd`, `unregister_icd` | A check-in with the new key was read; after unregistering, none came |
 
 ## Verifying
 

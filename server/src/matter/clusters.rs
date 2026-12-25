@@ -28,6 +28,9 @@ struct RawCluster {
     /// `RawCommand::types`.
     #[serde(default)]
     attr_types: BTreeMap<String, String>,
+    /// Event id (as a string key) -> kind, for the events that have fields.
+    #[serde(default)]
+    event_types: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +64,7 @@ struct RawStruct {
 pub struct ClusterMeta {
     commands: Vec<CommandMeta>,
     attr_kinds: BTreeMap<u32, FieldKind>,
+    event_kinds: BTreeMap<u32, FieldKind>,
 }
 
 /// What a payload field holds. TLV is self-describing except for names, so
@@ -261,6 +265,11 @@ impl ClusterMeta {
     pub fn attribute_kind(&self, id: u32) -> Option<&FieldKind> {
         self.attr_kinds.get(&id)
     }
+
+    /// The struct an event carries, or `Other` if it has no fields.
+    pub fn event_kind(&self, id: u32) -> &FieldKind {
+        self.event_kinds.get(&id).unwrap_or(&FieldKind::Other)
+    }
 }
 
 impl CommandMeta {
@@ -339,16 +348,8 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                     cluster_id,
                     ClusterMeta {
                         commands,
-                        attr_kinds: cluster
-                            .attr_types
-                            .iter()
-                            .filter_map(|(id, kind)| {
-                                Some((
-                                    id.parse().ok()?,
-                                    FieldKind::parse(kind, &definitions, &mut resolver),
-                                ))
-                            })
-                            .collect(),
+                        attr_kinds: resolver.kinds(&cluster.attr_types, &definitions),
+                        event_kinds: resolver.kinds(&cluster.event_types, &definitions),
                     },
                 ))
             })
@@ -414,6 +415,28 @@ mod tests {
         // Answered with a status only.
         let toggle = cluster(6).unwrap().command("toggle").unwrap();
         assert_eq!(toggle.response, FieldKind::Other);
+    }
+
+    #[test]
+    fn event_fields_are_named_down_to_their_structs() {
+        let switch = cluster(59).unwrap();
+        let FieldKind::Struct(presses) = switch.event_kind(6) else {
+            panic!("got {:?}", switch.event_kind(6));
+        };
+        assert_eq!(presses.field(0), Some("previousPosition"));
+        assert_eq!(presses.field(1), Some("totalNumberOfPressesCounted"));
+
+        let access_control = cluster(31).unwrap();
+        let FieldKind::Struct(changed) = access_control.event_kind(0) else {
+            panic!("got {:?}", access_control.event_kind(0));
+        };
+        let FieldKind::Struct(entry) = changed.kind(4) else {
+            panic!("got {:?}", changed.kind(4));
+        };
+        assert_eq!(entry.field(1), Some("privilege"));
+
+        // PumpConfigurationAndControl's AirDetection says nothing more.
+        assert_eq!(*cluster(512).unwrap().event_kind(15), FieldKind::Other);
     }
 
     #[test]

@@ -112,6 +112,8 @@ pub struct ServerContext {
     /// The connection that owns `set_default_fabric_label`, if any.
     fabric_label_owner: AtomicU64,
     event_history: Mutex<VecDeque<MatterNodeEvent>>,
+    /// The number of the last event heard of from each node.
+    last_events: Mutex<BTreeMap<u64, u64>>,
     /// The controller's own fabric identity.
     ///
     /// Cached because every new connection is answered with `server_info`
@@ -150,6 +152,7 @@ impl ServerContext {
             file_loglevel: Mutex::new(None),
             fabric_label_owner: AtomicU64::new(0),
             event_history: Mutex::new(VecDeque::new()),
+            last_events: Mutex::new(BTreeMap::new()),
             fabric: Mutex::new(None),
         }
     }
@@ -315,7 +318,24 @@ impl ServerContext {
         );
     }
 
+    /// Which of the events a node remembers happened since it was last heard
+    /// of. None of them the first time: some may be days old.
+    pub fn missed_events(
+        &self,
+        node_id: u64,
+        mut remembered: Vec<MatterNodeEvent>,
+    ) -> Vec<MatterNodeEvent> {
+        let newest = remembered.iter().map(|event| event.event_number).max();
+        let mut last_events = self.last_events.lock().unwrap();
+        let last = *last_events.entry(node_id).or_insert(newest.unwrap_or(0));
+        remembered.retain(|event| event.event_number > last);
+        remembered
+    }
+
     pub fn record_node_event(&self, event: MatterNodeEvent) {
+        let mut last_events = self.last_events.lock().unwrap();
+        let last = last_events.entry(event.node_id).or_default();
+        *last = event.event_number.max(*last);
         let mut history = self.event_history.lock().unwrap();
         history.push_back(event);
         while history.len() > EVENT_HISTORY_SIZE {

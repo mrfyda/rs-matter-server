@@ -17,8 +17,9 @@ source — hours, once.
 | Home Assistant | The client the contract exists for |
 | A second ecosystem controller — Apple Home or Google Home | A change made by another ecosystem, and the multi-admin paths |
 | An **open** border router: a Pi with an nRF52840 dongle running `ot-br-posix`, or HA's OTBR add-on | Thread diagnostics. Apple and Google border routers expose no REST API |
-| A battery Thread contact or motion sensor | The only thing that produces an ICD check-in |
-| A Matter button or switch | The only thing that raises real `Switch` cluster events |
+| [matter.js](https://github.com/matter-js/matter.js) | Virtual devices on any host: a button (`switch`), a sleepy sensor (`icd-management`) and an OTA requestor (`ota-software-update-requestor`). What they have shown is in PARITY.md |
+| A battery Thread contact or motion sensor | A check-in over a radio, from a device that really sleeps |
+| A Matter button or switch | Real `Switch` cluster events |
 | An ESP32 or nRF52840 dev board | OTA over a radio, with images you signed |
 
 **The Matter port is what a migration hits first.** This server binds and
@@ -56,23 +57,25 @@ default level a node in trouble produces silence.
 
 ### `node_event` carries real events
 
-Rig: `all-clusters-app` — rebooting it raises `StartUp`. Hardware: a Matter
-button or switch.
+Proven with a virtual button, not with a real one. Hardware: a Matter button or
+switch, best of all one on a battery.
 
 ```bash
 tools/ws.py --listen --for 300
 ```
 
 A pass is `node_event` with the endpoint, cluster, event id, number, priority
-and timestamp the device sent. Press the button several times in one burst:
-the second and later events in a single report carry a **delta-encoded**
-timestamp, and resolving those against the previous event is a code path
-nothing else reaches.
+and timestamp the device sent, the fields of `data` by name, and
+`MultiPressComplete` (event 6) within a second of the last press. Press the
+button several times in one burst: the second and later events in a single
+report may carry a **delta-encoded** timestamp, which matter.js never sends on
+its own. The virtual button had its reports rewritten to do so; what a real
+device sends is what this run adds.
 
 ### An update is fetched and applied
 
-Rig: `ota-requestor-app` with an image you signed. Hardware: an ESP32 or
-nRF52840 dev board, to see it over a radio.
+Proven with a virtual requestor and an uploaded image, not with a real device.
+Hardware: an ESP32 or nRF52840 dev board, to see it over a radio.
 
 ```bash
 tools/ws.py initiate_ota_upload
@@ -82,10 +85,16 @@ tools/ws.py --listen --for 600 update_node node_id=1 software_version=2
 ```
 
 A pass is `attribute_updated` on the requestor's `UpdateState` walking through
-querying → downloading → applying. Two things the unit tests cannot reach: an
-image large enough for the BDX transfer to span many blocks, and the restart
-case — the image store is in memory, so a server restarted between the upload
-and the update has nothing to serve.
+querying → downloading → applying, and the new version after the reboot.
+matter.js shows the steps as `StateTransition` events (cluster 42, event 0)
+instead: it only commits the attribute at the end of the download, and answers
+a read with the old value until then.
+
+The image store is in memory, so a server restarted between the upload and the
+update has nothing to serve: upload again. One restarted during the download
+leaves the device waiting for its BDX timeout, five minutes at least, before it
+listens to another `update_node`. How a real device recovers from that, and how
+long a download takes over Thread, is what this run adds.
 
 Then the same without the upload, against a product whose vendor publishes
 an image in the ledger: `check_node_update` must report it with
@@ -228,17 +237,28 @@ the symptom.
 
 ### ICD check-ins fill in `awake`
 
-Hardware: a battery Thread contact or motion sensor. Nothing else produces a
-check-in.
+Proven with a virtual sensor, not with a real one. Hardware: a battery Thread
+contact or motion sensor with the ICD Management cluster.
 
 ```bash
 tools/ws.py register_icd node_id=1
 tools/ws.py get_icd_state node_id=1
 ```
 
+A device only checks in while it has no subscription, so take the battery out
+for a moment and wait for one idle period. A pass is `Node 1 checked in` in the
+log with `Node 1 is reporting on subscription` right after it, and `awake`
+tracking the device's real active window.
+
 Both fields are `null` until the device has checked in since this server
-started, and check-ins are not persisted across a restart. A pass is `awake`
-tracking the device's real idle and active windows.
+started, and check-ins are not persisted across a restart.
+`next_expected_checkin` is only given while there is no subscription, so it is
+`null` again as soon as the device has been subscribed to.
+
+What this run adds is time: a real device may be awake for only a few seconds,
+and a session that was given up while it slept has to be opened again, address
+and all, before it can be subscribed to. That took more than 2 s on one machine
+without a radio.
 
 ### WebRTC signalling round-trips
 

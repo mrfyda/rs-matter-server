@@ -39,8 +39,8 @@ pub fn to_json(element: &TLVElement<'_>) -> Result<Value, Error> {
     decode(element, &FieldKind::Other)
 }
 
-/// Decode an invoke response: struct members are keyed by name, as far as `kind`
-/// has names for them, and by context tag otherwise.
+/// Decode an invoke response or an event: struct members are keyed by name, as
+/// far as `kind` has names for them, and by context tag otherwise.
 pub fn to_json_named(element: &TLVElement<'_>, kind: &FieldKind) -> Result<Value, Error> {
     decode(element, kind)
 }

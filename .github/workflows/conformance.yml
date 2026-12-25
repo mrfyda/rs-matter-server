@@ -1,0 +1,43 @@
+name: Conformance
+
+# Apart from CI, because passing CI on main is what releases a commit.
+on:
+  schedule:
+    - cron: '43 5 * * 1'
+  pull_request:
+    paths: ['conformance/**', '.github/workflows/conformance.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    name: Compare with matterjs-server
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      # No build cache: it would take the place of the one CI uses.
+      - run: cargo build --manifest-path server/Cargo.toml --release --locked
+      - run: npm ci --ignore-scripts
+        working-directory: conformance
+      - run: npm test
+        working-directory: conformance
+        env:
+          CONFORMANCE_DIR: ${{ runner.temp }}
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: conformance
+          path: |
+            ${{ runner.temp }}/conformance-*/facts.json
+            ${{ runner.temp }}/conformance-*/*/*.log

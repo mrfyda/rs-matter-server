@@ -13,8 +13,8 @@ use serde_json::{Map, Value};
 use rs_matter::crypto::Crypto;
 use rs_matter::error::ErrorCode;
 use rs_matter::im::{
-    AttrPath, AttrResp, CmdResp, EventPath, GenericPath, IMStatusCode, ImClient, ReportDataResp,
-    SubscribeOutcome, TxOutcome,
+    AttrPath, AttrResp, CmdResp, EventDataTimestamp, EventPath, EventResp, GenericPath,
+    IMStatusCode, ImClient, ReportDataResp, SubscribeOutcome, TxOutcome,
 };
 use rs_matter::sc::ExchangeInitiator;
 use rs_matter::tlv::TLVTag;
@@ -22,14 +22,19 @@ use rs_matter::transport::exchange::Exchange;
 use rs_matter::Matter;
 
 use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
-use crate::protocol::model::AttributesData;
+use crate::protocol::model::{AttributesData, MatterNodeEvent};
 use crate::protocol::paths::{format_path, ParsedPath};
 
-use super::clusters::FieldKind;
+use super::clusters::{self, FieldKind};
 use super::tlv_json::{self, TlvNode};
 
 /// Status code the protocol reports for a successful write.
 pub const STATUS_SUCCESS: u16 = 0;
+
+/// An event's `timestamp` counts milliseconds since the device booted.
+pub(crate) const TIMESTAMP_SYSTEM: u8 = 0;
+/// An event's `timestamp` counts milliseconds since the Unix epoch.
+pub(crate) const TIMESTAMP_EPOCH: u8 = 1;
 
 /// Open a CASE exchange, translating the failure modes the protocol
 /// distinguishes: a node we cannot reach at all is "not resolving", a node that
@@ -154,6 +159,8 @@ pub struct Subscription {
     /// chooses this, within the ceiling the request asked for.
     pub max_interval_secs: u16,
     pub attributes: AttributesData,
+    /// Every event the node still remembers.
+    pub events: Vec<MatterNodeEvent>,
 }
 
 /// Subscribe to every attribute on a node.
@@ -211,11 +218,13 @@ pub async fn subscribe<C: Crypto>(
     // The priming report arrives before the subscription is confirmed, in as
     // many chunks as the node needs.
     let mut attributes = AttributesData::new();
+    let mut events = Vec::new();
     loop {
         let response = chunk
             .response()
             .map_err(|e| im_error("subscribe report", e))?;
         collect_attributes(&mut attributes, &response, &mut None)?;
+        events.extend(node_events(node_id, &response));
 
         match chunk
             .complete()
@@ -228,10 +237,87 @@ pub async fn subscribe<C: Crypto>(
                     subscription_id: established.subscription_id,
                     max_interval_secs: established.max_int,
                     attributes,
+                    events,
                 })
             }
         }
     }
+}
+
+/// Turn a report's event entries into the protocol's `node_event` payloads.
+///
+/// A per-event decode failure drops that event and keeps the rest: one
+/// unreadable event is not a reason to lose a lock's audit trail.
+pub fn node_events(node_id: u64, report: &ReportDataResp<'_>) -> Vec<MatterNodeEvent> {
+    let Some(reports) = report.event_reports.as_ref() else {
+        return Vec::new();
+    };
+
+    let mut events = Vec::new();
+    // A device may delta-encode a timestamp against the previous event of the
+    // same kind, so the previous one has to be remembered while walking the
+    // list.
+    let mut last_epoch: Option<u64> = None;
+    let mut last_system: Option<u64> = None;
+
+    for entry in reports.iter() {
+        let Ok(EventResp::Data(data)) = entry else {
+            // A status entry means the node declined one event path — normal
+            // on a wildcard subscription, and nothing to report.
+            continue;
+        };
+
+        let (timestamp, timestamp_type) = match data.timestamp {
+            EventDataTimestamp::EpochTimestamp(value) => {
+                last_epoch = Some(value);
+                (value, TIMESTAMP_EPOCH)
+            }
+            EventDataTimestamp::SystemTimestamp(value) => {
+                last_system = Some(value);
+                (value, TIMESTAMP_SYSTEM)
+            }
+            // A delta with nothing to add to is reported as it arrived; the
+            // alternative is inventing a base for it.
+            EventDataTimestamp::DeltaEpochTimestamp(delta) => {
+                let value = last_epoch.map_or(delta, |base| base.saturating_add(delta));
+                last_epoch = Some(value);
+                (value, TIMESTAMP_EPOCH)
+            }
+            EventDataTimestamp::DeltaSystemTimestamp(delta) => {
+                let value = last_system.map_or(delta, |base| base.saturating_add(delta));
+                last_system = Some(value);
+                (value, TIMESTAMP_SYSTEM)
+            }
+        };
+
+        let (cluster_id, event_id) = (data.path.cluster.unwrap_or(0), data.path.event.unwrap_or(0));
+        let kind =
+            clusters::cluster(cluster_id).map_or(&FieldKind::Other, |c| c.event_kind(event_id));
+        let value = match tlv_json::to_json_named(&data.data, kind) {
+            Ok(value) => value,
+            Err(error) => {
+                log::warn!(
+                    "Node {} sent an event this server could not decode: {:?}",
+                    node_id,
+                    error.code()
+                );
+                continue;
+            }
+        };
+
+        events.push(MatterNodeEvent {
+            node_id,
+            endpoint_id: data.path.endpoint.unwrap_or(0),
+            cluster_id,
+            event_id,
+            event_number: data.event_number,
+            priority: data.priority as u8,
+            timestamp,
+            timestamp_type,
+            data: value,
+        });
+    }
+    events
 }
 
 /// Fold one report's attribute entries into `attributes`.
@@ -565,12 +651,13 @@ pub async fn ping<C: Crypto>(
 ///
 /// A controller cannot know which events matter to a client, and the protocol
 /// forwards all of them as `node_event`, so the subscription asks for the lot.
-/// Unlike attributes there is no priming burst to pay for: events are only
-/// reported as they occur.
+/// They are asked for as urgent, because a device keeps any other event back
+/// until it has something else to report.
 pub fn event_paths() -> Vec<EventPath> {
-    vec![EventPath::from_gp(&rs_matter::im::GenericPath::new(
-        None, None, None,
-    ))]
+    vec![EventPath {
+        is_urgent: Some(true),
+        ..EventPath::default()
+    }]
 }
 
 impl ParsedPath {
@@ -592,6 +679,13 @@ pub fn interview_paths() -> Vec<AttrPath> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_are_asked_for_as_they_happen() {
+        let paths = event_paths();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].is_urgent, Some(true));
+    }
 
     #[test]
     fn an_interview_reads_every_path() {
