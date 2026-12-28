@@ -64,7 +64,7 @@ pub fn decode(hex_dataset: &str) -> Option<OperationalDataset> {
             TLV_NETWORK_NAME => {
                 dataset.network_name = std::str::from_utf8(value).ok().map(str::to_string)
             }
-            TLV_EXT_PAN_ID => dataset.ext_pan_id = Some(to_hex_upper(value)),
+            TLV_EXT_PAN_ID => dataset.ext_pan_id = Some(crate::hex::encode(value)),
             TLV_PSKC => dataset.has_pskc = !value.iter().all(|&b| b == 0),
             TLV_NETWORK_KEY => dataset.has_network_key = !value.iter().all(|&b| b == 0),
             _ => {}
@@ -75,27 +75,10 @@ pub fn decode(hex_dataset: &str) -> Option<OperationalDataset> {
     Some(dataset)
 }
 
-/// Validate the wire form of a dataset argument without decoding it.
-pub fn is_valid_hex(dataset: &str) -> bool {
-    !dataset.is_empty()
-        && dataset.len().is_multiple_of(2)
-        && dataset.chars().all(|c| c.is_ascii_hexdigit())
-}
-
 /// Decode a hex string. Public because commissioning needs the dataset as raw
 /// bytes to hand to `AddOrUpdateThreadNetwork`.
 pub fn from_hex(hex: &str) -> Option<Vec<u8>> {
-    if !is_valid_hex(hex) {
-        return None;
-    }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-        .collect()
-}
-
-fn to_hex_upper(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02X}", b)).collect()
+    crate::hex::decode(hex).filter(|bytes| !bytes.is_empty())
 }
 
 #[cfg(test)]
@@ -144,9 +127,9 @@ mod tests {
 
     #[test]
     fn hex_validation_matches_the_documented_rule() {
-        assert!(is_valid_hex("00ff"));
-        assert!(!is_valid_hex(""));
-        assert!(!is_valid_hex("abc"));
-        assert!(!is_valid_hex("zz"));
+        assert!(from_hex("00ff").is_some());
+        assert!(from_hex("").is_none());
+        assert!(from_hex("abc").is_none());
+        assert!(from_hex("zz").is_none());
     }
 }

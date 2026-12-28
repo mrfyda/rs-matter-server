@@ -143,7 +143,7 @@ pub async fn set_wifi_credentials(args: &Args, context: CallContext<'_>) -> ApiR
 
 pub async fn set_thread_dataset(args: &Args, context: CallContext<'_>) -> ApiResult {
     let dataset = args.req_str("dataset")?;
-    if !thread_dataset::is_valid_hex(dataset) {
+    if thread_dataset::from_hex(dataset).is_none() {
         return Err(ApiError::invalid_args(
             "Invalid Thread operational dataset: must be a non-empty hex string with even length (each byte is two hex characters)",
         ));

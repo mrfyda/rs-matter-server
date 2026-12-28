@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use crate::hex;
 use crate::protocol::model::{
     ThreadChildTableEntry, ThreadConnectivity, ThreadDiagnosticsNode, ThreadDiagnosticsPartial,
     ThreadLeaderData, ThreadMacCounters, ThreadMleCounters, ThreadMode, ThreadRoute64,
@@ -193,7 +194,7 @@ impl Client {
             .ok_or_else(|| RestError::Protocol("/node has no networkName".into()))?;
         let ext_pan_id_hex = string(node, "extPanId")
             .and_then(|hex| hex_bytes(&hex, Some(8)))
-            .map(|bytes| to_hex(&bytes))
+            .map(|bytes| hex::encode(&bytes))
             .ok_or_else(|| RestError::Protocol("/node has no 8-byte extPanId".into()))?;
 
         let diagnostics_api = if self.answers("/api/diagnostics")? {
@@ -682,7 +683,7 @@ pub fn translate_node(node: &Map<String, Value>) -> ThreadDiagnosticsNode {
     ThreadDiagnosticsNode {
         ext_mac_address: string(node, "extAddress")
             .and_then(|hex| hex_bytes(&hex, Some(8)))
-            .map(|bytes| to_hex(&bytes)),
+            .map(|bytes| hex::encode(&bytes)),
         rloc16: node.get("rloc16").and_then(rloc16),
         mode: node.get("mode").and_then(Value::as_object).and_then(mode),
         timeout: number(node, "timeout"),
@@ -697,7 +698,7 @@ pub fn translate_node(node: &Map<String, Value>) -> ThreadDiagnosticsNode {
             .and_then(leader_data),
         network_data: string(node, "networkData")
             .and_then(|hex| hex_bytes(&hex, None))
-            .map(|bytes| to_hex(&bytes)),
+            .map(|bytes| hex::encode(&bytes)),
         ipv6_addresses: node
             .get("ipv6Addresses")
             .or_else(|| node.get("ip6AddressList"))
@@ -708,7 +709,7 @@ pub fn translate_node(node: &Map<String, Value>) -> ThreadDiagnosticsNode {
                         entry
                             .as_str()
                             .and_then(|text| text.parse::<Ipv6Addr>().ok())
-                            .map(|address| to_hex(&address.octets()))
+                            .map(|address| hex::encode(&address.octets()))
                     })
                     .collect()
             }),
@@ -737,7 +738,7 @@ pub fn translate_node(node: &Map<String, Value>) -> ThreadDiagnosticsNode {
         eui64: string(node, "eui")
             .or_else(|| string(node, "eui64"))
             .and_then(|hex| hex_bytes(&hex, Some(8)))
-            .map(|bytes| to_hex(&bytes)),
+            .map(|bytes| hex::encode(&bytes)),
         version: number(node, "threadVersion").or_else(|| number(node, "version")),
         vendor_name: string(node, "vendorName"),
         vendor_model: string(node, "vendorModel"),
@@ -924,20 +925,7 @@ fn hex_bytes(text: &str, expected: Option<usize>) -> Option<Vec<u8>> {
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
         .unwrap_or(text);
-    if !text.len().is_multiple_of(2) || !text.is_ascii() {
-        return None;
-    }
-    if expected.is_some_and(|expected| text.len() != expected * 2) {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
-        .collect()
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{:02X}", byte)).collect()
+    hex::decode(text).filter(|bytes| expected.is_none_or(|expected| bytes.len() == expected))
 }
 
 /// Rewrite every object key to camelCase, recursively.

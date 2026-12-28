@@ -14,10 +14,12 @@
 //! - `migrate`   — reading a matterjs-server installation
 //! - `storage`   — persistent state the protocol promises to survive a restart
 //! - `protocol`  — the wire contract: envelopes, models, events, paths
+//! - `hex`       — bytes as hex text
 
 pub mod api;
 mod clients;
 mod confirm;
+mod hex;
 pub mod matter;
 mod mdns;
 pub mod migrate;

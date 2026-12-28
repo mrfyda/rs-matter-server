@@ -63,6 +63,7 @@ A module only uses the ones below it in this list, and `protocol` uses none.
 - `server/src/protocol/` — the wire contract: envelopes, models, events, paths.
   No Matter or transport types appear here, which is what lets the command
   handlers be tested without a radio.
+- `server/src/hex.rs` — bytes as hex text.
 
 ## Design decisions
 

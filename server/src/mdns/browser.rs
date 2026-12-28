@@ -74,7 +74,7 @@ impl ServiceInstance {
         if value.is_empty() {
             return None;
         }
-        Some(value.iter().map(|byte| format!("{:02X}", byte)).collect())
+        Some(crate::hex::encode(value))
     }
 
     /// A TXT value parsed as a decimal or hex integer.

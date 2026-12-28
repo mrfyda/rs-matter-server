@@ -117,7 +117,7 @@ impl MjValue {
                 .map(Self::BigInt),
             "Uint8Array" => value
                 .and_then(serde_json::Value::as_str)
-                .and_then(decode_hex)
+                .and_then(crate::hex::decode)
                 .map(Self::Bytes),
             // A map's entries are themselves an encoded JSON document, one
             // level deeper than everything else.
@@ -213,20 +213,6 @@ fn number_like(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::Number(number) => Some(number.to_string()),
         _ => None,
     }
-}
-
-/// `None` for anything that is not an even-length run of hex digits, which
-/// leaves the value as the text it was stored as.
-fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    hex.as_bytes()
-        .chunks(2)
-        .map(|pair| {
-            let pair = std::str::from_utf8(pair).ok()?;
-            (pair.len() == 2)
-                .then(|| u8::from_str_radix(pair, 16).ok())
-                .flatten()
-        })
-        .collect()
 }
 
 #[cfg(test)]

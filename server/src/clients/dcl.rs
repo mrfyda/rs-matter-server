@@ -127,15 +127,7 @@ fn decode_digest(text: &str) -> Option<[u8; 32]> {
             return Some(digest);
         }
     }
-    if text.len() != 64 || !text.is_ascii() {
-        return None;
-    }
-    (0..64)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
-        .collect::<Option<Vec<u8>>>()?
-        .try_into()
-        .ok()
+    crate::hex::decode(text)?.try_into().ok()
 }
 
 impl ModelVersion {
