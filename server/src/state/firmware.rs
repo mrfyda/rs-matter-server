@@ -276,16 +276,19 @@ pub fn parse_ota_header(bytes: &[u8]) -> Result<MatterSoftwareVersion, ApiError>
     let field = |tag: &str| decoded.get(tag).cloned().unwrap_or(Value::Null);
     let integer = |tag: &str| field(tag).as_u64();
 
-    let vid =
-        integer("0").ok_or_else(|| ApiError::ota_upload("The OTA header has no vendor id"))?;
-    let pid =
-        integer("1").ok_or_else(|| ApiError::ota_upload("The OTA header has no product id"))?;
+    let id = |tag: &str, name: &str| {
+        integer(tag)
+            .and_then(|id| u16::try_from(id).ok())
+            .ok_or_else(|| ApiError::ota_upload(format!("The OTA header has no valid {name} id")))
+    };
+    let vid = id("0", "vendor")?;
+    let pid = id("1", "product")?;
     let software_version = integer("2")
         .ok_or_else(|| ApiError::ota_upload("The OTA header has no software version"))?;
 
     Ok(MatterSoftwareVersion {
-        vid: vid as u16,
-        pid: pid as u16,
+        vid,
+        pid,
         software_version,
         software_version_string: field("3")
             .as_str()
@@ -415,6 +418,27 @@ pub(crate) mod tests {
         let error = parse_ota_header(b"not an ota file").unwrap_err();
         assert_eq!(error.code.as_i64(), 101);
         assert!(parse_ota_header(&[]).is_err());
+    }
+
+    #[test]
+    fn a_vendor_or_product_id_over_16_bits_is_refused() {
+        let parse = |vendor_id: u32, product_id: u32| {
+            let mut header = vec![0x15, 0x26, 0];
+            header.extend(vendor_id.to_le_bytes());
+            header.extend([0x26, 1]);
+            header.extend(product_id.to_le_bytes());
+            header.extend([0x24, 2, 2, 0x18]);
+            let mut file = 0x1BEE_F11Eu32.to_le_bytes().to_vec();
+            file.extend((16 + header.len() as u64).to_le_bytes());
+            file.extend((header.len() as u32).to_le_bytes());
+            file.extend(header);
+            parse_ota_header(&file)
+        };
+
+        let version = parse(0xFFF1, 0x8001).unwrap();
+        assert_eq!((version.vid, version.pid), (0xFFF1, 0x8001));
+        assert!(parse(0x1_0001, 0x8001).is_err());
+        assert!(parse(0xFFF1, 0x1_0001).is_err());
     }
 
     #[test]
