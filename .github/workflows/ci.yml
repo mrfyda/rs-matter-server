@@ -24,6 +24,8 @@ env:
   CARGO_TERM_COLOR: always
   # Nothing here needs a backtrace by default; failures print the assertion.
   RUST_BACKTRACE: 1
+  # Without debug info the cache is smaller, and rustc needs less memory.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   test:
@@ -72,24 +74,17 @@ jobs:
         # clusters.json is checked in but derived from rs-matter. If an upgrade
         # changes it and the file is not regenerated, command ids would silently
         # drift from the stack that sends them.
+        shell: bash
         run: |
-          cargo build --manifest-path server/Cargo.toml --release
-          # Where cargo puts a build script's OUT_DIR is cargo's to decide, and it
-          # has moved once already: `build/<crate>-<hash>/out` became
-          # `build/<crate>/<hash>/out`. Spelling the parent out here therefore
-          # found nothing on a runner whose cargo had moved on — and because the
-          # miss went through `head -1`, the empty string surfaced in Python as a
-          # missing root module instead of as nothing being generated. Search for
-          # the directory, and fail here, naming itself, when it is absent.
-          target_dir=${CARGO_TARGET_DIR:-server/target}
-          candidates=$(find "$target_dir/release/build" -type d -name clusters_generated 2>/dev/null | sort)
-          if [ -z "$candidates" ]; then
-            echo "::error::rs-matter's build script produced no clusters_generated directory under $target_dir/release/build"
+          # Asked of cargo, because a cache from before an upgrade still holds
+          # what the older rs-matter generated.
+          generated=$(cargo test --manifest-path server/Cargo.toml --no-run --message-format=json \
+            | jq -r 'select(.reason == "build-script-executed") | .out_dir + "/clusters_generated"' \
+            | while read -r dir; do if [ -d "$dir" ]; then echo "$dir"; fi; done)
+          if [ -z "$generated" ]; then
+            echo "::error::no build script produced a clusters_generated directory"
             exit 1
           fi
-          # Several rs-matter build dirs can coexist, one per feature set; they
-          # hold the same code, since it is generated from the crate alone.
-          generated=$(printf '%s\n' "$candidates" | head -1)
           echo "reading $generated"
           python3 tools/build_registry.py "$generated" /tmp/clusters-check.json
           if ! cmp -s /tmp/clusters-check.json server/src/matter/clusters.json; then
@@ -100,8 +95,13 @@ jobs:
           fi
           echo "clusters.json matches what rs-matter generates"
 
+      - name: Leave this crate out of the cache
+        # rust-cache takes the last part of `rs-matter-server` for a hash and
+        # keeps its binaries as if they belonged to rs-matter.
+        run: rm -rf server/target/debug/build/rs-matter-server
+
   bluetooth:
-    name: Typecheck Bluetooth (arm64)
+    name: Lint Bluetooth (arm64)
     # The BLE transport is `target_os = "linux"` only, so a macOS dev machine
     # never compiles it, and it does not fit in a local container either: a
     # single rustc on rs-matter with the `zbus` feature needs more than Docker
@@ -111,12 +111,12 @@ jobs:
       # The runner has 4 cores, so cargo would start 4 rustc processes; the one
       # compiling rs-matter with zbus wants the better part of 8 GiB on its own.
       CARGO_BUILD_JOBS: 2
-      # A typecheck needs no debug info, and debug info is most of the memory.
-      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -125,8 +125,8 @@ jobs:
           # these artifacts cannot be shared with the default-feature job.
           key: bluetooth
 
-      - name: Check
-        run: cargo check --manifest-path server/Cargo.toml --features bluetooth
+      - name: Lints
+        run: cargo clippy --manifest-path server/Cargo.toml --features bluetooth -- -D warnings
 
   flake-hunt:
     name: Flake hunt (x86_64)
