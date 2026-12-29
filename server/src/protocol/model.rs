@@ -173,6 +173,12 @@ pub struct CommissioningParameters {
     pub setup_pin_code: u32,
     pub setup_manual_code: String,
     pub setup_qr_code: String,
+    /// The one the device announces while the window is open.
+    pub discriminator: u16,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// Seconds the window stays open.
+    pub commissioning_timeout: u64,
 }
 
 /// Result of `set_acl_entry` / `set_node_binding`.

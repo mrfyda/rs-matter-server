@@ -313,23 +313,41 @@ fn mesh(light: u16, late: Duration, lose_next: Arc<AtomicBool>) -> u16 {
     port
 }
 
-/// Answer every question about where a device is with `port`.
+/// Answer every question about where a device is with `port`, and every search
+/// with a device that can be commissioned.
 async fn stub_mdns(matter: &Matter<'_>, port: u16) {
     let responder = matter.transport().mdns_responder();
-    loop {
-        let service = responder.wait_resolve_request().await;
-        let mut name = rs_matter::utils::storage::String::<128>::new();
-        service.instance_name(&mut name);
-        let found = MdnsRemoteService {
-            instance_name: DottedName(name.as_str()),
-            port: Some(port),
-            addrs: std::iter::once(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            // Reachable over TCP too, which only a camera is asked to be.
-            txt: std::iter::once(("T", "4")),
-            scope_id: 0,
-        };
-        matter.transport().try_deposit_mdns_resolve(&found, &[]);
-    }
+    let searches = async {
+        loop {
+            responder.wait_browse_request().await;
+            matter
+                .transport()
+                .try_deposit_mdns_browse(&MdnsRemoteService {
+                    instance_name: DottedName("0000000000000001._matterc._udp.local"),
+                    port: Some(port),
+                    addrs: std::iter::once(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                    txt: [("D", "3840"), ("CM", "1")].into_iter(),
+                    scope_id: 0,
+                });
+        }
+    };
+    let questions = async {
+        loop {
+            let service = responder.wait_resolve_request().await;
+            let mut name = rs_matter::utils::storage::String::<128>::new();
+            service.instance_name(&mut name);
+            let found = MdnsRemoteService {
+                instance_name: DottedName(name.as_str()),
+                port: Some(port),
+                addrs: std::iter::once(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                // Reachable over TCP too, which only a camera is asked to be.
+                txt: std::iter::once(("T", "4")),
+                scope_id: 0,
+            };
+            matter.transport().try_deposit_mdns_resolve(&found, &[]);
+        }
+    };
+    or(searches, questions).await
 }
 
 /// Start a server that finds every device at `device`, and return its port.
@@ -400,12 +418,16 @@ struct Client {
 }
 
 impl Client {
-    async fn commission(server: u16, device: u16) -> Self {
+    async fn connect(server: u16) -> Self {
         let stream = Async::<TcpStream>::connect(([127, 0, 0, 1], server)).await;
         let (socket, _) = async_tungstenite::client_async("ws://localhost/ws", stream.unwrap())
             .await
             .unwrap();
-        let mut client = Self { socket, node_id: 0 };
+        Self { socket, node_id: 0 }
+    }
+
+    async fn commission(server: u16, device: u16) -> Self {
+        let mut client = Self::connect(server).await;
         let args = json!({ "setup_pin_code": 20202021, "ip_addr": format!("[::1]:{device}") });
         client
             .send("commission", "commission_on_network", args)
@@ -556,11 +578,7 @@ fn a_wrong_passcode_is_reported_as_such() {
     let light = light();
     let (_, server) = server(light);
     block_on(async {
-        let stream = Async::<TcpStream>::connect(([127, 0, 0, 1], server)).await;
-        let (socket, _) = async_tungstenite::client_async("ws://localhost/ws", stream.unwrap())
-            .await
-            .unwrap();
-        let mut client = Client { socket, node_id: 0 };
+        let mut client = Client::connect(server).await;
         let commission =
             |passcode| json!({ "setup_pin_code": passcode, "ip_addr": format!("[::1]:{light}") });
         client
@@ -575,6 +593,47 @@ fn a_wrong_passcode_is_reported_as_such() {
             .await;
         let answer = client.answers(1).await.remove(0);
         assert!(answer["result"]["node_id"].is_u64(), "{answer}");
+    });
+}
+
+#[test]
+fn a_discovery_timeout_covers_finding_the_device_and_reaching_it() {
+    // It is announced, but never answers.
+    let silent = UdpSocket::bind(("::1", 0)).unwrap();
+    let (_, server) = server(silent.local_addr().unwrap().port());
+    block_on(async {
+        let mut client = Client::connect(server).await;
+        let search = |discriminator| {
+            json!({ "setup_pin_code": 20202021, "filter_type": 2, "filter": discriminator,
+                "discovery_timeout_s": 2 })
+        };
+        for (discriminator, reason) in [(3840, "timeout"), (1, "not-discovered")] {
+            let started = std::time::Instant::now();
+            let args = search(discriminator);
+            client.send("search", "commission_on_network", args).await;
+            let answer = client.answers(1).await.remove(0);
+            assert_eq!(answer["error_code"], json!(1), "{answer}");
+            assert_eq!(answer["reason"], json!(reason), "{answer}");
+            // The search only looks at the clock once a second.
+            assert!(started.elapsed() < Duration::from_secs(5), "{answer}");
+        }
+    });
+}
+
+#[test]
+fn an_open_window_is_described_by_more_than_its_codes() {
+    let light = light();
+    let (_, server) = server(light);
+    block_on(async {
+        let mut client = Client::commission(server, light).await;
+        let args = json!({ "node_id": client.node_id, "timeout": 200, "discriminator": 1234 });
+        client.send("open", "open_commissioning_window", args).await;
+        let answer = client.answers(1).await.remove(0);
+        let window = &answer["result"];
+        assert_eq!(window["discriminator"], json!(1234), "{answer}");
+        assert_eq!(window["commissioning_timeout"], json!(200));
+        assert_eq!(window["vendor_id"], json!(TEST_DEV_DET.vid));
+        assert_eq!(window["product_id"], json!(TEST_DEV_DET.pid));
     });
 }
 
