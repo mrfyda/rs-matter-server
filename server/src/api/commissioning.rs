@@ -16,7 +16,7 @@ use crate::matter::commissioning::{
 use crate::matter::spake2p_verifier::{DEFAULT_ITERATIONS, MAX_SALT_LEN};
 use crate::matter::tlv_json::TlvNode;
 use crate::mdns::browser::{self, ServiceInstance};
-use crate::protocol::error::{ApiError, ApiResult};
+use crate::protocol::error::{ApiError, ApiResult, CommissionFailure};
 use crate::protocol::events::Event;
 use crate::protocol::message::Args;
 use crate::protocol::model::{CommissionableNodeData, CommissioningParameters, MatterNodeData};
@@ -46,7 +46,10 @@ const DEFAULT_COMMISSIONING_WINDOW_SECS: u64 = 300;
 pub async fn commission_with_code(args: &Args, context: CallContext<'_>) -> ApiResult {
     let code = args.req_str("code")?;
     let network_only = args.bool_or("network_only", false)?;
-    let pairing = parse_pairing_code(code)?;
+    let pairing = parse_pairing_code(code).map_err(|error| ApiError {
+        reason: Some(CommissionFailure::InvalidPayload),
+        ..error
+    })?;
 
     // A device already on the network is found over mDNS, which is quicker
     // and needs no radio, so that is always tried first. Bluetooth is the
@@ -73,8 +76,8 @@ pub async fn commission_with_code(args: &Args, context: CallContext<'_>) -> ApiR
 
     match over_network {
         Ok(result) => Ok(result),
-        Err(error) if bluetooth => {
-            log::info!("Not found on the network ({error}); scanning over Bluetooth");
+        Err(on_network) if bluetooth => {
+            log::info!("Not found on the network ({on_network}); scanning over Bluetooth");
             commission(
                 context,
                 CommissionTarget::Bluetooth {
@@ -85,8 +88,20 @@ pub async fn commission_with_code(args: &Args, context: CallContext<'_>) -> ApiR
                 pairing.passcode,
             )
             .await
+            .map_err(|over_bluetooth| more_telling(on_network, over_bluetooth))
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Which of two failures to report. That a device was not found over Bluetooth
+/// says nothing about the one that was found on the network.
+fn more_telling(on_network: ApiError, over_bluetooth: ApiError) -> ApiError {
+    let not_discovered = Some(CommissionFailure::NotDiscovered);
+    if over_bluetooth.reason == not_discovered && on_network.reason != not_discovered {
+        on_network
+    } else {
+        over_bluetooth
     }
 }
 
@@ -559,6 +574,24 @@ mod tests {
         let args = Args::new(json!({ "code": "nonsense" }));
         let error = block_on(commission_with_code(&args, call(&context))).unwrap_err();
         assert_eq!(error.code.as_i64(), 8);
+        assert_eq!(error.reason, Some(CommissionFailure::InvalidPayload));
+    }
+
+    #[test]
+    fn a_device_found_on_the_network_is_not_reported_as_not_found_over_bluetooth() {
+        use CommissionFailure::*;
+        let told = |on_network, over_bluetooth| {
+            let failed = |reason, details| ApiError::commission_failed(reason, details);
+            more_telling(
+                failed(on_network, "network"),
+                failed(over_bluetooth, "bluetooth"),
+            )
+            .details
+        };
+        assert_eq!(told(PasscodeMismatch, NotDiscovered), "network");
+        assert_eq!(told(NotDiscovered, NotDiscovered), "bluetooth");
+        assert_eq!(told(NotDiscovered, PasscodeMismatch), "bluetooth");
+        assert_eq!(told(Timeout, Other), "bluetooth");
     }
 
     #[test]

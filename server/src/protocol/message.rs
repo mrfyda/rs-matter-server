@@ -59,6 +59,9 @@ pub fn response_envelope(message_id: &Value, result: ApiResult) -> Value {
                     envelope["cluster_status"] = cluster_status.into();
                 }
             }
+            if let Some(reason) = error.reason {
+                envelope["reason"] = json!(reason);
+            }
             envelope
         }
     }
@@ -229,7 +232,7 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::error::DeviceStatus;
+    use crate::protocol::error::{CommissionFailure, DeviceStatus};
 
     #[test]
     fn missing_args_object_reads_as_empty() {
@@ -272,6 +275,15 @@ mod tests {
         assert_eq!(envelope["details"], json!("Node 4 does not exist"));
         assert!(envelope.get("result").is_none());
         assert!(envelope.get("status").is_none());
+    }
+
+    #[test]
+    fn error_envelope_carries_the_reason_commissioning_failed() {
+        let error = ApiError::commission_failed(CommissionFailure::NotDiscovered, "nobody there");
+        assert_eq!(
+            response_envelope(&json!("7"), Err(error)),
+            json!({ "message_id": "7", "error_code": 1, "details": "nobody there", "reason": "not-discovered" })
+        );
     }
 
     #[test]

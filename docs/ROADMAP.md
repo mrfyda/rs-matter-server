@@ -24,8 +24,8 @@ missing. In order of use:
 1. **The `camera_*` commands and their events.** Home Assistant creates a Matter
    camera only for a server at schema 14 or later. The signalling below them is
    built; what is left is choosing, reusing and freeing the camera's streams.
-2. **The rest of the additions to existing commands**, `reason` on a failed
-   commissioning first.
+2. **The rest of the additions to existing commands**, what
+   `open_commissioning_window` returns and `discovery_timeout_s` first.
 3. **`write_atomic_attribute`**, `batched_device_commands`,
    `parse_onboarding_payload` and `read`.
 4. **`subscribe` and the commands around it**, which serve only the reference's

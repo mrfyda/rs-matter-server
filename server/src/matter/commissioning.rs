@@ -16,16 +16,18 @@ use rs_matter::dm::clusters::decl::network_commissioning::{
     Feature, NetworkCommissioningClient, NetworkCommissioningStatusEnum,
 };
 use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
+use rs_matter::error::{Error, ErrorCode};
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::onboard::{CommissionOptions, Commissioner};
 use rs_matter::pairing::qr::QrPayload;
+use rs_matter::sc::ExchangeInitiator;
 use rs_matter::tlv::OctetStr;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::mdns::CommissionableFilter;
 use rs_matter::transport::network::Address;
 use rs_matter::Matter;
 
-use crate::protocol::error::ApiError;
+use crate::protocol::error::{ApiError, CommissionFailure};
 
 /// What a pairing code resolves to.
 #[derive(Clone, Debug)]
@@ -131,7 +133,7 @@ pub async fn commission_at_address<C: Crypto>(
 ) -> Result<CommissionOutcome, ApiError> {
     let fab_idx: NonZeroU8 = matter
         .with_state(|state| state.fabrics.iter().next().map(|f| f.fab_idx()))
-        .ok_or_else(|| ApiError::sdk("No fabric is installed on the controller"))?;
+        .ok_or_else(|| other_failure("No fabric is installed on the controller"))?;
 
     // The NOC generator only caches certificate metadata, so it is rebuilt per
     // request; that keeps its scratch buffer on this stack frame instead of in
@@ -153,7 +155,7 @@ pub async fn commission_at_address<C: Crypto>(
                 &mut noc_buf,
             )
         })
-        .map_err(|e| ApiError::sdk(format!("Failed to prepare NOC issuance: {:?}", e.code())))?;
+        .map_err(|e| other_failure(format!("Failed to prepare NOC issuance: {:?}", e.code())))?;
 
     let mut commissioner_buf = [0u8; MAX_CERT_TLV_LEN];
     let mut commissioner = Commissioner::new(
@@ -170,12 +172,13 @@ pub async fn commission_at_address<C: Crypto>(
         ..CommissionOptions::default()
     };
 
-    let phase1 = commissioner
-        .commission(peer_addr, passcode, &options, node_id, VALID_FOREVER, ())
+    let pase_session_id = Exchange::establish_pase(matter, crypto, peer_addr, passcode)
         .await
-        .map_err(|e| {
-            ApiError::commission_failed(format!("Commissioning failed: {:?}", e.code()))
-        })?;
+        .map_err(pase_failed)?;
+    let phase1 = commissioner
+        .commission_over_pase(pase_session_id, &options, node_id, VALID_FOREVER, ())
+        .await
+        .map_err(|e| step_failed("Commissioning failed", e))?;
     // A device reached over Bluetooth has no network yet, so it has to be
     // given one before phase 2 can reach it over IP at all. This sits between
     // AddNOC and CASE because the Matter spec puts it there: the fail-safe is
@@ -194,16 +197,48 @@ pub async fn commission_at_address<C: Crypto>(
         .complete_via_case(&phase1, ())
         .await
         .map_err(|e| {
-            ApiError::commission_failed(format!(
-                "Commissioning could not be completed over CASE: {:?}",
-                e.code()
-            ))
+            const STEP: &str = "Commissioning could not be completed over CASE";
+            match e.code() {
+                // The device has not turned up on its network.
+                ErrorCode::NotFound => ApiError::commission_failed(
+                    CommissionFailure::Timeout,
+                    format!("{STEP}: {:?}", e.code()),
+                ),
+                _ => step_failed(STEP, e),
+            }
         })?;
 
     Ok(CommissionOutcome {
         node_id: phase1.device_node_id,
         device_fabric_index: phase1.fabric_index.get(),
     })
+}
+
+/// rs-matter gives the same error for a passcode the device does not have and
+/// for a device that takes no session now, as while another controller has one.
+fn pase_failed(error: Error) -> ApiError {
+    match error.code() {
+        ErrorCode::Invalid => ApiError::commission_failed(
+            CommissionFailure::PasscodeMismatch,
+            "The device did not accept the pairing code. Check the code, and that no other \
+             controller is adding the device.",
+        ),
+        _ => step_failed("Commissioning failed", error),
+    }
+}
+
+/// The error for a step that the device was asked to take.
+pub(super) fn step_failed(step: &str, error: Error) -> ApiError {
+    let reason = if error.is_peer_unresponsive() {
+        CommissionFailure::Timeout
+    } else {
+        CommissionFailure::Other
+    };
+    ApiError::commission_failed(reason, format!("{step}: {:?}", error.code()))
+}
+
+fn other_failure(details: impl Into<String>) -> ApiError {
+    ApiError::commission_failed(CommissionFailure::Other, details)
 }
 
 /// Hand a device its network credentials over the existing PASE session.
@@ -226,10 +261,10 @@ async fn provision_network<C: Crypto>(
             .feature_map_read(ROOT_ENDPOINT_ID)
             .await
             .map_err(|e| {
-                ApiError::commission_failed(format!(
-                    "Could not read the device's NetworkCommissioning features: {:?}",
-                    e.code()
-                ))
+                step_failed(
+                    "Could not read the device's NetworkCommissioning features",
+                    e,
+                )
             })?;
         Feature::from_bits_truncate(raw)
     };
@@ -247,12 +282,7 @@ async fn provision_network<C: Crypto>(
                         .end()
                 })
                 .await
-                .map_err(|e| {
-                    ApiError::commission_failed(format!(
-                        "AddOrUpdateWiFiNetwork failed: {:?}",
-                        e.code()
-                    ))
-                })?;
+                .map_err(|e| step_failed("AddOrUpdateWiFiNetwork failed", e))?;
             check_network_status(
                 handle
                     .response()
@@ -277,12 +307,7 @@ async fn provision_network<C: Crypto>(
                         .end()
                 })
                 .await
-                .map_err(|e| {
-                    ApiError::commission_failed(format!(
-                        "AddOrUpdateThreadNetwork failed: {:?}",
-                        e.code()
-                    ))
-                })?;
+                .map_err(|e| step_failed("AddOrUpdateThreadNetwork failed", e))?;
             check_network_status(
                 handle
                     .response()
@@ -306,7 +331,7 @@ async fn provision_network<C: Crypto>(
         return Ok(());
     }
 
-    Err(ApiError::commission_failed(format!(
+    Err(other_failure(format!(
         "No usable credentials for this device. It supports {:?}, and this server has {}. \
          Store matching credentials with `set_wifi_credentials` or `set_thread_dataset`.",
         features,
@@ -338,9 +363,7 @@ async fn connect_network<C: Crypto>(
                 .end()
         })
         .await
-        .map_err(|e| {
-            ApiError::commission_failed(format!("ConnectNetwork failed: {:?}", e.code()))
-        })?;
+        .map_err(|e| step_failed("ConnectNetwork failed", e))?;
     check_network_status(
         handle
             .response()
@@ -358,12 +381,8 @@ fn pase_exchange<'a, C: Crypto>(
     crypto: &C,
     pase_session_id: u32,
 ) -> Result<Exchange<'a>, ApiError> {
-    Exchange::initiate_for_session(matter.transport(), crypto, pase_session_id).map_err(|e| {
-        ApiError::commission_failed(format!(
-            "Could not open an exchange on the PASE session: {:?}",
-            e.code()
-        ))
-    })
+    Exchange::initiate_for_session(matter.transport(), crypto, pase_session_id)
+        .map_err(|e| step_failed("Could not open an exchange on the PASE session", e))
 }
 
 /// Turn a `NetworkCommissioningStatus` into something an operator can act on.
@@ -376,7 +395,7 @@ fn check_network_status(
     command: &str,
 ) -> Result<(), ApiError> {
     let Some(status) = status else {
-        return Err(ApiError::commission_failed(format!(
+        return Err(other_failure(format!(
             "{command} returned a response that could not be decoded"
         )));
     };
@@ -411,7 +430,7 @@ fn check_network_status(
         _ => "the device rejected it",
     };
 
-    Err(ApiError::commission_failed(format!(
+    Err(other_failure(format!(
         "{command} was refused: {explanation} ({status:?})"
     )))
 }
@@ -437,6 +456,25 @@ mod tests {
         let plain = parse_pairing_code("34970112332").unwrap();
         let spaced = parse_pairing_code("3497-011-2332").unwrap();
         assert_eq!(plain.passcode, spaced.passcode);
+    }
+
+    #[test]
+    fn a_failure_says_what_a_client_can_do_about_it() {
+        use CommissionFailure::*;
+        let reason = |error: ApiError| {
+            assert_eq!(error.code.as_i64(), 1);
+            error.reason.unwrap()
+        };
+        assert_eq!(
+            reason(pase_failed(ErrorCode::Invalid.into())),
+            PasscodeMismatch
+        );
+        assert_eq!(reason(pase_failed(ErrorCode::RxTimeout.into())), Timeout);
+        assert_eq!(reason(pase_failed(ErrorCode::NoMemory.into())), Other);
+        // Past PASE the passcode was right.
+        let step = |code: ErrorCode| reason(step_failed("AddNOC failed", code.into()));
+        assert_eq!(step(ErrorCode::Invalid), Other);
+        assert_eq!(step(ErrorCode::TxTimeout), Timeout);
     }
 
     #[test]
