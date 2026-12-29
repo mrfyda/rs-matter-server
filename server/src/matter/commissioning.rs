@@ -8,6 +8,7 @@
 //! the reference does.
 
 use std::num::NonZeroU8;
+use std::time::Instant;
 
 use rs_matter::cert::gen::VALID_FOREVER;
 use rs_matter::cert::{MAX_CERT_TLV_AND_ASN1_LEN, MAX_CERT_TLV_LEN};
@@ -63,6 +64,15 @@ pub struct ThreadCredentials {
     /// The extended PAN id, which is how `ConnectNetwork` names a Thread
     /// network — the equivalent of an SSID.
     pub ext_pan_id: Vec<u8>,
+}
+
+/// A device to commission.
+pub struct Peer {
+    pub address: Address,
+    pub passcode: u32,
+    /// When to give up on setting up a session with it. Without it, rs-matter's
+    /// own limits hold.
+    pub reach_by: Option<Instant>,
 }
 
 /// What happens after AddNOC is accepted.
@@ -126,8 +136,7 @@ pub async fn commission_at_address<C: Crypto>(
     matter: &Matter<'_>,
     crypto: &C,
     issuer_private_key: &CanonPkcSecretKey,
-    peer_addr: Address,
-    passcode: u32,
+    peer: Peer,
     node_id: u64,
     completion: Completion<'_>,
 ) -> Result<CommissionOutcome, ApiError> {
@@ -172,9 +181,7 @@ pub async fn commission_at_address<C: Crypto>(
         ..CommissionOptions::default()
     };
 
-    let pase_session_id = Exchange::establish_pase(matter, crypto, peer_addr, passcode)
-        .await
-        .map_err(pase_failed)?;
+    let pase_session_id = establish_pase(matter, crypto, peer).await?;
     let phase1 = commissioner
         .commission_over_pase(pase_session_id, &options, node_id, VALID_FOREVER, ())
         .await
@@ -212,6 +219,29 @@ pub async fn commission_at_address<C: Crypto>(
         node_id: phase1.device_node_id,
         device_fabric_index: phase1.fabric_index.get(),
     })
+}
+
+async fn establish_pase<C: Crypto>(
+    matter: &Matter<'_>,
+    crypto: &C,
+    peer: Peer,
+) -> Result<u32, ApiError> {
+    let establish = async {
+        Exchange::establish_pase(matter, crypto, peer.address, peer.passcode)
+            .await
+            .map_err(pase_failed)
+    };
+    let give_up = async {
+        match peer.reach_by {
+            Some(reach_by) => async_io::Timer::at(reach_by).await,
+            None => std::future::pending().await,
+        };
+        Err(ApiError::commission_failed(
+            CommissionFailure::Timeout,
+            "The device was found, but did not set up a session in time",
+        ))
+    };
+    futures_lite::future::or(establish, give_up).await
 }
 
 /// rs-matter gives the same error for a passcode the device does not have and

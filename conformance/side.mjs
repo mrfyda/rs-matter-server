@@ -94,6 +94,7 @@ export async function observe(side) {
         await failed("a code that cannot be decoded", "commission_with_code", { code: "nonsense" });
         // Without a limit the reference goes on looking for another device for three minutes.
         await failed("a wrong passcode", "commission_on_network", { setup_pin_code: 20202022, discovery_timeout_s: 5, ...side.find });
+        await failed("a device that is not there", "commission_on_network", { setup_pin_code: 20202021, filter_type: 2, filter: 1, discovery_timeout_s: 3 });
         const commissioned = await server.call("commission_on_network", { setup_pin_code: 20202021, ...side.find });
         if (commissioned.error !== undefined) throw new Error(`${side.name} cannot commission the device: ${toBigIntAwareJson(commissioned)}`);
         const node_id = commissioned.result.node_id;
@@ -201,6 +202,10 @@ export async function observe(side) {
             }
         }
         progress("events raised");
+
+        const { result: window, details: refusal } = await server.call("open_commissioning_window", { node_id, timeout: 180 });
+        const { discriminator, vendor_id, product_id, commissioning_timeout } = window ?? {};
+        seen.set("window opened", { value: { vendor_id, product_id, commissioning_timeout, discriminator: discriminator >= 0 && discriminator < 4096 }, details: refusal });
         return seen;
     } finally {
         server?.stop();

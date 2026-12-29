@@ -33,7 +33,7 @@ use crate::protocol::model::{AttributesData, CommissionableNodeData};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use super::clusters::FieldKind;
-use super::commissioning::{commission_at_address, Completion, NetworkCredentials};
+use super::commissioning::{commission_at_address, Completion, NetworkCredentials, Peer};
 use super::controller::persist_fabric;
 use super::interaction;
 use super::tlv_json::TlvNode;
@@ -69,6 +69,8 @@ pub enum CommissionTarget {
     Discovered {
         filter: CommissionableFilter,
         timeout_ms: u32,
+        /// See [`Peer::reach_by`].
+        reach_by: Option<Instant>,
     },
     /// Scan for the device over Bluetooth using the same filter mDNS would.
     ///
@@ -78,12 +80,25 @@ pub enum CommissionTarget {
     Bluetooth {
         filter: CommissionableFilter,
         timeout_secs: u16,
+        /// See [`Peer::reach_by`].
+        reach_by: Option<Instant>,
         /// The network the device is to be told to join. A device reached over
         /// Bluetooth has none yet, so without these it can never be reached
         /// over IP to finish. Resolved by the protocol layer, which owns
         /// credential storage.
         credentials: Option<NetworkCredentials>,
     },
+}
+
+impl CommissionTarget {
+    /// How long finding the device may take, before it is commissioned.
+    fn search_time(&self) -> Duration {
+        match self {
+            Self::Address { .. } => Duration::ZERO,
+            Self::Discovered { timeout_ms, .. } => Duration::from_millis((*timeout_ms).into()),
+            Self::Bluetooth { timeout_secs, .. } => Duration::from_secs((*timeout_secs).into()),
+        }
+    }
 }
 
 /// A unit of Matter work.
@@ -149,7 +164,7 @@ pub enum MatterOp {
 impl MatterOp {
     fn timeout(&self) -> Duration {
         match self {
-            Self::Commission { .. } => COMMISSIONING_TIMEOUT,
+            Self::Commission { target, .. } => target.search_time() + COMMISSIONING_TIMEOUT,
             // A subscription starts with a report of everything.
             Self::Interview { .. } | Self::Subscribe { .. } => INTERVIEW_TIMEOUT,
             Self::DiscoverCommissionable { timeout_ms, .. } => {
@@ -911,34 +926,44 @@ async fn commission<C: Crypto + Clone>(
     passcode: u32,
     node_id: u64,
 ) -> Result<MatterOutcome, ApiError> {
-    let address = match target {
+    let (address, reach_by) = match target {
         CommissionTarget::Bluetooth {
             filter,
             timeout_secs,
+            reach_by,
             credentials,
         } => {
             return commission_over_ble(
                 context,
                 filter,
                 timeout_secs,
+                reach_by,
                 credentials,
                 passcode,
                 node_id,
             )
             .await
         }
-        CommissionTarget::Address { address } => parse_address(&address)?,
-        CommissionTarget::Discovered { filter, timeout_ms } => {
-            find_commissionable(context.matter, &filter, timeout_ms).await?
-        }
+        CommissionTarget::Address { address } => (parse_address(&address)?, None),
+        CommissionTarget::Discovered {
+            filter,
+            timeout_ms,
+            reach_by,
+        } => (
+            find_commissionable(context.matter, &filter, timeout_ms).await?,
+            reach_by,
+        ),
     };
 
     let result = commission_at_address(
         context.matter,
         &context.crypto,
         context.issuer_private_key,
-        address,
-        passcode,
+        Peer {
+            address,
+            passcode,
+            reach_by,
+        },
         node_id,
         Completion {
             // The device answered at this address over IP and still will.
@@ -973,6 +998,7 @@ async fn commission_over_ble<C: Crypto + Clone>(
     context: &ActorContext<'_, C>,
     filter: CommissionableFilter,
     timeout_secs: u16,
+    reach_by: Option<Instant>,
     credentials: Option<NetworkCredentials>,
     passcode: u32,
     node_id: u64,
@@ -999,8 +1025,11 @@ async fn commission_over_ble<C: Crypto + Clone>(
                 context.matter,
                 &context.crypto,
                 context.issuer_private_key,
-                Address::Btp(addr),
-                passcode,
+                Peer {
+                    address: Address::Btp(addr),
+                    passcode,
+                    reach_by,
+                },
                 node_id,
                 Completion {
                     credentials: credentials.as_ref(),
@@ -1041,6 +1070,7 @@ async fn commission_over_ble<C: Crypto + Clone>(
     _context: &ActorContext<'_, C>,
     _filter: CommissionableFilter,
     _timeout_secs: u16,
+    _reach_by: Option<Instant>,
     _credentials: Option<NetworkCredentials>,
     _passcode: u32,
     _node_id: u64,
@@ -1105,6 +1135,20 @@ mod tests {
             }
             .timeout(),
             COMMISSIONING_TIMEOUT
+        );
+        // A client may ask for a search of up to two days.
+        let search = MatterOp::Commission {
+            target: CommissionTarget::Discovered {
+                filter: CommissionableFilter::default(),
+                timeout_ms: 172_800_000,
+                reach_by: None,
+            },
+            passcode: 1,
+            node_id: 1,
+        };
+        assert_eq!(
+            search.timeout(),
+            Duration::from_secs(172_800) + COMMISSIONING_TIMEOUT
         );
     }
 

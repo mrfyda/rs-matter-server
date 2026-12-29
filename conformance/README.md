@@ -10,7 +10,8 @@ Each server gets a virtual device of its own. Endpoint 1 of the device has all t
 - every event, as `node_event`
 - every status that a device can refuse a command or a write with, as the client gets it
 - the parent of each endpoint in `get_node`
-- the reason for a code that cannot be decoded and for a wrong passcode
+- the reason for a code that cannot be decoded, a device that is not there and a wrong passcode
+- the description of an open commissioning window
 - the two data models: which clusters, commands, attributes and fields only one side has
 
 Each value is tried twice: once with every field and large values, and once with null for every field that can go without a value, as Home Assistant sends it.

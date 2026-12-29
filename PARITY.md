@@ -43,9 +43,9 @@ status below is measured against schema 13.
 | `get_all_credentials` | ✅ | `{ wifi: [{id, ssid}], thread: [{id, networkName, extPanId}] }`, `default` always present. |
 | `set_default_fabric_label` | ✅ | Per-connection ownership, `--default-fabric-label` pinning, null/blank resets to `HomeAssistant`, answers `null`. The label is pushed to commissioned nodes so other ecosystems display it. |
 | `get_fabric_label` | ✅ | `{ fabric_label }`. |
-| `commission_with_code` | ⚠️ | QR and manual codes, mDNS discovery, PASE → AddNOC → CASE → CommissioningComplete, first interview, `node_added`. Bluetooth is tried when mDNS finds nothing, on a Linux build with the `bluetooth` feature and an adapter present — see the gaps below. A node commissioned that way has no address of its own to record, so it is resolved from `_matter._tcp` once it has joined its network. |
-| `commission_on_network` | ✅ | Explicit `ip_addr`, or `filter_type`/`filter` (none / short discriminator / long discriminator / vendor / device type). |
-| `open_commissioning_window` | ✅ | Enhanced window: a fresh passcode, a SPAKE2+ verifier computed here (validated against the Matter test vector), and manual + QR codes in the response. |
+| `commission_with_code` | ⚠️ | QR and manual codes, mDNS discovery, PASE → AddNOC → CASE → CommissioningComplete, first interview, `node_added`. Bluetooth is tried when mDNS finds nothing, on a Linux build with the `bluetooth` feature and an adapter present — see the gaps below. The search takes 15 seconds, and 30 more over Bluetooth; with `discovery_timeout_s` the two take turns until it is over, where the reference does both at once for 3 minutes. A node commissioned that way has no address of its own to record, so it is resolved from `_matter._tcp` once it has joined its network. |
+| `commission_on_network` | ✅ | Explicit `ip_addr`, or `filter_type`/`filter` (none / short discriminator / long discriminator / vendor / device type), searched for 15 seconds or `discovery_timeout_s`. The reference searches as well when nothing answers at `ip_addr`; this server does not. |
+| `open_commissioning_window` | ✅ | Enhanced window: a fresh passcode, a SPAKE2+ verifier computed here (validated against the Matter test vector), and manual + QR codes in the response, next to the discriminator, the vendor and product ids and how long the window is open. |
 | `discover` / `discover_commissionable_nodes` | ✅ | Browses `_matterc._udp` directly and reports the full TXT record: discriminator, vendor, product, device type and name, pairing hint and instruction, MRP intervals, TCP support, addresses. Filters are applied to the results. |
 | `read_attribute` | ✅ | Single path, lists, and wildcards. Values decode tag-based with base64 octet strings, matching the reference. Timestamps are passed on as the device counts them, from 2000-01-01, and Home Assistant converts them itself. |
 | `write_attribute` | ✅ | Returns `[{ Path: { EndpointId, ClusterId, AttributeId }, Status, ClusterStatus? }]` — the capitalised shape the reference sends here (unlike ACL/binding writes), verified against a device. Both the plain and the timed (`timed_request_timeout_ms`) forms round-trip. Values encode by the attribute's declared type, inside lists and structs too: signed integers as signed TLV and floats in the width of the type, which strict devices insist on, and octet strings from base64. A write that must be timed is, like a command. The types of vendor attributes are the reference's. |
@@ -90,10 +90,7 @@ Commands that are implemented lack these additions:
 - `status` on an error where the device refused the whole request at once, and not
   the one command or attribute in it: rs-matter turns that status into an error
   code of its own, which several of them share
-- `discriminator`, `vendor_id`, `product_id` and `commissioning_timeout` in the
-  result of `open_commissioning_window`
 - `expiresInMs` on a batch of Thread diagnostics
-- `discovery_timeout_s` on `commission_with_code` and `commission_on_network`
 - a wildcard endpoint in `write_attribute`, and a group as the target of
   `write_attribute` and `device_command`
 
@@ -393,7 +390,7 @@ real button, sleepy sensor or updating device has been tried.** Entries marked
 cargo test --manifest-path server/Cargo.toml
 ```
 
-482 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
+487 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
 wire-naming registry, the SPAKE2+ verifier against the Matter test vector, the
 mDNS browser's message parsing, the update-ledger rules, storage and restart
 recovery, every command handler, 12 matterjs-server import tests that build a

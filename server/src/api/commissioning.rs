@@ -7,6 +7,7 @@ use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::transport::network::mdns::CommissionableFilter;
 use rs_matter::BasicCommData;
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 use crate::matter::actor::CommissionTarget;
 use crate::matter::clusters::FieldKind;
@@ -32,6 +33,8 @@ type SetupPasscode = CryptoSensitive<4>;
 
 /// How long discovery waits for a matching device to answer.
 const DISCOVERY_TIMEOUT_MS: u32 = 15_000;
+/// The longest a device announces itself for (Matter Core § 5.4.2.3.3).
+const MAX_DISCOVERY_TIMEOUT_S: u32 = 172_800;
 /// How many devices a `discover` sweep reports. rs-matter's browse can step
 /// past at most this many already-seen instances.
 const DISCOVERY_LIMIT: usize = 6;
@@ -46,6 +49,7 @@ const DEFAULT_COMMISSIONING_WINDOW_SECS: u64 = 300;
 pub async fn commission_with_code(args: &Args, context: CallContext<'_>) -> ApiResult {
     let code = args.req_str("code")?;
     let network_only = args.bool_or("network_only", false)?;
+    let reach_by = reach_by(args)?;
     let pairing = parse_pairing_code(code).map_err(|error| ApiError {
         reason: Some(CommissionFailure::InvalidPayload),
         ..error
@@ -63,35 +67,77 @@ pub async fn commission_with_code(args: &Args, context: CallContext<'_>) -> ApiR
     }
 
     let credentials = network_credentials(&context);
-    let filter = pairing.filter.clone();
-    let over_network = commission(
-        context,
-        CommissionTarget::Discovered {
-            filter: pairing.filter,
-            timeout_ms: DISCOVERY_TIMEOUT_MS,
-        },
-        pairing.passcode,
-    )
-    .await;
-
-    match over_network {
-        Ok(result) => Ok(result),
-        Err(on_network) if bluetooth => {
-            log::info!("Not found on the network ({on_network}); scanning over Bluetooth");
-            commission(
-                context,
-                CommissionTarget::Bluetooth {
-                    filter,
-                    timeout_secs: BLUETOOTH_SCAN_TIMEOUT_SECS,
-                    credentials: Some(credentials),
+    // A client that gives the search more time has both ways tried in turn.
+    loop {
+        let time_left = time_left_ms(reach_by);
+        let on_network = commission(
+            context,
+            CommissionTarget::Discovered {
+                filter: pairing.filter.clone(),
+                timeout_ms: match time_left {
+                    Some(left) if bluetooth => left.min(DISCOVERY_TIMEOUT_MS),
+                    Some(left) => left,
+                    None => DISCOVERY_TIMEOUT_MS,
                 },
-                pairing.passcode,
-            )
-            .await
-            .map_err(|over_bluetooth| more_telling(on_network, over_bluetooth))
+                reach_by,
+            },
+            pairing.passcode,
+        )
+        .await;
+        let on_network = match on_network {
+            Err(error) if bluetooth => error,
+            result => return result,
+        };
+
+        log::info!("Not found on the network ({on_network}); scanning over Bluetooth");
+        let over_bluetooth = commission(
+            context,
+            CommissionTarget::Bluetooth {
+                filter: pairing.filter.clone(),
+                timeout_secs: bluetooth_scan_secs(time_left_ms(reach_by)),
+                reach_by,
+                credentials: Some(credentials.clone()),
+            },
+            pairing.passcode,
+        )
+        .await;
+        let error = match over_bluetooth {
+            Err(error) => more_telling(on_network, error),
+            result => return result,
+        };
+        let not_discovered = error.reason == Some(CommissionFailure::NotDiscovered);
+        if !not_discovered || time_left_ms(reach_by).unwrap_or(0) == 0 {
+            return Err(error);
         }
-        Err(error) => Err(error),
     }
+}
+
+/// When a device is to be found and a session set up with it, if the client
+/// says so.
+fn reach_by(args: &Args) -> Result<Option<Instant>, ApiError> {
+    let Some(value) = args.get("discovery_timeout_s") else {
+        return Ok(None);
+    };
+    value
+        .as_f64()
+        .filter(|seconds| *seconds > 0.0 && *seconds <= MAX_DISCOVERY_TIMEOUT_S.into())
+        .map(|seconds| Some(Instant::now() + Duration::from_secs_f64(seconds)))
+        .ok_or_else(|| {
+            ApiError::invalid_args(format!(
+                "discovery_timeout_s must be a number of seconds above 0 and at most \
+                 {MAX_DISCOVERY_TIMEOUT_S}"
+            ))
+        })
+}
+
+fn time_left_ms(reach_by: Option<Instant>) -> Option<u32> {
+    let left = reach_by?.saturating_duration_since(Instant::now());
+    Some(left.as_millis() as u32)
+}
+
+fn bluetooth_scan_secs(time_left_ms: Option<u32>) -> u16 {
+    let left = time_left_ms.map_or(u32::MAX, |left| left.div_ceil(1000));
+    left.clamp(1, BLUETOOTH_SCAN_TIMEOUT_SECS.into()) as u16
 }
 
 /// Which of two failures to report. That a device was not found over Bluetooth
@@ -136,13 +182,15 @@ fn network_credentials(context: &CallContext<'_>) -> NetworkCredentials {
 /// Commission a device already on the IP network.
 pub async fn commission_on_network(args: &Args, context: CallContext<'_>) -> ApiResult {
     let passcode = args.req_u32("setup_pin_code")?;
+    let reach_by = reach_by(args)?;
     let target = match args.str("ip_addr")? {
         Some(address) if !address.is_empty() => CommissionTarget::Address {
             address: address.to_string(),
         },
         _ => CommissionTarget::Discovered {
             filter: discovery_filter(args)?,
-            timeout_ms: DISCOVERY_TIMEOUT_MS,
+            timeout_ms: time_left_ms(reach_by).unwrap_or(DISCOVERY_TIMEOUT_MS),
+            reach_by,
         },
     };
     commission(context, target, passcode).await
@@ -289,7 +337,7 @@ pub async fn open_commissioning_window(args: &Args, context: CallContext<'_>) ->
         )
         .await?;
 
-    let parameters = pairing_codes(context, node_id, passcode, discriminator)?;
+    let parameters = pairing_codes(context, node_id, passcode, discriminator, timeout)?;
     Ok(serde_json::to_value(parameters).unwrap_or(Value::Null))
 }
 
@@ -301,6 +349,7 @@ fn pairing_codes(
     node_id: u64,
     passcode: u32,
     discriminator: u16,
+    commissioning_timeout: u64,
 ) -> Result<CommissioningParameters, ApiError> {
     let node = context
         .server
@@ -349,13 +398,17 @@ fn pairing_codes(
         setup_pin_code: passcode,
         setup_manual_code: manual.to_string(),
         setup_qr_code: qr,
+        discriminator,
+        vendor_id,
+        product_id,
+        commissioning_timeout,
     })
 }
 
 /// The mDNS service commissionable Matter devices advertise.
 const COMMISSIONABLE_SERVICE: &str = "_matterc._udp.local";
 /// How long the discovery browse listens.
-const BROWSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3000);
+const BROWSE_TIMEOUT: Duration = Duration::from_millis(3000);
 
 /// Discover commissionable devices on the network.
 ///
@@ -578,6 +631,76 @@ mod tests {
     }
 
     #[test]
+    fn a_discovery_timeout_is_a_number_of_seconds_up_to_two_days() {
+        let given = |value| reach_by(&Args::new(json!({ "discovery_timeout_s": value })));
+        assert_eq!(given(Value::Null).unwrap(), None);
+        for seconds in [json!(0.5), json!(90), json!(172_800)] {
+            let left = given(seconds.clone()).unwrap().unwrap() - Instant::now();
+            let expected = seconds.as_f64().unwrap();
+            assert!((expected - 0.4..=expected).contains(&left.as_secs_f64()));
+        }
+        for refused in [json!(0), json!(-1), json!(172_801), json!("90")] {
+            let error = given(refused).unwrap_err();
+            assert_eq!(error.code.as_i64(), 8);
+            assert!(error.details.contains("discovery_timeout_s"));
+        }
+    }
+
+    #[test]
+    fn a_bluetooth_scan_keeps_to_the_time_left() {
+        assert_eq!(bluetooth_scan_secs(None), 30);
+        assert_eq!(bluetooth_scan_secs(Some(300_000)), 30);
+        assert_eq!(bluetooth_scan_secs(Some(4_200)), 5);
+        // BlueZ is asked for whole seconds.
+        assert_eq!(bluetooth_scan_secs(Some(0)), 1);
+    }
+
+    /// Time the client gives is spent on both ways of finding the device.
+    #[test]
+    fn a_longer_search_goes_back_and_forth_between_network_and_bluetooth() {
+        use crate::matter::actor::MatterOp;
+        let searched = |timeout: Value, rounds: usize| {
+            let (matter, requests) = crate::matter::actor::channel();
+            let mut context = test_context_with_fabric();
+            context.matter = matter;
+            context.runtime.bluetooth_enabled = true;
+            let args = json!({ "code": "34970112332", "discovery_timeout_s": timeout });
+            let args = Args::new(args);
+            let device = async {
+                let mut searches = Vec::new();
+                for _ in 0..rounds {
+                    let request = requests.recv().await.unwrap();
+                    let MatterOp::Commission { target, .. } = request.op() else {
+                        panic!("not a commissioning");
+                    };
+                    searches.push(match target {
+                        CommissionTarget::Discovered { timeout_ms, .. } => ("network", *timeout_ms),
+                        CommissionTarget::Bluetooth { timeout_secs, .. } => {
+                            ("bluetooth", u32::from(*timeout_secs) * 1000)
+                        }
+                        CommissionTarget::Address { .. } => panic!("no address was given"),
+                    });
+                    let last = searches.len() == rounds;
+                    let reason = if last {
+                        CommissionFailure::Timeout
+                    } else {
+                        CommissionFailure::NotDiscovered
+                    };
+                    request.answer(Err(ApiError::commission_failed(reason, "")));
+                }
+                searches
+            };
+            let client = commission_with_code(&args, call(&context));
+            let (answer, searches) = block_on(futures_lite::future::zip(client, device));
+            assert_eq!(answer.unwrap_err().reason, Some(CommissionFailure::Timeout));
+            searches
+        };
+        let round = [("network", 15_000), ("bluetooth", 30_000)];
+        assert_eq!(searched(Value::Null, 2), round);
+        assert_eq!(searched(json!(300), 4), [round, round].concat());
+    }
+
+    #[test]
     fn a_device_found_on_the_network_is_not_reported_as_not_found_over_bluetooth() {
         use CommissionFailure::*;
         let told = |on_network, over_bluetooth| {
@@ -756,8 +879,14 @@ mod tests {
         node.attributes.insert("0/40/4".into(), json!(0x8001));
         context.nodes.upsert(StoredNode::new(node));
 
-        let parameters = pairing_codes(call(&context), 1, 20202021, 3840).unwrap();
+        let parameters = pairing_codes(call(&context), 1, 20202021, 3840, 300).unwrap();
         assert_eq!(parameters.setup_pin_code, 20202021);
+        assert_eq!(parameters.discriminator, 3840);
+        assert_eq!(
+            (parameters.vendor_id, parameters.product_id),
+            (0xFFF1, 0x8001)
+        );
+        assert_eq!(parameters.commissioning_timeout, 300);
         assert!(parameters.setup_qr_code.starts_with("MT:"));
 
         // Both codes must lead a client back to the same passcode.
