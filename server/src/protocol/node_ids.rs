@@ -15,11 +15,12 @@ impl Target {
     /// Refuses an id that names neither a node nor a group.
     pub fn of(node_id: u64) -> Result<Self, ApiError> {
         const LAST_OPERATIONAL: u64 = 0xFFFF_FFEF_FFFF_FFFF;
-        const FIRST_GROUP: u64 = 0xFFFF_FFFF_FFFF_0000;
+        const NULL_GROUP: u64 = 0xFFFF_FFFF_FFFF_0000;
+        const FIRST_GROUP: u64 = NULL_GROUP + 1;
         let class = match node_id {
             0 => "the Unspecified Node ID",
             1..=LAST_OPERATIONAL => return Ok(Self::Node(node_id)),
-            FIRST_GROUP => "the Null Group ID",
+            NULL_GROUP => "the Null Group ID",
             FIRST_GROUP.. => return Ok(Self::Group(node_id as u16)),
             _ => match node_id >> 32 {
                 0xFFFF_FFFB => "a PAKE key identifier",

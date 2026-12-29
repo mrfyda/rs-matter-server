@@ -260,39 +260,39 @@ and a session that was given up while it slept has to be opened again, address
 and all, before it can be subscribed to. That took more than 2 s on one machine
 without a radio.
 
-### WebRTC signalling round-trips
+### A camera plays
 
-Rig: `camera-app`. Matter cameras barely exist.
+Rig: a Matter camera and Home Assistant, or `camera-app`. Matter cameras barely
+exist.
 
-No real camera has been used so far. A virtual one of matter.js, which does the
-signalling and no video, has taken and made offers of 300 bytes to 20 KB, and
-`server/tests/device.rs` has one of rs-matter. What a real one adds is its own
-TCP stack, its session descriptions, and a stream that plays.
+No real camera has been used so far. The virtual ones do the signalling and keep
+streams, but send no video. What a real one adds is its own limits, its own TCP
+stack, its session descriptions, and a stream that plays.
 
-```bash
-tools/ws.py --listen --for 120 send_webrtc_provider_command node_id=1 \
-    endpoint_id=1 command_name=SolicitOffer payload='{"streamUsage":3,"videoStreamID":1}'
-```
-
-`videoStreamID` names a stream the camera has allocated, which is
-`VideoStreamAllocate` on its Camera AV Stream Management cluster.
-
-A pass is `webrtc_callback` carrying the session id, the camera's node and
-endpoint, and an `offer` with the whole session description. Then the same
-command with ICE servers in it:
+The best run is Home Assistant with the camera on a dashboard: it plays, it still
+plays when a second browser opens it, and a snapshot appears. Without it, ask what
+the camera has and take a picture:
 
 ```bash
-tools/ws.py send_webrtc_provider_command node_id=1 endpoint_id=1 \
-    command_name=SolicitOffer \
-    payload='{"streamUsage":3,"videoStreamID":1,"IceServers":[{"UrLs":["stun:stun.example:3478"]}]}'
+tools/ws.py camera_get_capabilities node_id=1 endpoint_id=1
+tools/ws.py camera_snapshot node_id=1 endpoint_id=1
 ```
 
-`IceServers` and `IceCandidates` are structs shared across clusters; a pass is
-the device accepting the list with its members addressed by name.
+Then start a stream. Without an `sdp` the camera makes the offer:
 
-A camera that does not announce TCP (`T` in its operational mDNS record) is
-tried all the same, and the error says so if it refuses. That is worth noting
-down, as Matter allows these commands over TCP only.
+```bash
+tools/ws.py --listen --for 60 camera_start_stream node_id=1 endpoint_id=1 stream_usage=LiveView
+```
+
+A pass is an answer with a `webrtc_session_id` and a video stream, and then a
+`webrtc_callback` with the camera's `offer`. The session ends when `ws.py` does,
+and `camera_get_capabilities` then lists none.
+
+Worth noting down if it fails: the whole answer of `camera_get_capabilities`, and
+the log at `debug`. The server asks for less when a camera refuses, and which
+request it took says what the camera did not state. A camera that does not announce
+TCP (`T` in its operational mDNS record) is tried all the same, and the error says
+so if it refuses.
 
 ### Thread diagnostics collect
 

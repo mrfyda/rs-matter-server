@@ -14,7 +14,7 @@ use serde_json::Value;
 /// Node IDs at or above this value are reserved for imported test nodes.
 pub const TEST_NODE_START: u64 = 0xFFFF_FFFE_0000_0000;
 
-pub const SCHEMA_VERSION: u64 = 13;
+pub const SCHEMA_VERSION: u64 = 15;
 pub const MIN_SUPPORTED_SCHEMA_VERSION: u64 = 11;
 
 /// Attribute values keyed by `"endpoint/cluster/attribute"`.

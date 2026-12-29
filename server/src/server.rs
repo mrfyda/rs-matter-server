@@ -9,6 +9,7 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_channel::Sender;
@@ -36,6 +37,10 @@ use crate::responder;
 use crate::state::{RuntimeInfo, ServerContext};
 use crate::storage::{ConfigStore, NodeStore};
 use crate::ws;
+
+/// How long a stopping server waits for cameras to end its sessions. Docker kills it
+/// ten seconds after it asks it to stop.
+const CAMERAS_END_WITHIN: Duration = Duration::from_secs(5);
 
 /// Everything the server needs to start.
 pub struct ServerConfig {
@@ -217,7 +222,11 @@ pub async fn run(
     let stopped = async {
         let _ = stop.recv().await;
         // While devices can still be reached.
-        crate::camera::start::release(&context, None).await;
+        let release = crate::camera::start::release(&context, None);
+        let too_long = async {
+            async_io::Timer::after(CAMERAS_END_WITHIN).await;
+        };
+        futures_lite::future::or(release, too_long).await;
         Ok(())
     };
     let failed = async {

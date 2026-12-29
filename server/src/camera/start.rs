@@ -11,7 +11,7 @@ use super::device::{Camera, EndReason};
 use super::errors::{private, Incompatible, Mismatch};
 use super::policy::{AudioHints, Track, VideoHints};
 use super::provider::ProviderRequest;
-use super::sdp::{decode_limits, DecodeLimits, NoVideoCodec, Offer};
+use super::sdp::{decode_limits, NoVideoCodec, Offer};
 use super::sessions::{Claim, End, EndOutcome, Opening, Owner, Place, Refusal};
 use super::state::{provider_revision, CameraState, WEBRTC_PROVIDER};
 use super::streams::{names, within_limit, Audio, Streams, Video, VideoWanted};
@@ -137,7 +137,7 @@ async fn choose_video(
     let wanted = VideoWanted {
         usage: request.usage,
         codec,
-        limits: decode_limits(offer, codec).unwrap_or_else(DecodeLimits::default),
+        limits: decode_limits(offer, codec).unwrap_or_default(),
         hints: asked.hints,
         allow_eviction: request.allow_eviction,
     };

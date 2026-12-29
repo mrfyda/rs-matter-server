@@ -32,6 +32,11 @@ This product includes data derived from third-party Apache-2.0 projects:
     Clients index command payloads by these names, so the transform has to
     agree with the reference exactly.
 
+  server/src/camera/
+    Which streams a camera is asked for, reused and freed, and how WebRTC
+    sessions are followed, are a port of packages/ws-controller/src/camera from
+    matterjs-server (as above), so that a camera serves both servers alike.
+
 The WebSocket protocol this server implements is defined by matterjs-server.
-This is an independent implementation of that wire contract; it shares no code
-with it beyond the data and naming rules listed above.
+Beyond what is listed above, this is an independent implementation of that wire
+contract and shares no code with it.

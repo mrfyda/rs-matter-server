@@ -2,7 +2,7 @@
 
 Compares this server with the reference, matterjs-server, over every cluster in the Matter model of matter.js and every vendor cluster that the reference adds.
 
-Each server gets a virtual device of its own. Endpoint 1 of the device has all the clusters. It answers with sample values and records the TLV that it is sent. The suite then compares:
+Each server gets two virtual devices of its own. Endpoint 1 of the first has all the clusters. It answers with sample values and records the TLV that it is sent. The second is a camera that keeps its streams and sessions, answers offers, and can be told to refuse. The suite then compares:
 
 - every attribute in `get_node`, before and after the device reports a change
 - every command: the TLV that the device received, and the answer that the client got
@@ -12,6 +12,8 @@ Each server gets a virtual device of its own. Endpoint 1 of the device has all t
 - the parent of each endpoint in `get_node`
 - the reason for a code that cannot be decoded, a device that is not there and a wrong passcode
 - the description of an open commissioning window
+- `read`, `batched_device_commands`, `write_atomic_attribute`, `parse_onboarding_payload`, and writes to every endpoint and to a group
+- the `camera_*` commands: every answer, every request that the camera gets, and the events
 - the two data models: which clusters, commands, attributes and fields only one side has
 
 Each value is tried twice: once with every field and large values, and once with null for every field that can go without a value, as Home Assistant sends it.
@@ -51,5 +53,5 @@ A new difference is shown with the value that the model calls for, which tells w
 
 - Clusters, attributes and commands that only this server knows. They are counted under "the two data models disagree".
 - Enum values that the model does not define, and values out of range.
-- Group commands, batched commands, wildcard paths and access control.
+- Access control, and `subscribe`, which needs another mode of the server.
 - Bluetooth, Thread and Wi-Fi commissioning, and firmware updates.

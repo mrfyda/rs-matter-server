@@ -265,7 +265,7 @@ mod tests {
             json!(0x1234_5678_9ABC_DEF0u64)
         );
         assert_eq!(result["fabric_index"], json!(1));
-        assert_eq!(result["schema_version"], json!(13));
+        assert_eq!(result["schema_version"], json!(15));
         assert_eq!(result["min_supported_schema_version"], json!(11));
         assert_eq!(result["controller_node_id"], json!(112233));
         assert_eq!(result["wifi_credentials_set"], json!(false));
