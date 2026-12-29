@@ -6,6 +6,8 @@ import { mkdirSync, openSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import WebSocket from "ws";
+import { commissionCamera, observeCamera } from "./cameras.mjs";
+import { observeRequests } from "./requests.mjs";
 import { byName, byTag, clusters, render, toJson, toTlv } from "./samples.mjs";
 import { Status } from "@matter/main/types";
 
@@ -16,13 +18,13 @@ const SWITCH = 59, INITIAL_PRESS = 1;
 const ON_OFF = 6, ON_TIME = 0x4001;
 const WEBRTC_PROVIDER = 1363;
 
-async function startDevice({ port, dir, networkInterface }) {
-    const child = fork(new URL("device.mjs", import.meta.url), [port, `${dir}/device`, networkInterface], { stdio: ["ignore", openSync(`${dir}/device.log`, "w"), openSync(`${dir}/device.log`, "a"), "ipc"] });
+export async function startDevice(name, port, { dir, networkInterface }) {
+    const child = fork(new URL(`${name}.mjs`, import.meta.url), [port, `${dir}/${name}`, networkInterface], { stdio: ["ignore", openSync(`${dir}/${name}.log`, "w"), openSync(`${dir}/${name}.log`, "a"), "ipc"] });
     process.on("exit", () => child.kill("SIGKILL"));
     const waiting = new Map();
     let last = 0;
     const [ready] = await Promise.race([once(child, "message"), once(child, "exit")]);
-    if (!ready?.ready) throw new Error(`the device did not start, see ${dir}/device.log`);
+    if (!ready?.ready) throw new Error(`the device did not start, see ${dir}/${name}.log`);
     child.on("message", ({ id, result }) => waiting.get(id)(result));
     const call = (operation, ...args) => new Promise(resolve => {
         waiting.set(++last, resolve);
@@ -44,20 +46,27 @@ async function connect(url, attempts = 120) {
     }
 }
 
-async function startServer({ command, args, wsPort, dir }) {
+export async function startServer({ command, args, wsPort, dir }) {
     const log = openSync(`${dir}/server.log`, "w");
     const child = spawn(command, args, { stdio: ["ignore", log, log] });
     process.on("exit", () => child.kill("SIGKILL"));
     child.on("error", error => { throw error; });
+    return { connect: () => startClient(wsPort, dir), stop: () => child.kill("SIGKILL") };
+}
+
+const nodeOf = ({ data }) => (Array.isArray(data) ? data[0] : data?.node_id);
+
+/** A client that sees the events of all nodes but `ignored`. */
+async function startClient(wsPort, dir) {
     const socket = await connect(`ws://127.0.0.1:${wsPort}/ws`);
-    const waiting = new Map(), events = [];
+    const waiting = new Map(), events = [], client = { events, ignored: undefined };
     let last = 0;
     socket.on("message", data => {
         const message = parseBigIntAwareJson(data.toString());
         if (message.message_id !== undefined) waiting.get(message.message_id)?.(message);
-        else if (message.event) events.push(message);
+        else if (message.event && (client.ignored === undefined || nodeOf(message) !== client.ignored)) events.push(message);
     });
-    const call = async (command, args = {}) => {
+    client.call = async (command, args = {}) => {
         const message_id = String(++last);
         const answer = await new Promise(resolve => {
             const timer = setTimeout(() => resolve({ error_code: "none", details: `no answer in ${ANSWER_MS} ms` }), ANSWER_MS);
@@ -69,22 +78,22 @@ async function startServer({ command, args, wsPort, dir }) {
     };
     const lost = () => { throw new Error(`the server closed the connection, see ${dir}/server.log`); };
     socket.on("close", lost);
-    const stop = () => {
+    client.close = () => {
         socket.off("close", lost);
         socket.terminate();
-        child.kill("SIGKILL");
     };
-    return { call, events, stop };
+    return client;
 }
 
 export async function observe(side) {
     mkdirSync(side.dir, { recursive: true });
     const started = Date.now();
     const progress = what => console.log(`${((Date.now() - started) / 1000).toFixed(1).padStart(6)} s  ${side.name}: ${what}`);
-    const device = await startDevice(side);
-    let server;
+    const [device, camera] = await Promise.all([startDevice("device", side.port, side), startDevice("camera", side.cameraPort, side)]);
+    let running, server, viewer;
     try {
-        server = await startServer(side);
+        running = await startServer(side);
+        server = await running.connect();
         await server.call("start_listening");
         const seen = new Map();
         const failed = async (what, command, args) => {
@@ -98,7 +107,13 @@ export async function observe(side) {
         const commissioned = await server.call("commission_on_network", { setup_pin_code: 20202021, ...side.find });
         if (commissioned.error !== undefined) throw new Error(`${side.name} cannot commission the device: ${toBigIntAwareJson(commissioned)}`);
         const node_id = commissioned.result.node_id;
+        viewer = await running.connect();
+        await viewer.call("start_listening");
+        const camera_id = await commissionCamera(side, viewer);
+        [server.ignored, viewer.ignored] = [camera_id, node_id];
         progress("commissioned");
+        const cameraUsed = observeCamera(viewer, camera, camera_id, seen).then(() => progress("camera used"));
+        cameraUsed.catch(() => {});
 
         const { events } = server;
         const quiet = async () => {
@@ -162,6 +177,9 @@ export async function observe(side) {
         }
         progress("attributes written");
 
+        await observeRequests(server, device, node_id, seen);
+        progress("requests of schemas 14 and 15 sent");
+
         const refused = async (key, status, command, args) => {
             await device.call("refuse", ...status);
             const { result, error, details, status: answered, cluster_status } = await server.call(command, { node_id, ...args });
@@ -203,12 +221,17 @@ export async function observe(side) {
         }
         progress("events raised");
 
+        await cameraUsed;
+
         const { result: window, details: refusal } = await server.call("open_commissioning_window", { node_id, timeout: 180 });
         const { discriminator, vendor_id, product_id, commissioning_timeout } = window ?? {};
         seen.set("window opened", { value: { vendor_id, product_id, commissioning_timeout, discriminator: discriminator >= 0 && discriminator < 4096 }, details: refusal });
         return seen;
     } finally {
-        server?.stop();
+        server?.close();
+        viewer?.close();
+        running?.stop();
         device.stop();
+        camera.stop();
     }
 }

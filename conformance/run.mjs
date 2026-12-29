@@ -17,8 +17,8 @@ const dir = mkdtempSync(join(process.env.CONFORMANCE_DIR ?? tmpdir(), "conforman
 console.log(`Interface ${networkInterface}, address ${address}, logs in ${dir}`);
 
 const side = (name, offset, command, find, args) => ({
-    name, networkInterface, command, port: port + offset, wsPort: port + 10 + offset, dir: join(dir, name),
-    find: find(port + offset), args: args(port + 10 + offset, join(dir, name, "server")),
+    name, networkInterface, command, port: port + offset, cameraPort: port + 2 + offset, wsPort: port + 10 + offset, dir: join(dir, name),
+    find: find(port + offset), findCamera: find(port + 2 + offset), args: args(port + 10 + offset, join(dir, name, "server")),
 });
 const [ours, reference] = await Promise.all([
     side("ours", 0, process.env.CONFORMANCE_SERVER ?? local("../server/target/release/rs-matter-server"),
