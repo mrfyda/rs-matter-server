@@ -2074,8 +2074,7 @@ dependencies = [
 [[package]]
 name = "rs-matter"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac39004dd7fbdbda59f4d12af7222b84c88bb6f67042c00f982c19d29ef2c970"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -2104,8 +2103,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-bdx"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e189882044053ba92de94a369f4d88ab860cb34fe15e70da4f8aeadb2bb593f9"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "log",
@@ -2119,8 +2117,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-cert"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4733a6f19b9dbed95e26a571b8e9455c0fe20af3d7fbd683f88c327710e7903"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "der",
@@ -2137,8 +2134,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-codegen"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cafa4d7076c670deb717636593bdfafb0b5e36783c0c35f877be6f9b0545a96"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "convert_case",
  "miette",
@@ -2157,8 +2153,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-crypto"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7776cdb11cbefdfcb7ab670994b4a88451b8ba1f6a4f6ff86bb8d45d7d7be18e"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "aes",
  "ccm",
@@ -2187,8 +2182,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "692881ab46f5e2c329ebf4cc3b825aab6dbc5f1b08932ae6c30a0943e1a85736"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "async-channel",
  "bitflags 2.13.2",
@@ -2223,8 +2217,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm-clusters"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed6dcd660640376cb786a284b7e88c27a7a714762b0a74090d46c849e8e90334"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -2239,8 +2232,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm-core"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39316ae83e88dd85e796faa793015ff3e6b7dd36f8f6b75d2b5a11642c419436"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "cfg-if",
  "defmt",
@@ -2257,8 +2249,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17bd2323205cc3971906d78d12bc64b41fe9c65d55e5d15327ce25f18d84628b"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "log",
@@ -2275,8 +2266,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im-core"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c0a7c38820ee20c14826705d768b9134f95725b42c8fa45508b2acd284c0423"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "log",
@@ -2291,8 +2281,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-macros"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb36e21b574e5c94e478ef05cdeb961341af44414b3ddbd08c183dac59c9de26"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2303,8 +2292,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d615a946d8dc550b5e71c5bc0b17a9ad3cae28726ffb6c4ca3d6c08f536d46c"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "log",
@@ -2324,8 +2312,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node-core"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd966cae4207f207a2864a6419e4ea52954a9523eadf384a66110c0940b8c092"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -2346,8 +2333,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-onboard"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c1cb39f84a741102b5caba4a1588698e3816e70febcfd3dca992407b9a8c06b"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "log",
@@ -2365,8 +2351,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-pairing"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "563f67fd79ab81c36ab25ebd7673e3f56c25b5934054e117507f4c17a21b1dd4"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "log",
@@ -2380,8 +2365,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-respond"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24e4eb07c5d5f6ceb765719327b4fe59c2d7e05bc576822bd384bac596bc571b"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "log",
@@ -2397,8 +2381,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-sc"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc0b396e45dc9d51690cde25343c3a73a6b8e76e62b806e3a41ad241b686ccdc"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "log",
@@ -2455,8 +2438,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-stack"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4591657936f837386eaf2e0aae4cd7404a0a5def92d1f710478cf3c9ee158d90"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "async-io",
  "cfg-if",
@@ -2480,8 +2462,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-tlv"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a03d3fad6d722d524b94af29e0963e0dfdfd8b9daa3469687b7982f6db7eba2e"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "defmt",
  "log",
@@ -2496,8 +2477,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-transport"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4305700910d4a605b1db6bf798ba0cc3972bfe25dbe8ecb519a9b00ef35b9688"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "astro-dnssd",
  "async-channel",
@@ -2530,8 +2510,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-utils"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d81394f8a884234faa5e2002e377cf34348403584d0639d8a08faad0bc965064"
+source = "git+https://github.com/vringar/rs-matter?rev=e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825#e2b37948a2c4b6f8aacb1e1bda8c02c842bc2825"
 dependencies = [
  "bitflags 2.13.2",
  "critical-section",
