@@ -17,6 +17,7 @@
 //! - `hex`       — bytes as hex text
 
 pub mod api;
+pub(crate) mod camera;
 mod clients;
 mod confirm;
 mod hex;
