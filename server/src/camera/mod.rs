@@ -6,7 +6,10 @@
 #![allow(dead_code)] // Until the commands use it.
 
 pub(crate) mod errors;
+pub(crate) mod policy;
 pub(crate) mod provider;
 pub(crate) mod sdp;
+pub(crate) mod search;
+pub(crate) mod snapshots;
 pub(crate) mod state;
 pub(crate) mod types;
