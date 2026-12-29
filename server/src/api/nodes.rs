@@ -183,6 +183,10 @@ pub async fn remove_node(args: &Args, context: CallContext<'_>) -> ApiResult {
     }
 
     context.server.nodes.remove(node_id);
+    context.server.set_auto_subscribes(node_id, false);
+    for ended in context.server.client_subscriptions.end_node(node_id) {
+        context.server.events.publish(ended);
+    }
     if let Err(error) = context.server.config.remove_icd_registration(node_id) {
         log::warn!("Could not drop node {}'s check-in key: {}", node_id, error);
     }

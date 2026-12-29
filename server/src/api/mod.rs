@@ -16,6 +16,7 @@ pub(crate) mod nodes;
 pub(crate) mod ota;
 pub(crate) mod read;
 pub mod server_info;
+pub(crate) mod subscribe;
 pub(crate) mod webrtc;
 
 use serde_json::Value;
@@ -73,6 +74,10 @@ pub const COMMANDS: &[&str] = &[
     "write_atomic_attribute",
     "device_command",
     "batched_device_commands",
+    "subscribe",
+    "unsubscribe",
+    "enable_auto_subscription",
+    "disable_auto_subscription",
     "get_matter_fabrics",
     "remove_matter_fabric",
     "set_acl_entry",
@@ -142,6 +147,12 @@ pub async fn dispatch(command: &str, args: &Args, context: CallContext<'_>) -> A
         "write_atomic_attribute" => atomic::write_atomic_attribute(args, context).await,
         "device_command" => interaction::device_command(args, context).await,
         "batched_device_commands" => interaction::batched_device_commands(args, context).await,
+
+        // -- subscriptions that clients open themselves --------------------
+        "subscribe" => subscribe::subscribe(args, context).await,
+        "unsubscribe" => subscribe::unsubscribe(args, context),
+        "enable_auto_subscription" => subscribe::enable_auto_subscription(args, context).await,
+        "disable_auto_subscription" => subscribe::disable_auto_subscription(args, context),
 
         // -- fabrics, ACLs and bindings ------------------------------------
         "get_matter_fabrics" => fabrics::get_matter_fabrics(args, context).await,

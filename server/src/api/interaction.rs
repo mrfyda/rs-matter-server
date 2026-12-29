@@ -268,6 +268,9 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
 
 /// Look at what a command has changed, unless the device reports it first.
 fn confirm_later(context: CallContext<'_>, node_id: u64, endpoint: u16, sent: Instant) {
+    if !context.server.auto_subscribes(node_id) {
+        return;
+    }
     let after = if context.server.subscriptions.holds(node_id) {
         crate::confirm::REPORT_WITHIN
     } else {

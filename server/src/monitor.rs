@@ -170,6 +170,9 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
         for node_id in context.subscriptions.forget_silent() {
             log::info!("Node {} stopped reporting; will re-subscribe", node_id);
         }
+        for ended in context.client_subscriptions.end_silent() {
+            context.events.publish(ended);
+        }
         // Forget nodes that have been removed, so the map cannot grow without
         // bound over a long run.
         attempts.retain(|node_id, _| context.nodes.contains(*node_id));
@@ -177,7 +180,9 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
         let has_room = running.len() < NODES_AT_ONCE && Instant::now() >= next_start;
         // One being visited stays until that is over: it may have been too early.
         let still_wanted = |node_id: &u64| {
-            context.nodes.contains(*node_id) && !context.subscriptions.is_live(*node_id)
+            context.nodes.contains(*node_id)
+                && context.auto_subscribes(*node_id)
+                && !context.subscriptions.is_live(*node_id)
         };
         awake.retain(still_wanted);
         due.retain(still_wanted);
@@ -191,6 +196,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
             let devices = context.nodes.devices().into_iter();
             devices
                 .filter(|(node_id, _)| has_room && !busy.contains(node_id))
+                .filter(|(node_id, _)| context.auto_subscribes(*node_id))
                 // A node that is reporting for itself needs nothing from here.
                 .filter(|(node_id, _)| !context.subscriptions.is_live(*node_id))
                 .find(|(node_id, available)| match attempts.get(node_id) {
@@ -297,6 +303,14 @@ async fn subscribe_node(context: &Arc<ServerContext>, node_id: u64, ceiling: u16
                 subscription.subscription_id,
                 subscription.max_interval_secs
             );
+            // The device has dropped every other subscription for this one.
+            for ended in context.client_subscriptions.end_node(node_id) {
+                context.events.publish(ended);
+            }
+            if !context.auto_subscribes(node_id) {
+                // Switched off meanwhile. The device ends it at its next report.
+                return;
+            }
             // Told apart before the node may report any more.
             let missed = context.missed_events(node_id, subscription.priming.events);
             context.subscriptions.established(

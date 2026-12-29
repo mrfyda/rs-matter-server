@@ -225,7 +225,7 @@ pub async fn set_default_fabric_label(args: &Args, context: CallContext<'_>) -> 
     // what other ecosystems display matches what was just set. Unreachable
     // nodes are skipped rather than failing the request.
     for node in context.server.nodes.all_filtered(true) {
-        if node.is_test_node() {
+        if node.is_test_node() || context.server.runtime.auto_subscription_disabled {
             continue;
         }
         if let Err(error) = super::fabrics::push_fabric_label(context, node.node_id, &label).await {

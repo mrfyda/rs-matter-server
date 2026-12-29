@@ -85,6 +85,13 @@ impl Report {
         Ok(())
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.attributes.is_empty()
+            && self.events.is_empty()
+            && self.attribute_status.is_empty()
+            && self.event_status.is_empty()
+    }
+
     pub fn to_json(&self) -> Value {
         let mut wire = json!({ "attributes": self.attributes, "events": self.events });
         for (name, statuses) in [

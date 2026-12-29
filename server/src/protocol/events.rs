@@ -22,6 +22,19 @@ pub enum EventClass {
     NetworkTopology,
     /// Requires the connection to have issued a WebRTC command.
     WebRtc,
+    /// Goes to the one connection that opened the subscription, listening or
+    /// not.
+    ClientSubscription,
+}
+
+/// What an event is a part of, by an id that the device gave it: a subscription
+/// or a WebRTC session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stream {
+    pub node_id: u64,
+    /// `None` for a subscription, whose ids are the node's.
+    pub endpoint_id: Option<u16>,
+    pub id: u32,
 }
 
 /// An event plus its delivery class.
@@ -29,6 +42,9 @@ pub enum EventClass {
 pub struct Event {
     pub class: EventClass,
     pub payload: Value,
+    /// The only connection to get it, if it is not for all.
+    pub only: Option<u64>,
+    pub stream: Option<Stream>,
     text: String,
 }
 
@@ -42,6 +58,8 @@ impl Event {
             class,
             text: payload.to_string(),
             payload,
+            only: None,
+            stream: None,
         }
     }
 
@@ -123,6 +141,25 @@ impl Event {
     pub fn webrtc_callback(data: Value) -> Self {
         Self::new(EventClass::WebRtc, "webrtc_callback", data)
     }
+
+    pub fn subscription_report(stream: Stream, connection_id: u64, mut report: Value) -> Self {
+        report["node_id"] = stream.node_id.into();
+        report["subscription_id"] = stream.id.into();
+        Self::of_subscription("subscription_report", stream, connection_id, report)
+    }
+
+    pub fn subscription_ended(stream: Stream, connection_id: u64) -> Self {
+        let data = json!({ "node_id": stream.node_id, "subscription_id": stream.id });
+        Self::of_subscription("subscription_ended", stream, connection_id, data)
+    }
+
+    fn of_subscription(name: &str, stream: Stream, connection_id: u64, data: Value) -> Self {
+        Self {
+            only: Some(connection_id),
+            stream: Some(stream),
+            ..Self::new(EventClass::ClientSubscription, name, data)
+        }
+    }
 }
 
 /// Wire models are infallible to serialize; a failure here would mean a model
@@ -137,6 +174,7 @@ fn to_value<T: Serialize>(value: &T) -> Value {
 /// issuing it is what proves the client understands the event.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EventSubscriptions {
+    pub connection_id: u64,
     pub listening: bool,
     pub thread_diagnostics: bool,
     pub network_topology: bool,
@@ -158,11 +196,14 @@ impl EventSubscriptions {
     }
 
     pub fn accepts(&self, event: &Event) -> bool {
-        if !self.listening {
+        if event.only.is_some_and(|only| only != self.connection_id) {
+            return false;
+        }
+        if !self.listening && event.class != EventClass::ClientSubscription {
             return false;
         }
         match event.class {
-            EventClass::Always => true,
+            EventClass::Always | EventClass::ClientSubscription => true,
             EventClass::ThreadDiagnostics => self.thread_diagnostics,
             EventClass::NetworkTopology => self.network_topology,
             EventClass::WebRtc => self.webrtc,
@@ -190,6 +231,26 @@ mod tests {
     fn nothing_is_delivered_before_start_listening() {
         let subscriptions = EventSubscriptions::default();
         assert!(!subscriptions.accepts(&Event::node_removed(1)));
+    }
+
+    #[test]
+    fn a_report_goes_to_the_connection_that_subscribed_and_no_other() {
+        let stream = Stream {
+            node_id: 1,
+            endpoint_id: None,
+            id: 7,
+        };
+        let report = Event::subscription_report(stream, 5, json!({ "events": [] }));
+        assert_eq!(
+            report.payload["data"],
+            json!({ "events": [], "node_id": 1, "subscription_id": 7 })
+        );
+        let connection = |connection_id| EventSubscriptions {
+            connection_id,
+            ..EventSubscriptions::default()
+        };
+        assert!(connection(5).accepts(&report));
+        assert!(!connection(6).accepts(&report));
     }
 
     #[test]

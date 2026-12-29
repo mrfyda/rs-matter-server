@@ -1,6 +1,8 @@
 //! One client connection: the WebSocket lifecycle and the OTA upload endpoint.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{pending, Future};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +15,7 @@ use futures_util::stream::FuturesUnordered;
 use serde_json::{json, Value};
 
 use crate::api::{self, CallContext};
-use crate::protocol::events::{Event, EventSubscriptions};
+use crate::protocol::events::{Event, EventSubscriptions, Stream};
 use crate::protocol::message::{response_envelope, Request};
 use crate::state::firmware::{parse_ota_header, StoredImage, MAX_UPLOAD_SIZE};
 use crate::state::ServerContext;
@@ -80,7 +82,10 @@ where
     };
 
     let connection_id = next_connection_id();
-    let mut subscriptions = EventSubscriptions::default();
+    let mut subscriptions = EventSubscriptions {
+        connection_id,
+        ..EventSubscriptions::default()
+    };
     // Subscribe before the greeting so no event is missed between the two.
     let events = context.events.subscribe();
 
@@ -104,12 +109,13 @@ where
     // Requests run beside the event stream and each other: one may wait minutes
     // for a device.
     let mut running = FuturesUnordered::new();
+    let mut unannounced = Unannounced::default();
 
     loop {
         let has_room = running.len() < MAX_RUNNING_REQUESTS;
         let finished = async {
             match running.next().await {
-                Some(response) => Next::Response(response),
+                Some((starts_on, response)) => Next::Response(starts_on, response),
                 None => pending().await,
             }
         };
@@ -122,7 +128,7 @@ where
         };
         let outgoing = async { Next::Event(events.recv().await.ok()) };
 
-        let text = match or(finished, or(incoming, outgoing)).await {
+        let texts = match or(finished, or(incoming, outgoing)).await {
             Next::Client(Some(Ok(message))) => {
                 if message.is_close() {
                     break;
@@ -137,19 +143,17 @@ where
                 if text.trim().is_empty() {
                     continue;
                 }
-                let mut request = Box::pin(handle_request(
-                    &text,
-                    &context,
-                    connection_id,
-                    &peer,
-                    &mut subscriptions,
-                ));
+                let mut request =
+                    handle_request(&text, &context, connection_id, &peer, &mut subscriptions);
+                let starts_on = request.starts_on;
+                unannounced.starting(starts_on);
                 // Most requests need no device and finish here, which answers
                 // them in the order they arrived.
-                match poll_once(&mut request).await {
-                    Some(response) => response.to_string(),
+                match poll_once(&mut request.answer).await {
+                    Some(response) => unannounced.answered(starts_on, &response),
                     None => {
-                        running.push(request);
+                        let answer = request.answer;
+                        running.push(async move { (starts_on, answer.await) });
                         continue;
                     }
                 }
@@ -159,12 +163,15 @@ where
                 break;
             }
             Next::Client(None) => break,
-            Next::Response(response) => response.to_string(),
+            Next::Response(starts_on, response) => unannounced.answered(starts_on, &response),
             Next::Event(Some(event)) => {
                 if !subscriptions.accepts(&event) {
                     continue;
                 }
-                event.text().to_string()
+                match unannounced.pass(event) {
+                    Some(event) => vec![event.text().to_string()],
+                    None => continue,
+                }
             }
             // The event bus dropped this connection, which happens when it
             // could not keep up. Its view is stale, so end the connection and
@@ -177,7 +184,11 @@ where
                 break;
             }
         };
-        if websocket.send(Message::text(text)).await.is_err() {
+        let mut lost = false;
+        for text in texts {
+            lost = lost || websocket.send(Message::text(text)).await.is_err();
+        }
+        if lost {
             break;
         }
     }
@@ -190,12 +201,92 @@ where
     drop(websocket);
     drop(events);
     while running.next().await.is_some() {}
+    // Only now: one may have been opened by what was still running.
+    context.client_subscriptions.close_connection(connection_id);
+}
+
+/// Events of something that this client is still being told the id of.
+///
+/// A device may report on a subscription, or signal in a session, before the
+/// response with the id has gone out. The client could make nothing of that.
+#[derive(Default)]
+struct Unannounced {
+    /// How many requests that open something are running, by node.
+    starting: BTreeMap<u64, usize>,
+    /// What this client has been told the id of.
+    known: BTreeSet<Stream>,
+    held: Vec<Arc<Event>>,
+}
+
+impl Unannounced {
+    fn starting(&mut self, node_id: Option<u64>) {
+        if let Some(node_id) = node_id {
+            *self.starting.entry(node_id).or_default() += 1;
+        }
+    }
+
+    /// An event to send now, or `None` if it has to wait.
+    fn pass(&mut self, event: Arc<Event>) -> Option<Arc<Event>> {
+        let waits = event.stream.is_some_and(|stream| {
+            self.starting.contains_key(&stream.node_id) && !self.known.contains(&stream)
+        });
+        if waits {
+            self.held.push(event);
+            return None;
+        }
+        Some(event)
+    }
+
+    /// What to send for a response: itself, and the events that had to wait for it.
+    fn answered(&mut self, started_on: Option<u64>, response: &Value) -> Vec<String> {
+        let mut texts = vec![response.to_string()];
+        let Some(node_id) = started_on else {
+            return texts;
+        };
+        let opened = opened_stream(node_id, &response["result"]);
+        self.known.extend(opened);
+        let left = self.starting.remove(&node_id).unwrap_or(1) - 1;
+        if left > 0 {
+            self.starting.insert(node_id, left);
+        }
+        let failed = response.get("error_code").is_some();
+        self.held.retain(|event| {
+            let of_this_node = event.stream.is_some_and(|stream| stream.node_id == node_id);
+            if !of_this_node || (left > 0 && event.stream != opened) {
+                return true;
+            }
+            // Of something that has failed to open, and that nobody else knows.
+            if !(failed && event.only.is_some()) {
+                texts.push(event.text().to_string());
+            }
+            false
+        });
+        texts
+    }
+}
+
+/// What a response says was opened.
+fn opened_stream(node_id: u64, result: &Value) -> Option<Stream> {
+    let id = result.get("subscription_id")?.as_u64()?;
+    Some(Stream {
+        node_id,
+        endpoint_id: None,
+        id: id as u32,
+    })
+}
+
+/// A request that is being answered.
+struct Handling<'a> {
+    answer: Pin<Box<dyn Future<Output = Value> + 'a>>,
+    /// The node, if the request opens something there whose events are to follow
+    /// the response.
+    starts_on: Option<u64>,
 }
 
 enum Next {
     Client(Option<Result<Message, async_tungstenite::tungstenite::Error>>),
     Event(Option<Arc<Event>>),
-    Response(Value),
+    Response(Option<u64>, Value),
 }
 
 /// Parse and envelope one request. What it opts the connection into takes
@@ -206,7 +297,7 @@ fn handle_request<'a>(
     connection_id: u64,
     peer: &'a str,
     subscriptions: &mut EventSubscriptions,
-) -> impl Future<Output = Value> + 'a {
+) -> Handling<'a> {
     let request = serde_json::from_str::<Value>(text)
         .ok()
         .map(|raw| Request::from_value(&raw));
@@ -216,7 +307,12 @@ fn handle_request<'a>(
         subscriptions.observe_command(command);
     }
 
-    async move {
+    let starts_on = request.as_ref().and_then(|request| {
+        let opens = matches!(request.command.as_deref(), Some("subscribe"));
+        request.args.u64("node_id").ok()?.filter(|_| opens)
+    });
+
+    let answer = async move {
         let Some(request) = request else {
             // There is no message id to correlate a malformed frame with, so the
             // error is reported against the empty id the protocol uses.
@@ -248,6 +344,10 @@ fn handle_request<'a>(
             log::info!("{}: {} failed: {}", peer, command, error);
         }
         response_envelope(&request.message_id, result)
+    };
+    Handling {
+        answer: Box::pin(answer),
+        starts_on,
     }
 }
 
@@ -443,28 +543,59 @@ mod tests {
     fn a_malformed_frame_is_answered_with_an_argument_error() {
         let context = Arc::new(crate::api::tests_support::test_context());
         let mut subscriptions = EventSubscriptions::default();
-        let response = futures_lite::future::block_on(handle_request(
-            "not json",
-            &context,
-            1,
-            "peer",
-            &mut subscriptions,
-        ));
+        let response = futures_lite::future::block_on(
+            handle_request("not json", &context, 1, "peer", &mut subscriptions).answer,
+        );
         assert_eq!(response["error_code"], json!(8));
         assert_eq!(response["message_id"], json!(""));
+    }
+
+    fn report(connection: u64, id: u32) -> Arc<Event> {
+        let stream = Stream {
+            node_id: 1,
+            endpoint_id: None,
+            id,
+        };
+        Arc::new(Event::subscription_report(stream, connection, json!({})))
+    }
+
+    /// The response has the id that the reports go by, so it comes first.
+    #[test]
+    fn a_report_waits_for_the_response_that_names_its_subscription() {
+        let mut unannounced = Unannounced::default();
+        unannounced.starting(Some(1));
+        assert!(unannounced.pass(report(5, 7)).is_none());
+        assert!(unannounced.pass(Arc::new(Event::node_removed(1))).is_some());
+        let response = json!({ "message_id": "1", "result": { "subscription_id": 7 } });
+        let sent = unannounced.answered(Some(1), &response);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].contains("subscription_report"));
+
+        // While another one is being opened, the first goes on.
+        unannounced.starting(Some(1));
+        assert!(unannounced.pass(report(5, 7)).is_some());
+        assert!(unannounced.pass(report(5, 8)).is_none());
+        let failed = json!({ "message_id": "2", "error_code": 4 });
+        assert_eq!(unannounced.answered(Some(1), &failed).len(), 1);
+        assert!(unannounced.held.is_empty());
+        // Any other request changes nothing.
+        assert_eq!(unannounced.answered(None, &response).len(), 1);
     }
 
     #[test]
     fn a_frame_without_a_command_is_an_invalid_command() {
         let context = Arc::new(crate::api::tests_support::test_context());
         let mut subscriptions = EventSubscriptions::default();
-        let response = futures_lite::future::block_on(handle_request(
-            "{\"message_id\":\"7\"}",
-            &context,
-            1,
-            "peer",
-            &mut subscriptions,
-        ));
+        let response = futures_lite::future::block_on(
+            handle_request(
+                "{\"message_id\":\"7\"}",
+                &context,
+                1,
+                "peer",
+                &mut subscriptions,
+            )
+            .answer,
+        );
         assert_eq!(response["message_id"], json!("7"));
         assert_eq!(response["error_code"], json!(9));
     }
@@ -473,13 +604,16 @@ mod tests {
     fn an_unknown_command_reports_its_name() {
         let context = Arc::new(crate::api::tests_support::test_context());
         let mut subscriptions = EventSubscriptions::default();
-        let response = futures_lite::future::block_on(handle_request(
-            "{\"message_id\":\"1\",\"command\":\"fly\"}",
-            &context,
-            1,
-            "peer",
-            &mut subscriptions,
-        ));
+        let response = futures_lite::future::block_on(
+            handle_request(
+                "{\"message_id\":\"1\",\"command\":\"fly\"}",
+                &context,
+                1,
+                "peer",
+                &mut subscriptions,
+            )
+            .answer,
+        );
         assert_eq!(response["error_code"], json!(9));
         assert_eq!(response["details"], json!("Unknown command: fly"));
     }
@@ -489,13 +623,16 @@ mod tests {
         let context = Arc::new(crate::api::tests_support::test_context());
         let mut subscriptions = EventSubscriptions::default();
         assert!(!subscriptions.listening);
-        futures_lite::future::block_on(handle_request(
-            "{\"message_id\":\"1\",\"command\":\"start_listening\"}",
-            &context,
-            1,
-            "peer",
-            &mut subscriptions,
-        ));
+        futures_lite::future::block_on(
+            handle_request(
+                "{\"message_id\":\"1\",\"command\":\"start_listening\"}",
+                &context,
+                1,
+                "peer",
+                &mut subscriptions,
+            )
+            .answer,
+        );
         assert!(subscriptions.listening);
         assert!(!subscriptions.network_topology);
     }
@@ -510,7 +647,7 @@ mod tests {
             1,
             "peer",
             &mut subscriptions,
-        ));
+        ).answer);
         assert!(subscriptions.thread_diagnostics);
     }
 }

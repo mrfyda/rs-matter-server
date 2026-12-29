@@ -100,6 +100,15 @@ struct Args {
     #[arg(long, env = "POLL_INTERVAL_SECS", default_value_t = 30)]
     poll_interval_secs: u64,
 
+    /// Do not subscribe to devices, nor send them anything that no client has
+    /// asked for.
+    ///
+    /// Clients then subscribe themselves, with `subscribe` or
+    /// `enable_auto_subscription`. For special uses only, such as certification
+    /// tests.
+    #[arg(long, env = "DISABLE_AUTO_SUBSCRIPTION", default_value_t = false)]
+    disable_auto_subscription: bool,
+
     /// Also consult the CSA test ledger for devices with test vendor ids.
     #[arg(long, env = "ENABLE_TEST_NET_DCL", default_value_t = false)]
     enable_test_net_dcl: bool,
@@ -388,10 +397,11 @@ fn serve(args: Args, stop: async_channel::Receiver<()>) -> anyhow::Result<()> {
             ble_proxy_enabled: false,
             ota_enabled: !args.disable_ota,
             thread_diagnostics_enabled: !args.disable_thread_diagnostics,
-            time_sync_enabled: args.enable_time_sync,
+            time_sync_enabled: args.enable_time_sync && !args.disable_auto_subscription,
             mdns_interfaces: parse_mdns_interfaces(args.mdns_interfaces),
             pinned_fabric_label: args.default_fabric_label.clone(),
             test_net_dcl: args.enable_test_net_dcl,
+            auto_subscription_disabled: args.disable_auto_subscription,
             ..RuntimeInfo::default()
         },
         console_loglevel: args.log_level.clone(),
