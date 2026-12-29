@@ -2,8 +2,8 @@
 name = "rs-matter-server"
 # The floor of the series, not the version that gets released. Releases are cut
 # from every commit that lands on main and their patch number comes from the tag
-# history; bumping this is how a minor or major release is made. See "Versions
-# and releases" in README.md.
+# history; bumping this is how a minor or major release is made. See "Releases"
+# in docs/DEVELOPMENT.md.
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.91"
