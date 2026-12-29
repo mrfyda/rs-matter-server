@@ -11,11 +11,14 @@ under the same workload, which matters on a small always-on host running Home
 Assistant alongside everything else.
 
 **Status:** running under Home Assistant against real devices. Commissioning,
-control, and the full command surface are implemented. Firmware updates and
-check-ins from sleepy devices have only met virtual devices. Bluetooth
-commissioning is implemented but has only ever been compiled, never run
-against a device. See [PARITY.md](PARITY.md) for the command-by-command
-matrix, the measured hardware results, and every known gap.
+control, and every command up to schema version 13 are implemented.
+matterjs-server is at 15, and Home Assistant shows cameras only from 14.
+Firmware updates and check-ins from sleepy devices have only met virtual
+devices. Bluetooth commissioning found a real device but never connected to
+it, and has not been tried again since rs-matter changed that code. See
+[PARITY.md](PARITY.md) for the command-by-command matrix, the measured
+hardware results, and every known gap, and [the roadmap](docs/ROADMAP.md) for
+what is left.
 
 ## Quick start
 
@@ -76,9 +79,9 @@ LISTEN_ADDRESS=0.0.0.0:5580 STORAGE_PATH=/data \
 
 Both servers idle with zero commissioned nodes, then after 1000 read-only
 commands (`server_info`, `get_nodes`, `diagnostics`, `get_all_credentials`,
-`get_vendor_names`) issued over five listening connections. Measured on an
-Apple Silicon Mac, not on the target hardware — the ratios are the point, not
-the absolute figures.
+`get_vendor_names`) issued over five listening connections. Measured with the
+first version of this server, on an Apple Silicon Mac rather than the target
+hardware — the ratios are the point, not the absolute figures.
 
 | | matterjs-server | rs-matter-server | |
 |---|---|---|---|
@@ -108,7 +111,7 @@ Every option is a flag or an environment variable.
 | `--import-matterjs-namespace` | `IMPORT_MATTERJS_NAMESPACE` | — | Which storage namespace to import, for a multi-fabric source |
 | `--import-matterjs-dry-run` | — | — | Report what would be imported, then exit |
 | `--log-level` | `LOG_LEVEL` | `info` | `error`, `warning`, `info`, `debug` |
-| `--poll-interval-secs` | `POLL_INTERVAL_SECS` | `30` | How often a reachable node is re-read |
+| `--poll-interval-secs` | `POLL_INTERVAL_SECS` | `30` | How often a node that does not accept a subscription is re-read. The others report changes themselves |
 | `--default-fabric-label` | `DEFAULT_FABRIC_LABEL` | — | Pin the fabric label, ignoring clients |
 | `--disable-ota` | `DISABLE_OTA` | off | Turn off update checks and the upload endpoint |
 | `--disable-thread-diagnostics` | `DISABLE_THREAD_DIAGNOSTICS` | off | Turn off Thread discovery |
@@ -147,6 +150,11 @@ so this server presents the identity the devices already trust: the same root
 certificate, the same controller certificate and operational key, and the same
 IPK. Node ids, the fabric label, the node-id counter, and the Wi-Fi and Thread
 credentials come across too, so Home Assistant keeps its devices and entities.
+
+**New devices cannot be added after an import yet.** Commissioning one fails
+with `NoFabricId`, while the imported devices keep working. The fix is waiting
+for a release of rs-matter: see
+[the roadmap](docs/ROADMAP.md#commissioning-into-an-imported-fabric).
 
 What it does *not* copy is the cached attribute values. matter.js stores those
 decoded into its own object model; the devices are the authority, so each node
@@ -211,7 +219,7 @@ it — `:ro` plus world-readable, or match the ownership.
 
 If matterjs-server was itself migrated from the Python Matter Server, its
 certificates run through an intermediate CA. That works, and the intermediate
-key comes across so new devices can still be commissioned.
+key comes across too.
 
 ## What survives a restart
 
@@ -284,8 +292,8 @@ are covered by `--self-test` in CI, and
 ## Development
 
 ```bash
-cargo test --manifest-path server/Cargo.toml               # 254 tests
-cargo test --manifest-path server/Cargo.toml -- --ignored  # + the 2 ignored
+cargo test --manifest-path server/Cargo.toml               # 468 tests
+cargo test --manifest-path server/Cargo.toml -- --ignored  # the 4 ignored; 3 need the network
 tools/linux-check.sh                                       # Linux-only paths
 tools/linux-check.sh --features bluetooth                  # needs >8 GB
 ```
