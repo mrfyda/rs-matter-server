@@ -214,7 +214,7 @@ pub async fn set_acl_entry(args: &Args, context: CallContext<'_>) -> ApiResult {
         encoded.push(acl_entry_to_tlv(entry)?);
     }
 
-    let status = context
+    let answer = context
         .server
         .matter
         .write_attribute(
@@ -233,7 +233,7 @@ pub async fn set_acl_entry(args: &Args, context: CallContext<'_>) -> ApiResult {
             cluster_id: ACCESS_CONTROL_CLUSTER,
             attribute_id: ACL_ATTRIBUTE,
         },
-        status,
+        status: answer.status,
     }])
     .unwrap_or(Value::Null))
 }
@@ -314,7 +314,7 @@ pub async fn set_node_binding(args: &Args, context: CallContext<'_>) -> ApiResul
         encoded.push(binding_to_tlv(binding)?);
     }
 
-    let status = context
+    let answer = context
         .server
         .matter
         .write_attribute(
@@ -333,7 +333,7 @@ pub async fn set_node_binding(args: &Args, context: CallContext<'_>) -> ApiResul
             cluster_id: BINDING_CLUSTER,
             attribute_id: BINDING_ATTRIBUTE,
         },
-        status,
+        status: answer.status,
     }])
     .unwrap_or(Value::Null))
 }

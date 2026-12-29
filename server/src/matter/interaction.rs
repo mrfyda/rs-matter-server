@@ -14,7 +14,7 @@ use rs_matter::crypto::Crypto;
 use rs_matter::error::ErrorCode;
 use rs_matter::im::{
     AttrPath, AttrResp, CmdResp, EventDataTimestamp, EventPath, EventResp, GenericPath,
-    IMStatusCode, ImClient, ReportDataResp, SubscribeOutcome, TxOutcome,
+    IMStatusCode, ImClient, ReportDataResp, Status, SubscribeOutcome, TxOutcome,
 };
 use rs_matter::sc::case::CaseInitiator;
 use rs_matter::sc::ExchangeInitiator;
@@ -24,7 +24,7 @@ use rs_matter::transport::network::{Address, MatterRemoteService};
 use rs_matter::transport::Transport;
 use rs_matter::Matter;
 
-use crate::protocol::error::{ApiError, ErrorCode as ProtocolError};
+use crate::protocol::error::{ApiError, DeviceStatus, ErrorCode as ProtocolError};
 use crate::protocol::model::{AttributesData, MatterNodeEvent};
 use crate::protocol::paths::{format_path, ParsedPath};
 
@@ -149,8 +149,18 @@ fn im_error(context: &str, error: impl Into<rs_matter::error::Error>) -> ApiErro
 }
 
 /// Map an Interaction Model status onto the protocol error surface.
-fn status_error(context: &str, status: IMStatusCode) -> ApiError {
-    ApiError::sdk(format!("{}: {:?}", context, status))
+fn status_error(context: &str, status: &Status) -> ApiError {
+    ApiError {
+        status: Some(device_status(status)),
+        ..ApiError::sdk(format!("{}: {:?}", context, status.status))
+    }
+}
+
+fn device_status(status: &Status) -> DeviceStatus {
+    DeviceStatus {
+        status: status.status as u16,
+        cluster_status: status.cluster_status.map(NonZeroU8::get),
+    }
 }
 
 /// Read one or more attribute paths, wildcards included.
@@ -193,10 +203,10 @@ pub async fn read_attributes<C: Crypto>(
     };
 
     let mut attributes = AttributesData::new();
-    let mut first_status = None;
+    let mut first_failure = None;
     loop {
         let response = chunk.response().map_err(|e| im_error("read response", e))?;
-        collect_attributes(&mut attributes, &response, &mut first_status)?;
+        collect_attributes(&mut attributes, &response, &mut first_failure)?;
         match chunk
             .complete()
             .await
@@ -208,8 +218,8 @@ pub async fn read_attributes<C: Crypto>(
     }
 
     if attributes.is_empty() {
-        if let Some(status) = first_status {
-            return Err(status_error("attribute read failed", status));
+        if let Some(error) = first_failure {
+            return Err(error);
         }
     }
     Ok(attributes)
@@ -402,7 +412,7 @@ pub fn node_events(node_id: u64, report: &ReportDataResp<'_>) -> Vec<MatterNodeE
 pub fn collect_attributes(
     attributes: &mut AttributesData,
     response: &ReportDataResp<'_>,
-    first_status: &mut Option<IMStatusCode>,
+    first_failure: &mut Option<ApiError>,
 ) -> Result<(), ApiError> {
     let Some(reports) = response.attr_reports.as_ref() else {
         return Ok(());
@@ -421,7 +431,8 @@ pub fn collect_attributes(
                             path,
                             error.code()
                         );
-                        first_status.get_or_insert(IMStatusCode::Failure);
+                        first_failure
+                            .get_or_insert_with(|| im_error("attribute read failed", error));
                         continue;
                     }
                 };
@@ -433,7 +444,8 @@ pub fn collect_attributes(
                 apply_attribute_entry(attributes, path, list_index, value);
             }
             AttrResp::Status(status) => {
-                first_status.get_or_insert(status.status.status);
+                first_failure
+                    .get_or_insert_with(|| status_error("attribute read failed", &status.status));
             }
         }
     }
@@ -500,7 +512,7 @@ pub async fn write_attribute<C: Crypto>(
     attribute: u32,
     value: TlvNode,
     timed_timeout_ms: Option<u16>,
-) -> Result<u16, ApiError> {
+) -> Result<DeviceStatus, ApiError> {
     let exchange = open(matter, crypto, fabric_index, node_id).await?;
     let mut sender = exchange
         .write_sender(timed_timeout_ms)
@@ -552,15 +564,16 @@ pub async fn write_attribute<C: Crypto>(
     let response = handle
         .response()
         .map_err(|e| im_error("write response", e))?;
-    let mut status = STATUS_SUCCESS;
     for entry in response.write_responses.iter() {
         let entry = entry.map_err(|e| im_error("write status", e))?;
         if entry.status.status != IMStatusCode::Success {
-            status = entry.status.status as u16;
-            break;
+            return Ok(device_status(&entry.status));
         }
     }
-    Ok(status)
+    Ok(DeviceStatus {
+        status: STATUS_SUCCESS,
+        cluster_status: None,
+    })
 }
 
 /// Invoke a command.
@@ -641,7 +654,7 @@ pub async fn invoke<C: Crypto>(
                         }
                         CmdResp::Status(status) => {
                             if status.status.status != IMStatusCode::Success {
-                                return Err(status_error("command failed", status.status.status));
+                                return Err(status_error("command failed", &status.status));
                             }
                         }
                     }

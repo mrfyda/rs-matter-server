@@ -550,6 +550,51 @@ fn a_timed_write_nobody_answers_is_not_resolving() {
     assert_eq!(asked_of_a_lost_light("write_attribute", args), json!(4));
 }
 
+/// The light has no On/Off cluster on endpoint 0, and says so.
+#[test]
+fn a_refusal_carries_the_status_the_device_answered_with() {
+    const UNSUPPORTED_CLUSTER: u16 = 0xC3;
+    let light = light();
+    let (_, server) = server(light);
+    block_on(async {
+        let mut client = Client::commission(server, light).await;
+        let node_id = client.node_id;
+        let on =
+            json!({ "node_id": node_id, "endpoint_id": 0, "cluster_id": 6, "command_name": "On" });
+        let on_off = json!({ "node_id": node_id, "attribute_path": "0/6/0" });
+        for (command, args) in [("device_command", on), ("read_attribute", on_off)] {
+            client.send("refused", command, args).await;
+            let answer = client.answers(1).await.remove(0);
+            assert_eq!(answer["error_code"], json!(7), "{answer}");
+            assert_eq!(answer["status"], json!(UNSUPPORTED_CLUSTER), "{answer}");
+            assert!(answer.get("cluster_status").is_none(), "{answer}");
+        }
+        let on_time = json!({ "node_id": node_id, "attribute_path": "0/6/16385", "value": 1 });
+        client.send("refused", "write_attribute", on_time).await;
+        let answer = client.answers(1).await.remove(0);
+        assert_eq!(answer["result"][0]["Status"], json!(UNSUPPORTED_CLUSTER));
+
+        client
+            .send("bad", "device_command", json!({ "node_id": node_id }))
+            .await;
+        let answer = client.answers(1).await.remove(0);
+        assert!(answer.get("status").is_none(), "{answer}");
+    });
+}
+
+#[test]
+fn a_commissioned_node_has_its_endpoint_parents() {
+    let light = light();
+    let (_, server) = server(light);
+    block_on(async {
+        let mut client = Client::commission(server, light).await;
+        let args = json!({ "node_id": client.node_id });
+        client.send("node", "get_node", args).await;
+        let answer = client.answers(1).await.remove(0);
+        assert_eq!(answer["result"]["endpoint_parents"], json!({ "1": 0 }));
+    });
+}
+
 /// The light is subscribed to, and what it says of itself reaches the client.
 #[test]
 fn a_change_is_reported_by_the_device_itself() {

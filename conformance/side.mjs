@@ -64,7 +64,8 @@ async function startServer({ command, args, wsPort, dir }) {
             waiting.set(message_id, message => { clearTimeout(timer); resolve(message); });
             socket.send(toBigIntAwareJson({ message_id, command, args }));
         });
-        return answer.error_code === undefined ? { result: answer.result } : { error: answer.error_code, details: answer.details };
+        const { error_code: error, details, status, cluster_status } = answer;
+        return error === undefined ? { result: answer.result } : { error, details, status, cluster_status };
     };
     const lost = () => { throw new Error(`the server closed the connection, see ${dir}/server.log`); };
     socket.on("close", lost);
@@ -100,7 +101,8 @@ export async function observe(side) {
         };
 
         const readAttributes = async variant => {
-            const { attributes } = (await server.call("get_node", { node_id })).result;
+            const { attributes, endpoint_parents } = (await server.call("get_node", { node_id })).result;
+            seen.set(`endpoint parents ${variant}`, { value: endpoint_parents, model: { 1: 0 } });
             for (const cluster of clusters) for (const { id, name, value } of cluster.attributes) {
                 seen.set(`attribute ${cluster.name}.${name} ${variant}`, { value: attributes[`1/${cluster.id}/${id}`], model: toJson(value[variant], byTag, false) });
             }
@@ -154,8 +156,8 @@ export async function observe(side) {
 
         const refused = async (key, status, command, args) => {
             await device.call("refuse", ...status);
-            const { result, error, details } = await server.call(command, { node_id, ...args });
-            seen.set(key, { value: error === undefined ? { result } : { error }, details });
+            const { result, error, details, status: answered, cluster_status } = await server.call(command, { node_id, ...args });
+            seen.set(key, { value: error === undefined ? { result } : { error, status: answered, cluster_status }, details });
         };
         const failures = Object.entries(Status).filter(([, status]) => typeof status === "number" && status !== Status.Success);
         for (const [name, ...status] of [...failures, ["cluster status 2", Status.Failure, 2]]) {

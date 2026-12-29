@@ -35,11 +35,21 @@ impl ErrorCode {
     }
 }
 
+/// The Matter status a device answered with, by its numbers in the
+/// specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceStatus {
+    pub status: u16,
+    pub cluster_status: Option<u8>,
+}
+
 /// An error response: a code plus a human-readable detail string.
 #[derive(Clone, Debug)]
 pub struct ApiError {
     pub code: ErrorCode,
     pub details: String,
+    /// Set only when the device itself refused the request.
+    pub status: Option<DeviceStatus>,
 }
 
 impl ApiError {
@@ -47,6 +57,7 @@ impl ApiError {
         Self {
             code,
             details: details.into(),
+            status: None,
         }
     }
 

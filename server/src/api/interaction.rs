@@ -54,7 +54,7 @@ pub async fn write_attribute(args: &Args, context: CallContext<'_>) -> ApiResult
     let timed_timeout_ms = timed_timeout(args, must_be_timed)?;
 
     let encoded = tlv_json::attribute_value_from_json(cluster, attribute, &value)?;
-    let status = context
+    let answer = context
         .server
         .matter
         .write_attribute(
@@ -68,7 +68,7 @@ pub async fn write_attribute(args: &Args, context: CallContext<'_>) -> ApiResult
         .await
         .inspect_err(|error| look_if_unreachable(context, node_id, error))?;
 
-    if status == 0 {
+    if answer.status == 0 {
         let path = format_path(endpoint, cluster, attribute);
         updates::accessed(
             context.server,
@@ -77,14 +77,18 @@ pub async fn write_attribute(args: &Args, context: CallContext<'_>) -> ApiResult
         );
     }
 
-    Ok(json!([{
+    let mut result = json!({
         "Path": {
             "EndpointId": endpoint,
             "ClusterId": cluster,
             "AttributeId": attribute,
         },
-        "Status": status,
-    }]))
+        "Status": answer.status,
+    });
+    if let Some(cluster_status) = answer.cluster_status {
+        result["ClusterStatus"] = cluster_status.into();
+    }
+    Ok(json!([result]))
 }
 
 /// Invoke a cluster command.
@@ -281,6 +285,43 @@ mod tests {
         let error = block_on(write_attribute(&args, call(&context))).unwrap_err();
         assert_eq!(error.code.as_i64(), 8);
         assert!(error.details.contains("wildcards"));
+    }
+
+    #[test]
+    fn a_refused_write_reports_the_status_of_the_device() {
+        use crate::matter::actor::MatterOutcome;
+        use crate::protocol::error::DeviceStatus;
+        let written = |status, cluster_status| {
+            let (matter, requests) = crate::matter::actor::channel();
+            let mut context = context_with_node();
+            context.matter = matter;
+            let args = json!({ "node_id": 1, "attribute_path": "1/6/16385", "value": 5 });
+            let args = Args::new(args);
+            let answer = MatterOutcome::WriteStatus(DeviceStatus {
+                status,
+                cluster_status,
+            });
+            let device = async { requests.recv().await.unwrap().answer(Ok(answer)) };
+            let client = write_attribute(&args, call(&context));
+            let (result, ()) = block_on(futures_lite::future::zip(client, device));
+            (result.unwrap(), context.nodes.attribute(1, "1/6/16385"))
+        };
+        let path = json!({ "EndpointId": 1, "ClusterId": 6, "AttributeId": 16385 });
+        assert_eq!(
+            written(1, Some(2)),
+            (
+                json!([{ "Path": path, "Status": 1, "ClusterStatus": 2 }]),
+                None
+            )
+        );
+        assert_eq!(
+            written(0x87, None),
+            (json!([{ "Path": path, "Status": 0x87 }]), None)
+        );
+        assert_eq!(
+            written(0, None),
+            (json!([{ "Path": path, "Status": 0 }]), Some(json!(5)))
+        );
     }
 
     #[test]
