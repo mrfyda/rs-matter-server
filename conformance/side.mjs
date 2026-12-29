@@ -64,8 +64,8 @@ async function startServer({ command, args, wsPort, dir }) {
             waiting.set(message_id, message => { clearTimeout(timer); resolve(message); });
             socket.send(toBigIntAwareJson({ message_id, command, args }));
         });
-        const { error_code: error, details, status, cluster_status } = answer;
-        return error === undefined ? { result: answer.result } : { error, details, status, cluster_status };
+        const { error_code: error, details, status, cluster_status, reason } = answer;
+        return error === undefined ? { result: answer.result } : { error, details, status, cluster_status, reason };
     };
     const lost = () => { throw new Error(`the server closed the connection, see ${dir}/server.log`); };
     socket.on("close", lost);
@@ -86,12 +86,19 @@ export async function observe(side) {
     try {
         server = await startServer(side);
         await server.call("start_listening");
+        const seen = new Map();
+        const failed = async (what, command, args) => {
+            const { error, reason, details } = await server.call(command, args);
+            seen.set(`failure of ${what}`, { value: { error, reason }, details });
+        };
+        await failed("a code that cannot be decoded", "commission_with_code", { code: "nonsense" });
+        // Without a limit the reference goes on looking for another device for three minutes.
+        await failed("a wrong passcode", "commission_on_network", { setup_pin_code: 20202022, discovery_timeout_s: 5, ...side.find });
         const commissioned = await server.call("commission_on_network", { setup_pin_code: 20202021, ...side.find });
         if (commissioned.error !== undefined) throw new Error(`${side.name} cannot commission the device: ${toBigIntAwareJson(commissioned)}`);
         const node_id = commissioned.result.node_id;
         progress("commissioned");
 
-        const seen = new Map();
         const { events } = server;
         const quiet = async () => {
             for (let count = -1, idle = 0; idle < QUIET_MS; count = events.length) {

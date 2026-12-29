@@ -7,6 +7,8 @@
 
 use std::fmt;
 
+use serde::Serialize;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
 pub enum ErrorCode {
@@ -43,6 +45,19 @@ pub struct DeviceStatus {
     pub cluster_status: Option<u8>,
 }
 
+/// Why commissioning failed, for a client to act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommissionFailure {
+    NotDiscovered,
+    PasscodeMismatch,
+    /// The pairing code could not be decoded.
+    InvalidPayload,
+    /// A device was found, but did not answer in time.
+    Timeout,
+    Other,
+}
+
 /// An error response: a code plus a human-readable detail string.
 #[derive(Clone, Debug)]
 pub struct ApiError {
@@ -50,6 +65,7 @@ pub struct ApiError {
     pub details: String,
     /// Set only when the device itself refused the request.
     pub status: Option<DeviceStatus>,
+    pub reason: Option<CommissionFailure>,
 }
 
 impl ApiError {
@@ -58,6 +74,7 @@ impl ApiError {
             code,
             details: details.into(),
             status: None,
+            reason: None,
         }
     }
 
@@ -65,8 +82,11 @@ impl ApiError {
         Self::new(ErrorCode::UnknownError, details)
     }
 
-    pub fn commission_failed(details: impl Into<String>) -> Self {
-        Self::new(ErrorCode::NodeCommissionFailed, details)
+    pub fn commission_failed(reason: CommissionFailure, details: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::new(ErrorCode::NodeCommissionFailed, details)
+        }
     }
 
     pub fn interview_failed(details: impl Into<String>) -> Self {

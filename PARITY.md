@@ -83,7 +83,10 @@ Not implemented. The reference documents both in its
 
 Commands that are implemented lack these additions:
 
-- `reason` on a failed commissioning
+- the `reason` `attestation-rejected` on a failed commissioning, as this server
+  accepts any device certificate. `passcode-mismatch` can also mean a device that
+  takes no session now, such as one another controller is adding: rs-matter gives
+  the same error for both, and the reference says `other` for the second
 - `status` on an error where the device refused the whole request at once, and not
   the one command or attribute in it: rs-matter turns that status into an error
   code of its own, which several of them share
@@ -390,7 +393,7 @@ real button, sleepy sensor or updating device has been tried.** Entries marked
 cargo test --manifest-path server/Cargo.toml
 ```
 
-478 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
+482 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
 wire-naming registry, the SPAKE2+ verifier against the Matter test vector, the
 mDNS browser's message parsing, the update-ledger rules, storage and restart
 recovery, every command handler, 12 matterjs-server import tests that build a

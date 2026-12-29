@@ -11,6 +11,7 @@
 //! only. rs-matter has no CoreBluetooth backend, and a plain CLI binary on
 //! macOS could not use one without an app bundle and entitlements.
 
+use rs_matter::error::ErrorCode;
 // `btp::gatt` is a private module, but `btp` re-exports its public children,
 // so the backend lives at `btp::bluez` rather than `btp::gatt::bluez`.
 use rs_matter::transport::network::btp::bluez;
@@ -20,7 +21,9 @@ use rs_matter::transport::network::BtAddr;
 use rs_matter::utils::zbus::fdo::ObjectManagerProxy;
 use rs_matter::utils::zbus::Connection;
 
-use crate::protocol::error::ApiError;
+use crate::protocol::error::{ApiError, CommissionFailure};
+
+use super::commissioning::step_failed;
 
 /// The BlueZ adapter that commissioning runs over.
 pub struct BleAdapter {
@@ -95,13 +98,16 @@ impl BleAdapter {
             |addr, _adv| Some(addr),
         )
         .await
-        .map_err(|error| {
-            ApiError::commission_failed(format!(
-                "No commissionable device was found over Bluetooth within {timeout_secs}s \
-                 ({:?}). A factory-fresh device advertises for about 15 minutes after a \
-                 reset.",
-                error.code()
-            ))
+        .map_err(|error| match error.code() {
+            // What rs-matter calls a scan that ends without a match.
+            ErrorCode::NoNetworkInterface => ApiError::commission_failed(
+                CommissionFailure::NotDiscovered,
+                format!(
+                    "No commissionable device was found over Bluetooth within {timeout_secs}s. \
+                     A factory-fresh device advertises for about 15 minutes after a reset."
+                ),
+            ),
+            _ => step_failed("The Bluetooth scan failed", error),
         })
     }
 
@@ -114,10 +120,7 @@ impl BleAdapter {
         bluez::run_central(&self.connection, self.name.as_deref(), addr, btp)
             .await
             .map_err(|error| {
-                ApiError::commission_failed(format!(
-                    "The Bluetooth connection to {addr} failed: {:?}",
-                    error.code()
-                ))
+                step_failed(&format!("The Bluetooth connection to {addr} failed"), error)
             })
     }
 }

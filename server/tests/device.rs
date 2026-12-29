@@ -550,6 +550,34 @@ fn a_timed_write_nobody_answers_is_not_resolving() {
     assert_eq!(asked_of_a_lost_light("write_attribute", args), json!(4));
 }
 
+/// The wrong code does not keep the right one from working.
+#[test]
+fn a_wrong_passcode_is_reported_as_such() {
+    let light = light();
+    let (_, server) = server(light);
+    block_on(async {
+        let stream = Async::<TcpStream>::connect(([127, 0, 0, 1], server)).await;
+        let (socket, _) = async_tungstenite::client_async("ws://localhost/ws", stream.unwrap())
+            .await
+            .unwrap();
+        let mut client = Client { socket, node_id: 0 };
+        let commission =
+            |passcode| json!({ "setup_pin_code": passcode, "ip_addr": format!("[::1]:{light}") });
+        client
+            .send("wrong", "commission_on_network", commission(20202022))
+            .await;
+        let answer = client.answers(1).await.remove(0);
+        assert_eq!(answer["error_code"], json!(1), "{answer}");
+        assert_eq!(answer["reason"], json!("passcode-mismatch"), "{answer}");
+
+        client
+            .send("right", "commission_on_network", commission(20202021))
+            .await;
+        let answer = client.answers(1).await.remove(0);
+        assert!(answer["result"]["node_id"].is_u64(), "{answer}");
+    });
+}
+
 /// The light has no On/Off cluster on endpoint 0, and says so.
 #[test]
 fn a_refusal_carries_the_status_the_device_answered_with() {

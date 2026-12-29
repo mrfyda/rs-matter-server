@@ -27,7 +27,7 @@ use rs_matter::transport::network::mdns::{CommissionableFilter, MdnsBrowseMatch,
 use rs_matter::transport::network::Address;
 use rs_matter::Matter;
 
-use crate::protocol::error::{ApiError, DeviceStatus, ErrorCode};
+use crate::protocol::error::{ApiError, CommissionFailure, DeviceStatus, ErrorCode};
 use crate::protocol::model::{AttributesData, CommissionableNodeData};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -184,6 +184,7 @@ impl MatterOp {
             | Self::Invoke { .. }
             | Self::Interview { .. }
             | Self::Ping { .. } => ErrorCode::NodeNotResolving,
+            Self::Commission { .. } => ErrorCode::NodeCommissionFailed,
             _ => ErrorCode::SdkStackError,
         }
     }
@@ -294,14 +295,19 @@ impl MatterHandle {
         };
         match futures_lite::future::or(receive, expire).await {
             Some(result) => result,
-            None => Err(ApiError::new(
-                timeout_code,
-                format!(
+            None => {
+                let details = format!(
                     "Matter operation '{}' timed out after {}s",
                     name,
                     timeout.as_secs()
-                ),
-            )),
+                );
+                Err(match timeout_code {
+                    ErrorCode::NodeCommissionFailed => {
+                        ApiError::commission_failed(CommissionFailure::Timeout, details)
+                    }
+                    code => ApiError::new(code, details),
+                })
+            }
         }
     }
 
@@ -868,21 +874,34 @@ async fn find_commissionable(
     matter: &Matter<'_>,
     filter: &CommissionableFilter,
     timeout_ms: u32,
-) -> Option<Address> {
+) -> Result<Address, ApiError> {
     // A browse reports nothing until its window ends, so each one is short.
     const WINDOW_MS: u32 = 1_000;
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+    let mut announced = false;
     loop {
         for instance_id in browse(matter, filter, WINDOW_MS).await {
+            announced = true;
             if let Some(address) = resolve(matter, instance_id).await {
-                return Some(address);
+                return Ok(address);
             }
         }
         if Instant::now() >= deadline {
-            return None;
+            break;
         }
     }
+    Err(if announced {
+        ApiError::commission_failed(
+            CommissionFailure::Timeout,
+            "A device matching the pairing code was found on the network, but not its address",
+        )
+    } else {
+        ApiError::commission_failed(
+            CommissionFailure::NotDiscovered,
+            "No commissionable device matching the pairing code was found on the network",
+        )
+    })
 }
 
 async fn commission<C: Crypto + Clone>(
@@ -910,13 +929,7 @@ async fn commission<C: Crypto + Clone>(
         }
         CommissionTarget::Address { address } => parse_address(&address)?,
         CommissionTarget::Discovered { filter, timeout_ms } => {
-            find_commissionable(context.matter, &filter, timeout_ms)
-                .await
-                .ok_or_else(|| {
-                    ApiError::commission_failed(
-                "No commissionable device matching the pairing code was found on the network",
-            )
-                })?
+            find_commissionable(context.matter, &filter, timeout_ms).await?
         }
     };
 
@@ -933,8 +946,7 @@ async fn commission<C: Crypto + Clone>(
             credentials: None,
         },
     )
-    .await
-    .map_err(|error| ApiError::commission_failed(format!("{}", error)))?;
+    .await?;
 
     let _ = fabric_index;
     Ok(MatterOutcome::Commissioned {
@@ -1003,6 +1015,7 @@ async fn commission_over_ble<C: Crypto + Clone>(
         Finished::Pump(pump) => {
             return Err(pump.err().unwrap_or_else(|| {
                 ApiError::commission_failed(
+                    CommissionFailure::Other,
                     "The Bluetooth connection closed before commissioning finished",
                 )
             }))
@@ -1033,6 +1046,7 @@ async fn commission_over_ble<C: Crypto + Clone>(
     _node_id: u64,
 ) -> Result<MatterOutcome, ApiError> {
     Err(ApiError::commission_failed(
+        CommissionFailure::Other,
         "This build has no Bluetooth support. It needs the `bluetooth` cargo \
          feature, and rs-matter only backs BLE on Linux.",
     ))
@@ -1118,6 +1132,12 @@ mod tests {
         for op in [write, invoke, MatterOp::Ping { node_id: 1 }] {
             assert_eq!(op.timeout_code(), ErrorCode::NodeNotResolving, "{op:?}");
         }
+        let commission = MatterOp::Commission {
+            target: CommissionTarget::Address { address: "".into() },
+            passcode: 1,
+            node_id: 1,
+        };
+        assert_eq!(commission.timeout_code(), ErrorCode::NodeCommissionFailed);
         let label = MatterOp::SetFabricLabel { label: "".into() };
         for op in [MatterOp::FabricInfo, label] {
             assert_eq!(op.timeout_code(), ErrorCode::SdkStackError, "{op:?}");
