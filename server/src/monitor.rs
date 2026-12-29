@@ -298,7 +298,7 @@ async fn subscribe_node(context: &Arc<ServerContext>, node_id: u64, ceiling: u16
                 subscription.max_interval_secs
             );
             // Told apart before the node may report any more.
-            let missed = context.missed_events(node_id, subscription.events);
+            let missed = context.missed_events(node_id, subscription.priming.events);
             context.subscriptions.established(
                 node_id,
                 subscription.subscription_id,
@@ -306,8 +306,8 @@ async fn subscribe_node(context: &Arc<ServerContext>, node_id: u64, ceiling: u16
             );
             // The priming report is a full read, so it is published the same
             // way a poll's answer would have been.
-            if !subscription.attributes.is_empty() {
-                read_in_full(context, node_id, subscription.attributes);
+            if !subscription.priming.attributes.is_empty() {
+                read_in_full(context, node_id, subscription.priming.attributes);
             }
             mark_available(context, node_id, true);
             for event in missed {
@@ -553,9 +553,7 @@ mod tests {
 
     fn ceiling(request: &actor::Request) -> u16 {
         match request.op() {
-            actor::MatterOp::Subscribe {
-                max_interval_secs, ..
-            } => *max_interval_secs,
+            actor::MatterOp::Subscribe { terms, .. } => terms.max_interval_secs,
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -630,11 +628,14 @@ mod tests {
                 let (_, request) = next_subscribed(&requests).await;
                 assert!((60..=70).contains(&ceiling(&request)));
                 request.answer(Ok(actor::MatterOutcome::Subscribed(
-                    crate::matter::interaction::Subscription {
+                    crate::matter::read::Subscription {
                         subscription_id: 1,
                         max_interval_secs: 60,
-                        attributes: bulb(role),
-                        events: Vec::new(),
+                        priming: crate::matter::read::Report {
+                            attributes: bulb(role),
+                            events: Vec::new(),
+                            ..Default::default()
+                        },
                     },
                 )));
                 async_io::Timer::after(Duration::from_millis(100)).await;
@@ -657,11 +658,14 @@ mod tests {
         let driver = async {
             let (_, request) = next_subscribed(&requests).await;
             request.answer(Ok(actor::MatterOutcome::Subscribed(
-                crate::matter::interaction::Subscription {
+                crate::matter::read::Subscription {
                     subscription_id: 1,
                     max_interval_secs: 60,
-                    attributes: bulb(2),
-                    events: Vec::new(),
+                    priming: crate::matter::read::Report {
+                        attributes: bulb(2),
+                        events: Vec::new(),
+                        ..Default::default()
+                    },
                 },
             )));
             let (_, request) = next_subscribed(&requests).await;
@@ -697,11 +701,14 @@ mod tests {
                 timestamp_type: 1,
                 data: json!({ "newPosition": 1 }),
             };
-            crate::matter::interaction::Subscription {
+            crate::matter::read::Subscription {
                 subscription_id: 1,
                 max_interval_secs: 60,
-                attributes: AttributesData::new(),
-                events: numbers.map(event).collect(),
+                priming: crate::matter::read::Report {
+                    attributes: AttributesData::new(),
+                    events: numbers.map(event).collect(),
+                    ..Default::default()
+                },
             }
         };
         let driver = async {

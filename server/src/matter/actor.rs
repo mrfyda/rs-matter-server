@@ -35,7 +35,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use super::clusters::FieldKind;
 use super::commissioning::{commission_at_address, Completion, NetworkCredentials, Peer};
 use super::controller::persist_fabric;
-use super::interaction;
+use super::interaction::{self, BatchedAnswer, BatchedCommand, WriteRequest};
+use super::read::{self, ReadRequest, Report, Subscription, Terms};
 use super::tlv_json::TlvNode;
 use super::turns::{Lane, Turns};
 
@@ -126,15 +127,22 @@ pub enum MatterOp {
     /// Ask a node to report changes as they happen, instead of being polled.
     Subscribe {
         node_id: u64,
-        min_interval_secs: u16,
-        max_interval_secs: u16,
+        request: ReadRequest,
+        terms: Terms,
+    },
+    /// Read what a client asks for, with the statuses and versions that the
+    /// server's own reads leave out.
+    Read {
+        node_id: u64,
+        request: ReadRequest,
     },
     WriteAttribute {
         node_id: u64,
-        endpoint: u16,
-        cluster: u32,
-        attribute: u32,
-        value: TlvNode,
+        request: WriteRequest,
+    },
+    InvokeBatch {
+        node_id: u64,
+        commands: Vec<BatchedCommand>,
         timed_timeout_ms: Option<u16>,
     },
     Invoke {
@@ -165,8 +173,11 @@ impl MatterOp {
     fn timeout(&self) -> Duration {
         match self {
             Self::Commission { target, .. } => target.search_time() + COMMISSIONING_TIMEOUT,
-            // A subscription starts with a report of everything.
-            Self::Interview { .. } | Self::Subscribe { .. } => INTERVIEW_TIMEOUT,
+            // A subscription starts with a report of everything, and a client may
+            // ask for as much.
+            Self::Interview { .. } | Self::Subscribe { .. } | Self::Read { .. } => {
+                INTERVIEW_TIMEOUT
+            }
             Self::DiscoverCommissionable { timeout_ms, .. } => {
                 // Discovery is bounded by its own browse window; allow a little
                 // slack for the responder to hand results over.
@@ -180,7 +191,9 @@ impl MatterOp {
     fn turn(&self) -> Option<(u64, Lane)> {
         match self {
             Self::ReadAttributes { node_id, .. }
+            | Self::Read { node_id, .. }
             | Self::WriteAttribute { node_id, .. }
+            | Self::InvokeBatch { node_id, .. }
             | Self::Invoke { node_id, .. }
             | Self::Ping { node_id } => Some((*node_id, Lane::Client)),
             Self::Subscribe { node_id, .. } | Self::Interview { node_id } => {
@@ -194,8 +207,10 @@ impl MatterOp {
     fn timeout_code(&self) -> ErrorCode {
         match self {
             Self::ReadAttributes { .. }
+            | Self::Read { .. }
             | Self::Subscribe { .. }
             | Self::WriteAttribute { .. }
+            | Self::InvokeBatch { .. }
             | Self::Invoke { .. }
             | Self::Interview { .. }
             | Self::Ping { .. } => ErrorCode::NodeNotResolving,
@@ -210,10 +225,10 @@ impl MatterOp {
             Self::SetFabricLabel { .. } => "set_fabric_label",
             Self::Commission { .. } => "commission",
             Self::DiscoverCommissionable { .. } => "discover",
-            Self::ReadAttributes { .. } => "read",
+            Self::ReadAttributes { .. } | Self::Read { .. } => "read",
             Self::Subscribe { .. } => "subscribe",
             Self::WriteAttribute { .. } => "write",
-            Self::Invoke { .. } => "invoke",
+            Self::Invoke { .. } | Self::InvokeBatch { .. } => "invoke",
             Self::Interview { .. } => "interview",
             Self::Ping { .. } => "ping",
             Self::PakeVerifier { .. } => "pake_verifier",
@@ -233,7 +248,10 @@ pub enum MatterOutcome {
     Bytes(Vec<u8>),
     Attributes(AttributesData),
     Fabric(FabricInfo),
-    WriteStatus(DeviceStatus),
+    /// By endpoint.
+    WriteStatus(Vec<(u16, DeviceStatus)>),
+    Report(Report),
+    Batch(Vec<Option<BatchedAnswer>>),
     Commissioned {
         node_id: u64,
         address: String,
@@ -242,7 +260,7 @@ pub enum MatterOutcome {
         device_fabric_index: u8,
     },
     Discovered(Vec<CommissionableNodeData>),
-    Subscribed(interaction::Subscription),
+    Subscribed(Subscription),
 }
 
 /// One queued op and where its answer goes. Opaque to callers: it exists so
@@ -381,7 +399,7 @@ impl MatterHandle {
         }
     }
 
-    /// Subscribe to every attribute on a node.
+    /// Subscribe to everything on a node.
     ///
     /// The answer carries the priming report, so a caller that would otherwise
     /// have read the node can use this instead of doing both.
@@ -390,12 +408,27 @@ impl MatterHandle {
         node_id: u64,
         min_interval_secs: u16,
         max_interval_secs: u16,
-    ) -> Result<interaction::Subscription, ApiError> {
+    ) -> Result<Subscription, ApiError> {
+        let terms = Terms {
+            min_interval_secs,
+            max_interval_secs,
+            keep_subscriptions: false,
+        };
+        self.subscribe_to(node_id, interaction::everything(), terms)
+            .await
+    }
+
+    pub async fn subscribe_to(
+        &self,
+        node_id: u64,
+        request: ReadRequest,
+        terms: Terms,
+    ) -> Result<Subscription, ApiError> {
         match self
             .call(MatterOp::Subscribe {
                 node_id,
-                min_interval_secs,
-                max_interval_secs,
+                request,
+                terms,
             })
             .await?
         {
@@ -404,28 +437,42 @@ impl MatterHandle {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub async fn read(&self, node_id: u64, request: ReadRequest) -> Result<Report, ApiError> {
+        match self.call(MatterOp::Read { node_id, request }).await? {
+            MatterOutcome::Report(report) => Ok(report),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub async fn write_attribute(
         &self,
         node_id: u64,
-        endpoint: u16,
-        cluster: u32,
-        attribute: u32,
-        value: TlvNode,
-        timed_timeout_ms: Option<u16>,
-    ) -> Result<DeviceStatus, ApiError> {
+        request: WriteRequest,
+    ) -> Result<Vec<(u16, DeviceStatus)>, ApiError> {
         match self
-            .call(MatterOp::WriteAttribute {
+            .call(MatterOp::WriteAttribute { node_id, request })
+            .await?
+        {
+            MatterOutcome::WriteStatus(statuses) => Ok(statuses),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn invoke_batch(
+        &self,
+        node_id: u64,
+        commands: Vec<BatchedCommand>,
+        timed_timeout_ms: Option<u16>,
+    ) -> Result<Vec<Option<BatchedAnswer>>, ApiError> {
+        match self
+            .call(MatterOp::InvokeBatch {
                 node_id,
-                endpoint,
-                cluster,
-                attribute,
-                value,
+                commands,
                 timed_timeout_ms,
             })
             .await?
         {
-            MatterOutcome::WriteStatus(status) => Ok(status),
+            MatterOutcome::Batch(answers) => Ok(answers),
             other => Err(unexpected(other)),
         }
     }
@@ -686,39 +733,43 @@ async fn execute<C: Crypto + Clone>(
 
         MatterOp::Subscribe {
             node_id,
-            min_interval_secs,
-            max_interval_secs,
-        } => interaction::subscribe(
-            matter,
-            context.crypto.clone(),
-            fabric_index,
-            node_id,
-            min_interval_secs,
-            max_interval_secs,
-        )
-        .await
-        .map(MatterOutcome::Subscribed),
+            request,
+            terms,
+        } => {
+            let crypto = context.crypto.clone();
+            read::subscribe(matter, crypto, fabric_index, node_id, &request, terms)
+                .await
+                .map(MatterOutcome::Subscribed)
+        }
 
-        MatterOp::WriteAttribute {
+        MatterOp::Read { node_id, request } => {
+            let crypto = context.crypto.clone();
+            read::read(matter, crypto, fabric_index, node_id, &request)
+                .await
+                .map(MatterOutcome::Report)
+        }
+
+        MatterOp::WriteAttribute { node_id, request } => {
+            let crypto = context.crypto.clone();
+            interaction::write_attribute(matter, crypto, fabric_index, node_id, &request)
+                .await
+                .map(MatterOutcome::WriteStatus)
+        }
+
+        MatterOp::InvokeBatch {
             node_id,
-            endpoint,
-            cluster,
-            attribute,
-            value,
+            commands,
             timed_timeout_ms,
-        } => interaction::write_attribute(
+        } => interaction::invoke_batch(
             matter,
             context.crypto.clone(),
             fabric_index,
             node_id,
-            endpoint,
-            cluster,
-            attribute,
-            value,
+            &commands,
             timed_timeout_ms,
         )
         .await
-        .map(MatterOutcome::WriteStatus),
+        .map(MatterOutcome::Batch),
 
         MatterOp::Invoke {
             node_id,
@@ -1158,11 +1209,14 @@ mod tests {
     fn a_node_that_lets_an_operation_time_out_is_not_resolving() {
         let write = MatterOp::WriteAttribute {
             node_id: 1,
-            endpoint: 1,
-            cluster: 6,
-            attribute: 0,
-            value: TlvNode::Struct(Vec::new()),
-            timed_timeout_ms: None,
+            request: WriteRequest {
+                endpoint: Some(1),
+                cluster: 6,
+                attribute: 0,
+                value: TlvNode::Struct(Vec::new()),
+                data_version: None,
+                timed_timeout_ms: None,
+            },
         };
         let invoke = MatterOp::Invoke {
             node_id: 1,

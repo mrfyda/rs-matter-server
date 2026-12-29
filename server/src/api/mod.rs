@@ -6,6 +6,7 @@
 //! rs-matter. That is what lets the whole command surface be exercised by the
 //! contract tests without a radio.
 
+pub(crate) mod atomic;
 pub(crate) mod commissioning;
 pub(crate) mod fabrics;
 pub(crate) mod icd;
@@ -13,6 +14,7 @@ pub(crate) mod interaction;
 pub(crate) mod network;
 pub(crate) mod nodes;
 pub(crate) mod ota;
+pub(crate) mod read;
 pub mod server_info;
 pub(crate) mod webrtc;
 
@@ -65,9 +67,12 @@ pub const COMMANDS: &[&str] = &[
     "parse_onboarding_payload",
     "discover",
     "discover_commissionable_nodes",
+    "read",
     "read_attribute",
     "write_attribute",
+    "write_atomic_attribute",
     "device_command",
+    "batched_device_commands",
     "get_matter_fabrics",
     "remove_matter_fabric",
     "set_acl_entry",
@@ -131,9 +136,12 @@ pub async fn dispatch(command: &str, args: &Args, context: CallContext<'_>) -> A
         }
 
         // -- interaction model ---------------------------------------------
+        "read" => read::read(args, context).await,
         "read_attribute" => interaction::read_attribute(args, context).await,
         "write_attribute" => interaction::write_attribute(args, context).await,
+        "write_atomic_attribute" => atomic::write_atomic_attribute(args, context).await,
         "device_command" => interaction::device_command(args, context).await,
+        "batched_device_commands" => interaction::batched_device_commands(args, context).await,
 
         // -- fabrics, ACLs and bindings ------------------------------------
         "get_matter_fabrics" => fabrics::get_matter_fabrics(args, context).await,

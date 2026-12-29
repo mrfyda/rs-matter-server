@@ -3,6 +3,7 @@
 //! The API, the responder and the background loops all hold a [`ServerContext`]
 //! and meet nowhere else. What has to survive a restart is in `storage`.
 
+pub(crate) mod atomic_writes;
 pub(crate) mod confirmations;
 pub(crate) mod events;
 pub mod firmware;
@@ -94,6 +95,7 @@ pub struct ServerContext {
     pub subscriptions: subscriptions::Registry,
     /// Commands whose effect is still to be confirmed.
     pub confirmations: Queue,
+    pub atomic_writes: atomic_writes::AtomicWrites,
     /// The Thread networks' diagnostics, as last collected.
     pub thread_diagnostics: ThreadDiagnosticsCache,
     /// When each intermittently connected device last checked in.
@@ -142,6 +144,7 @@ impl ServerContext {
             ota: OtaUploadRegistry::new(),
             subscriptions: subscriptions::Registry::new(),
             confirmations: Queue::new(),
+            atomic_writes: atomic_writes::AtomicWrites::default(),
             thread_diagnostics: ThreadDiagnosticsCache::new(),
             check_ins: Mutex::new(BTreeMap::new()),
             awake: async_channel::bounded(64),

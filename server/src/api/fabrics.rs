@@ -8,6 +8,7 @@
 use serde_json::{json, Value};
 
 use crate::matter::clusters::FieldKind;
+use crate::matter::interaction::WriteRequest;
 use crate::matter::tlv_json::TlvNode;
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::message::Args;
@@ -214,18 +215,8 @@ pub async fn set_acl_entry(args: &Args, context: CallContext<'_>) -> ApiResult {
         encoded.push(acl_entry_to_tlv(entry)?);
     }
 
-    let answer = context
-        .server
-        .matter
-        .write_attribute(
-            node_id,
-            0,
-            ACCESS_CONTROL_CLUSTER,
-            ACL_ATTRIBUTE,
-            TlvNode::Array(encoded),
-            None,
-        )
-        .await?;
+    let path = (0, ACCESS_CONTROL_CLUSTER, ACL_ATTRIBUTE);
+    let status = write_list(context, node_id, path, encoded).await?;
 
     Ok(serde_json::to_value(vec![AttributeWriteResult {
         path: AttributeWritePath {
@@ -233,9 +224,32 @@ pub async fn set_acl_entry(args: &Args, context: CallContext<'_>) -> ApiResult {
             cluster_id: ACCESS_CONTROL_CLUSTER,
             attribute_id: ACL_ATTRIBUTE,
         },
-        status: answer.status,
+        status,
     }])
     .unwrap_or(Value::Null))
+}
+
+/// Replace a list attribute, and return the status the device gave.
+async fn write_list(
+    context: CallContext<'_>,
+    node_id: u64,
+    (endpoint, cluster, attribute): (u16, u32, u32),
+    entries: Vec<TlvNode>,
+) -> Result<u16, ApiError> {
+    let request = WriteRequest {
+        endpoint: Some(endpoint),
+        cluster,
+        attribute,
+        value: TlvNode::Array(entries),
+        data_version: None,
+        timed_timeout_ms: None,
+    };
+    let answers = context
+        .server
+        .matter
+        .write_attribute(node_id, request)
+        .await?;
+    Ok(answers.first().map_or(0, |(_, status)| status.status))
 }
 
 /// `AccessControlEntryStruct`: privilege 1, authMode 2, subjects 3, targets 4.
@@ -314,18 +328,8 @@ pub async fn set_node_binding(args: &Args, context: CallContext<'_>) -> ApiResul
         encoded.push(binding_to_tlv(binding)?);
     }
 
-    let answer = context
-        .server
-        .matter
-        .write_attribute(
-            node_id,
-            endpoint,
-            BINDING_CLUSTER,
-            BINDING_ATTRIBUTE,
-            TlvNode::Array(encoded),
-            None,
-        )
-        .await?;
+    let path = (endpoint, BINDING_CLUSTER, BINDING_ATTRIBUTE);
+    let status = write_list(context, node_id, path, encoded).await?;
 
     Ok(serde_json::to_value(vec![AttributeWriteResult {
         path: AttributeWritePath {
@@ -333,7 +337,7 @@ pub async fn set_node_binding(args: &Args, context: CallContext<'_>) -> ApiResul
             cluster_id: BINDING_CLUSTER,
             attribute_id: BINDING_ATTRIBUTE,
         },
-        status: answer.status,
+        status,
     }])
     .unwrap_or(Value::Null))
 }

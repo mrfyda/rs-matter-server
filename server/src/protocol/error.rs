@@ -45,6 +45,20 @@ pub struct DeviceStatus {
     pub cluster_status: Option<u8>,
 }
 
+impl DeviceStatus {
+    pub fn is_success(self) -> bool {
+        self.status == 0
+    }
+
+    pub fn to_json(self) -> serde_json::Value {
+        let mut wire = serde_json::json!({ "status": self.status });
+        if let Some(cluster_status) = self.cluster_status {
+            wire["cluster_status"] = cluster_status.into();
+        }
+        wire
+    }
+}
+
 /// Why commissioning failed, for a client to act on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]

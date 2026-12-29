@@ -669,6 +669,51 @@ fn a_refusal_carries_the_status_the_device_answered_with() {
     });
 }
 
+/// What a client words itself: a read, a batch, and a write to every endpoint.
+#[test]
+fn requests_that_a_client_words_itself_reach_the_device() {
+    let light = light();
+    let (_, server) = server(light);
+    block_on(async {
+        let mut client = Client::commission(server, light).await;
+        let node_id = client.node_id;
+        let args = json!({ "node_id": node_id, "attribute_paths": ["1/6/0", "1/6/9999"],
+            "event_paths": [{ "path": "0/40/0" }] });
+        client.send("read", "read", args).await;
+        let answer = client.answers(1).await.remove(0);
+        let report = &answer["result"];
+        assert_eq!(report["attributes"], json!({ "1/6/0": false }), "{answer}");
+        assert_eq!(report["attribute_status"]["1/6/9999"]["status"], json!(134));
+        assert!(report["events"].is_array());
+        let version = report["data_versions"]["1/6"].clone();
+        assert!(version.is_u64(), "{answer}");
+
+        // Nothing has changed since, so there is nothing to tell.
+        let args = json!({ "node_id": node_id, "attribute_paths": ["1/6/0"],
+            "data_version_filters": [{ "path": "1/6", "data_version": version }] });
+        client.send("again", "read", args).await;
+        let answer = client.answers(1).await.remove(0);
+        assert_eq!(answer["result"]["attributes"], json!({}), "{answer}");
+
+        let on = json!({ "endpoint_id": 1, "cluster_id": 6, "command_name": "On" });
+        let args = json!({ "node_id": node_id, "commands": [on] });
+        client.send("batch", "batched_device_commands", args).await;
+        let answer = client.answers(1).await.remove(0);
+        assert_eq!(answer["result"], json!([{ "status": 0 }]), "{answer}");
+        assert_eq!(client.is_on().await, json!(true));
+
+        let args = json!({ "node_id": node_id, "attribute_path": "*/40/5", "value": "lamp" });
+        client.send("label", "write_attribute", args).await;
+        let answer = client.answers(1).await.remove(0);
+        let path = json!({ "EndpointId": 0, "ClusterId": 40, "AttributeId": 5 });
+        assert_eq!(
+            answer["result"],
+            json!([{ "Path": path, "Status": 0 }]),
+            "{answer}"
+        );
+    });
+}
+
 #[test]
 fn a_commissioned_node_has_its_endpoint_parents() {
     let light = light();
