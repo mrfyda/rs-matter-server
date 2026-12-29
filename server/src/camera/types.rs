@@ -211,6 +211,28 @@ pub struct SnapshotStream {
     pub overlays: Overlays,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StreamKind {
+    Video,
+    Audio,
+    Snapshot,
+}
+
+impl StreamKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Snapshot => "snapshot",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        let mut all = [Self::Video, Self::Audio, Self::Snapshot].into_iter();
+        all.find(|kind| kind.name() == name)
+    }
+}
+
 /// The least bit rate for a codec at a size, as the camera states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RateDistortionPoint {

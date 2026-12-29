@@ -3,5 +3,10 @@
 //!
 //! The rules are the reference's, as its `docs/websockets_api.md` has them.
 
+#![allow(dead_code)] // Until the commands use it.
+
+pub(crate) mod errors;
+pub(crate) mod provider;
 pub(crate) mod sdp;
+pub(crate) mod state;
 pub(crate) mod types;

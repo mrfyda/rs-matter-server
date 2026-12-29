@@ -1,8 +1,8 @@
 //! Protocol error codes.
 //!
 //! The numeric values are part of the wire contract: they match the Python
-//! Matter Server codes that matterjs-server reuses, plus the two Open Home
-//! Foundation extensions (100, 101). Clients switch on the number, so the
+//! Matter Server codes that matterjs-server reuses, plus the Open Home
+//! Foundation extensions from 100 on. Clients switch on the number, so the
 //! discriminants must never be reordered.
 
 use std::fmt;
@@ -29,6 +29,12 @@ pub enum ErrorCode {
     IcdMultiAdmin = 100,
     /// OHF extension: OTA image upload failed.
     OtaUploadError = 101,
+    // OHF extensions for cameras. The details of each are a JSON document.
+    CameraStreamIncompatible = 102,
+    CameraResourceExhausted = 103,
+    CameraStreamInUse = 104,
+    CameraNotSupported = 105,
+    CameraPrivacyMode = 106,
 }
 
 impl ErrorCode {
