@@ -16,8 +16,11 @@ pub(crate) mod ota;
 pub mod server_info;
 pub(crate) mod webrtc;
 
+use serde_json::Value;
+
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::message::Args;
+use crate::protocol::node_ids::Target;
 use crate::state::ServerContext;
 
 /// Per-request context: the shared state plus who is asking.
@@ -59,6 +62,7 @@ pub const COMMANDS: &[&str] = &[
     "commission_with_code",
     "commission_on_network",
     "open_commissioning_window",
+    "parse_onboarding_payload",
     "discover",
     "discover_commissionable_nodes",
     "read_attribute",
@@ -83,6 +87,11 @@ pub const COMMANDS: &[&str] = &[
 
 /// Route a command to its handler.
 pub async fn dispatch(command: &str, args: &Args, context: CallContext<'_>) -> ApiResult {
+    if !matches!(args.raw(), Value::Null | Value::Object(_)) {
+        return Err(ApiError::invalid_args(format!(
+            "The args of {command} must be an object"
+        )));
+    }
     match command {
         // -- listening and server state ------------------------------------
         "start_listening" => nodes::start_listening(args, context).await,
@@ -116,6 +125,7 @@ pub async fn dispatch(command: &str, args: &Args, context: CallContext<'_>) -> A
         "open_commissioning_window" => {
             commissioning::open_commissioning_window(args, context).await
         }
+        "parse_onboarding_payload" => commissioning::parse_onboarding_payload(args),
         "discover" | "discover_commissionable_nodes" => {
             commissioning::discover(args, context).await
         }
@@ -161,7 +171,7 @@ pub fn vendor_name(vendor_id: u16) -> Option<String> {
 
 /// Resolve a node id argument, rejecting one that names no known node.
 pub fn require_node(args: &Args, context: CallContext<'_>) -> Result<u64, ApiError> {
-    let node_id = args.req_u64("node_id")?;
+    let node_id = Target::node(args.req_u64("node_id")?)?;
     if !context.server.nodes.contains(node_id) {
         return Err(ApiError::node_not_exists(node_id));
     }
@@ -181,6 +191,23 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), COMMANDS.len(), "duplicate command name");
+    }
+
+    #[test]
+    fn args_are_an_object_or_left_out() {
+        let context = tests_support::test_context_with_fabric();
+        let info = |args| {
+            let args = Args::new(args);
+            futures_lite::future::block_on(dispatch(
+                "server_info",
+                &args,
+                tests_support::call(&context),
+            ))
+        };
+        assert!(info(Value::Null).is_ok());
+        assert!(info(serde_json::json!({})).is_ok());
+        let refused = info(serde_json::json!([1])).unwrap_err();
+        assert_eq!(refused.code.as_i64(), 8);
     }
 }
 

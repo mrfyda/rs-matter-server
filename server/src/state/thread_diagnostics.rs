@@ -75,6 +75,27 @@ struct Inner {
     rest_port: u16,
 }
 
+/// How much longer a batch describes its network. `None` for one that says why
+/// there is nothing to describe, which stays true until the next collection.
+fn time_left(batch: &ThreadDiagnosticsBatch) -> Option<Duration> {
+    use ThreadDiagnosticsPartial::*;
+    match batch.partial_reason {
+        None | Some(InProgress | MeshcopNoResponsesYet | RestNoResponsesYet) => {}
+        Some(_) => return None,
+    }
+    let age = jiff::Timestamp::now().as_millisecond() - batch.collected_at;
+    Some(TTL.saturating_sub(Duration::from_millis(age.max(0) as u64)))
+}
+
+/// A batch as it is sent, with how long it stays current from now on.
+pub fn to_wire(batch: &ThreadDiagnosticsBatch) -> Value {
+    let mut wire = serde_json::to_value(batch).unwrap_or(Value::Null);
+    if let Some(left) = time_left(batch) {
+        wire["expiresInMs"] = (left.as_millis() as u64).into();
+    }
+    wire
+}
+
 /// Thread diagnostics, kept per network for as long as they are worth reusing,
 /// plus what is known about how to collect them.
 ///
@@ -128,16 +149,14 @@ impl ThreadDiagnosticsCache {
         (age >= 0 && (age as u128) < TTL.as_millis()).then(|| batch.clone())
     }
 
-    /// Everything held, fresh or not: what the no-argument form answers with
-    /// before a refresh has produced anything newer.
+    /// Everything a client can still act on: what the no-argument form answers
+    /// with before a refresh has produced anything newer.
     pub fn all(&self) -> Vec<ThreadDiagnosticsBatch> {
-        self.inner
-            .batches
-            .lock()
-            .unwrap()
+        let batches = self.inner.batches.lock().unwrap();
+        let current = batches
             .values()
-            .cloned()
-            .collect()
+            .filter(|batch| time_left(batch) != Some(Duration::ZERO));
+        current.cloned().collect()
     }
 
     /// The collection running for a network, or a new one.
@@ -463,9 +482,8 @@ impl Run {
     /// Store a batch and announce it.
     fn publish(&self, batch: ThreadDiagnosticsBatch) {
         self.cache.store(batch.clone());
-        self.events.publish(Event::thread_diagnostics_updated(
-            serde_json::to_value(&batch).unwrap_or(Value::Null),
-        ));
+        self.events
+            .publish(Event::thread_diagnostics_updated(to_wire(&batch)));
     }
 }
 
@@ -520,6 +538,33 @@ mod tests {
             out.push(event.payload["data"].clone());
         }
         out
+    }
+
+    #[test]
+    fn a_batch_is_sent_with_the_time_it_stays_current() {
+        let cache = ThreadDiagnosticsCache::new();
+        let mut batch = ThreadDiagnosticsBatch {
+            ext_pan_id_hex: "1122334455667788".into(),
+            network_name: "MyThreadNet".into(),
+            collected_at: jiff::Timestamp::now().as_millisecond() - 1_000_000,
+            source: ThreadDiagnosticsSource::OtbrRest,
+            nodes: Vec::new(),
+            partial_reason: None,
+        };
+        let left = to_wire(&batch)["expiresInMs"].as_u64().unwrap();
+        assert!((2_590_000..=2_600_000).contains(&left), "{left}");
+
+        // Two hours later it says nothing of the network any more.
+        batch.collected_at -= 7_200_000;
+        assert_eq!(to_wire(&batch)["expiresInMs"], json!(0));
+        cache.store(batch.clone());
+        assert!(cache.all().is_empty());
+
+        // Why there is nothing is still worth knowing.
+        batch.partial_reason = Some(ThreadDiagnosticsPartial::RestUnreachable);
+        assert!(to_wire(&batch).get("expiresInMs").is_none());
+        cache.store(batch);
+        assert_eq!(cache.all().len(), 1);
     }
 
     #[test]

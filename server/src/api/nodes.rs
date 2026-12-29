@@ -10,6 +10,7 @@ use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::events::Event;
 use crate::protocol::message::Args;
 use crate::protocol::model::{MatterNodeData, NodePingResult, TEST_NODE_START};
+use crate::protocol::node_ids::Target;
 use crate::protocol::now_iso;
 use crate::state::ServerContext;
 use crate::storage::StoredNode;
@@ -46,7 +47,7 @@ pub async fn get_nodes(args: &Args, context: CallContext<'_>) -> ApiResult {
 }
 
 pub async fn get_node(args: &Args, context: CallContext<'_>) -> ApiResult {
-    let node_id = args.req_u64("node_id")?;
+    let node_id = Target::node(args.req_u64("node_id")?)?;
     let node = context
         .server
         .nodes
@@ -163,7 +164,7 @@ pub async fn ping_node(args: &Args, context: CallContext<'_>) -> ApiResult {
 /// entry they cannot delete — but it keeps our fabric until it is factory
 /// reset.
 pub async fn remove_node(args: &Args, context: CallContext<'_>) -> ApiResult {
-    let node_id = args.req_u64("node_id")?;
+    let node_id = Target::node(args.req_u64("node_id")?)?;
     let stored = context
         .server
         .nodes
