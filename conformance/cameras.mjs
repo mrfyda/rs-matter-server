@@ -74,7 +74,8 @@ export async function observeCamera(server, camera, node_id, seen) {
 
     await camera.call("refuse", { VideoStreamAllocate: { status: Status.DynamicConstraintError, width: 640 } });
     const small = await step("a camera that serves less", play());
-    await step("it ends", end(small.webrtc_session_id), free("video", small.video.stream_id));
+    await step("it ends", end(small.webrtc_session_id));
+    await step("its stream goes", free("video", small.video.stream_id));
     await step("more than it serves", play({ video: { min_resolution: { width: 1280, height: 720 } } }));
     await camera.call("refuse", { VideoStreamAllocate: { status: Status.ResourceExhausted } });
     await step("a camera that is full", play());
@@ -90,7 +91,8 @@ export async function observeCamera(server, camera, node_id, seen) {
     await camera.call("refuse", { VideoStreamAllocate: { status: Status.ResourceExhausted, streams: 1 } });
     const evicting = await step("an eviction", play());
     await camera.call("refuse", {});
-    await step("it ends too", end(evicting.webrtc_session_id), free("video", evicting.video.stream_id), show);
+    await step("it ends too", end(evicting.webrtc_session_id));
+    await step("its stream goes too", free("video", evicting.video.stream_id), show);
 
     const refused = [
         ["no codec", { video: { codecs: ["AV1"] } }], ["nothing to carry", { video: false, audio: false }], ["a rate the microphone lacks", { audio: { sample_rate: 44100 } }],

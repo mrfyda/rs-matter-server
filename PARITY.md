@@ -377,7 +377,7 @@ real button, sleepy sensor or updating device has been tried.** Entries marked
 | `get_icd_state` | `awake` true after a check-in, and false once the active period was over. **fixed** — `next_expected_checkin` named a time for a device that would not check in |
 | `resync_icd`, `unregister_icd` | A check-in with the new key was read; after unregistering, none came |
 
-| `camera_*` | 152 answers, requests to the camera and events compared with matterjs-server 1.6.2, in `conformance/`: sessions shared and ended by either side, a camera that refuses or is full, evictions that were needed or not, privacy, pictures up to 60 kB |
+| `camera_*` | 157 answers, requests to the camera and events compared with matterjs-server 1.6.2, in `conformance/`: sessions shared and ended by either side, a camera that refuses or is full, evictions that were needed or not, privacy, pictures up to 60 kB |
 
 ## Verifying
 
