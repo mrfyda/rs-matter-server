@@ -3,7 +3,9 @@
 The contract this server implements is the WebSocket API of
 [`matter-js/matterjs-server`](https://github.com/matter-js/matterjs-server)
 at **schema version 13** (minimum supported 11) — the same API Home Assistant's
-Matter integration speaks. Shapes below come from the reference's own
+Matter integration speaks. The reference is at schema 15 as of 1.6.2; what that
+adds is in [Schemas 14 and 15](#schemas-14-and-15). Shapes below come from the
+reference's own
 [`docs/websockets_api.md`](https://github.com/matter-js/matterjs-server/blob/main/docs/websockets_api.md)
 and
 [`packages/ws-client/src/models/model.ts`](https://github.com/matter-js/matterjs-server/blob/main/packages/ws-client/src/models/model.ts)
@@ -16,10 +18,11 @@ mean duplicating matter.js internals.
 
 ## Commands
 
-All 43 commands the reference dispatches are routed; none falls through to
-"unknown command", and none is advertised that the reference does not have.
-The `every_advertised_command_is_routed` contract test enforces that against
-`api::COMMANDS`.
+All 43 commands of schema 13 are routed; none falls through to "unknown
+command", and none is advertised that the reference does not have. The
+`every_advertised_command_is_routed` contract test enforces that against
+`api::COMMANDS`. The 15 commands that schemas 14 and 15 add are not routed. A
+status below is measured against schema 13.
 
 | Command | Status | Notes |
 |---|---|---|
@@ -33,7 +36,7 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `interview_node` | ✅ | Wildcard read of every endpoint; publishes the attribute, endpoint and node events it produced. |
 | `ping_node` | ✅ | Reads one attribute over CASE, with `attempts`; keyed by the node's known addresses. Updates availability. A cached session alone is not taken as proof: see gap 2. |
 | `import_test_node` | ✅ | All three Home Assistant dump shapes; ids allocated from `0xFFFF_FFFE_0000_0000`. |
-| `get_vendor_names` | ✅ | Serves the reference's static vendor table (1245 entries, decimal-keyed). A `filter_vendors` id the table does not cover is looked up in the ledger, which is where vendor ids are assigned — 161 assigned ids are missing from that table. Cached for an hour, negative answers included; an unreachable ledger drops that one id rather than failing the call. An unfiltered request answers from the table alone, as the reference does. |
+| `get_vendor_names` | ✅ | Serves the reference's static vendor table (1245 entries, decimal-keyed). A `filter_vendors` id the table does not cover is looked up in the ledger, which is where vendor ids are assigned — 161 assigned ids are missing from that table. Cached for an hour, negative answers included; an unreachable ledger drops that one id rather than failing the call. An unfiltered request answers from the table alone, where the reference merges the ledger's vendors into it. |
 | `set_wifi_credentials` | ✅ | Named lists, write-only secrets, and the "omit the password only for an unchanged SSID" rule. |
 | `set_thread_dataset` | ✅ | Hex validation; the dataset is decoded for the credential summary. |
 | `remove_wifi_credentials` / `remove_thread_dataset` | ✅ | Clearing `default` zeroes it but keeps it listed. |
@@ -57,12 +60,41 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `resync_icd` | ✅ | Registers again with a new key, if this server was registered, and reconnects; answers `null`. |
 | `check_node_update` | ✅ | Locally uploaded images first, then the CSA Distributed Compliance Ledger (cached for an hour). Test vendor ids use the test ledger only with `--enable-test-net-dcl`. A version with no published image is not reported as an update. |
 | `update_node` | ⚠️ | Invokes `AnnounceOTAProvider` on the node; the device then queries this server's OTA Provider cluster, where it is offered the version asked for and no other, downloads over BDX, and applies on its own schedule — visible as `attribute_updated` on the requestor's `UpdateState`. An image uploaded here is served as is. One only the ledger knows about is fetched from the vendor URL the ledger publishes, checked against the ledger's SHA-256 digest and its own OTA header, and stored before the device is told — so the call takes as long as that download. A mismatch on either check is refused with error 11 and a reason. |
-| `initiate_ota_upload` | ✅ | Single-use, client-bound, expiring ticket; the HTTP endpoint parses the OTA header and stores the image. |
+| `initiate_ota_upload` | ✅ | Single-use, client-bound, expiring ticket; the HTTP endpoint parses the OTA header and stores the image. Since 1.6.0 the reference refuses this without `--enable-test-net-dcl`, because it serves local images only with that flag; here neither needs it. |
 | `get_thread_border_routers` | ✅ | Passive `_meshcop._udp` browse reporting extended address, extended PAN id, network name, host name, addresses and vendor/model. |
 | `get_thread_diagnostics` | ⚠️ | Both forms answer in the reference's shape: `ext_pan_id` starts or joins that network's collection, waits up to 5 s, and returns the batch as it stands (or `null` when no discovered Border Router claims the network); the bare form returns the cache for every known network at once and refreshes behind it. Collection is over a Border Router's OpenThread REST API on port 8081, task by task, streaming `in_progress` batches as `thread_diagnostics_updated` and a complete one at the end; both the task API and the older one-shot `GET /diagnostics` are spoken. `force` bypasses the cache and re-probes, and only a *complete* batch is ever a cache hit. A network with no REST Border Router answers `source: "none"`, `partialReason: "no_credentials"`, as the reference does with neither source — MeshCoP is not spoken here. Not yet run against a physical Border Router: see the gaps below. |
 | `get_network_topology` | ✅ | Real graph derived from the nodes' Thread and Wi-Fi diagnostics: roles, neighbour links with per-direction LQI/RSSI, route-table fallback edges, unknown Thread neighbours, and synthetic Wi-Fi access points. `refresh` re-reads the diagnostics clusters. |
 | `send_webrtc_provider_command` | ⚠️ | The reference's four commands are invoked on the camera's provider cluster, over TCP, with payload fields resolved by name through the same metadata `device_command` uses. `originatingEndpointID` is always this server's own, whatever the client sends. The camera's reply arrives on the `WebRTCTransportRequestor` cluster this node hosts and reaches the client as `webrtc_callback`. Run against a virtual camera only; see gap 7. |
-| `subscribe_attribute` | ❌ | Error 9, matching the reference implementation (its docs call it a stub, but its dispatcher rejects it). |
+| `subscribe_attribute` | ❌ | Error 9, as the reference answers. |
+
+## Schemas 14 and 15
+
+Not implemented. The reference documents both in its
+[schema changelog](https://github.com/matter-js/matterjs-server/blob/main/docs/websocket-api-schema-changelog.md).
+
+| Commands | Schema | |
+|---|---|---|
+| `camera_get_capabilities`, `camera_start_stream`, `camera_provide_answer`, `camera_provide_ice_candidates`, `camera_stop_stream`, `camera_snapshot`, `camera_release_stream` | 14 | The server picks and tracks a camera's streams for the client. They come with the events `camera_session_ended` and `camera_stream_evicted`, and with error codes 102 to 106. Home Assistant creates a camera only for a server at schema 14 or later, so with this one it has none. |
+| `batched_device_commands` | 14 | Several commands to one node in one request. |
+| `parse_onboarding_payload` | 14 | Decodes a pairing code without contacting a device. |
+| `read` | 14 | Attributes and events in one request. |
+| `subscribe`, `unsubscribe`, `enable_auto_subscription`, `disable_auto_subscription` | 14 | Only for the reference's `--disable-auto-subscription` mode. |
+| `write_atomic_attribute` | 15 | For attributes such as the Thermostat's `Presets`. |
+
+Commands that are implemented lack these additions:
+
+- `endpoint_parents` in node data
+- `status` and `cluster_status` on an error the device answered with, `reason` on
+  a failed commissioning, and `ClusterStatus` in the result of `write_attribute`
+- `discriminator`, `vendor_id`, `product_id` and `commissioning_timeout` in the
+  result of `open_commissioning_window`
+- `expiresInMs` on a batch of Thread diagnostics
+- `discovery_timeout_s` on `commission_with_code` and `commission_on_network`
+- a wildcard endpoint in `write_attribute`, and a group as the target of
+  `write_attribute` and `device_command`
+
+Outside the schema, the reference pings its WebSocket clients every 30 seconds,
+so that a proxy does not close an idle connection. This server does not.
 
 ## Events
 
@@ -76,7 +108,7 @@ The `every_advertised_command_is_routed` contract test enforces that against
 | `server_info_updated` | ✅ | After credential and fabric-label changes. |
 | `server_shutdown` | ✅ | Published before the listener closes. |
 | `node_event` | ✅ | Emitted from the event reports a node's subscription produces, with the endpoint, cluster, event id, number, priority and timestamp the device sent. The fields of `data` have names, except those of events that neither rs-matter nor the reference's vendor clusters define, which keep their TLV tags. A delta-encoded timestamp is resolved against the previous event in the same report. Events are asked for as urgent, so a device sends them at once. What happened while a node was not subscribed to is announced with the next subscription, but not after a start of this server. |
-| `thread_diagnostics_updated` | ⚠️ | Published for each network as its batch is produced, gated as the reference gates it. Every batch is currently the empty one described above. |
+| `thread_diagnostics_updated` | ⚠️ | Published for each network as its batch is produced, gated as the reference gates it: `in_progress` as nodes arrive, then complete, or empty for a network with no REST Border Router. Not yet run against a physical one. |
 | `network_topology_updated` | ✅ | Published when a node change moves the graph — a node added or removed, one coming or going, or a poll bringing back different Thread or Wi-Fi diagnostics. A rebuild that produces the same graph is not announced, and `collected_at` is excluded from that comparison so a rebuild alone is not a change. |
 | `webrtc_callback` | ⚠️ | Raised for each of the four commands a camera invokes on the hosted `WebRTCTransportRequestor`: `offer`, `answer`, `ice_candidates` and `end`, carrying the session id, node, endpoint and fabric index, and the `data` object the reference's model defines for that type. The endpoint is the camera's. Run against a virtual camera only. |
 
@@ -116,7 +148,7 @@ not:
 | matter.js | here | |
 |---|---|---|
 | `Fabric.Config` — root certificate, controller NOC, ICAC, operational key, IPK, fabric and node ids | the rs-matter fabric | ✅ Installed as-is; rs-matter re-derives the node, fabric and compressed fabric ids from the certificates and cross-checks them against what the source announced. |
-| the CA's root key, or its intermediate key and certificate | `controller-icac-key.bin` | ✅ Both PKI shapes work: rs-matter signs device NOCs with the root directly when there is no ICAC. |
+| the CA's root key, or its intermediate key and certificate | `controller-icac-key.bin` | ⚠️ Imported, with or without an ICAC, but commissioning a *new* device then fails with `NoFabricId`: rs-matter wants a fabric id in the root certificate, and matter.js leaves it out. The import tests miss this because their certificates have one. See the roadmap. |
 | `nodes/commissionedNodes` and the per-node commissioning state | `nodes.json` | ✅ Node ids, commissioning dates, last known addresses, and the fabric index the device assigned this controller. |
 | the `config` namespace | `config.json` | ✅ Fabric label, node-id counter, and the Wi-Fi and Thread credential lists. |
 | the cached attribute values | — | ⚠️ Not copied, by decision. matter.js stores them decoded into its own object model; each node is re-read instead, on its first poll after startup, and reports unavailable with no attributes until then — a window of one poll interval on the first boot after the import, and nothing after. Not worth teaching this importer matter.js's object model. |
@@ -137,8 +169,9 @@ only real proof.
 
 ## Known gaps
 
-What closing each one takes, and what it takes to prove closed, is in
-[docs/ROADMAP.md](docs/ROADMAP.md).
+What is left to build is in [docs/ROADMAP.md](docs/ROADMAP.md); the hardware
+runs that would prove the rest are in
+[docs/HARDWARE-TESTING.md](docs/HARDWARE-TESTING.md).
 
 1. **Node events have only met virtual devices.** Every node is subscribed to —
    a wildcard subscription over attributes *and* events, established by
@@ -255,7 +288,8 @@ What closing each one takes, and what it takes to prove closed, is in
    Note that a Matter update is not the same thing as a vendor update: a device
    can be current in the ledger while the vendor's own app offers newer
    firmware over its own channel, which Matter cannot see.
-7. **WebRTC signalling has never met a real camera.** It has met two virtual
+7. **WebRTC signalling has never met a real camera**, and Home Assistant does not
+   use it: its camera needs schema 14. It has met two virtual
    ones that do the signalling and no video: one of matter.js, and the one of
    rs-matter in `server/tests/device.rs`. Against the first, offers and answers
    of 300 bytes to 20 KB went both ways as they do with matterjs-server 1.6.2,
@@ -355,11 +389,11 @@ real button, sleepy sensor or updating device has been tried.** Entries marked
 cargo test --manifest-path server/Cargo.toml
 ```
 
-387 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
+468 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
 wire-naming registry, the SPAKE2+ verifier against the Matter test vector, the
 mDNS browser's message parsing, the update-ledger rules, storage and restart
-recovery, every command handler, 7 matterjs-server import tests that build a
-source directory from real certificates and adopt it, 18 end-to-end contract
+recovery, every command handler, 12 matterjs-server import tests that build a
+source directory from real certificates and adopt it, 23 end-to-end contract
 tests over a real WebSocket (including the HTTP endpoints), and two that open a
 Matter exchange against the responder over a real round-trip — one on each
 transport.
