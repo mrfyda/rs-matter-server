@@ -4,7 +4,7 @@ name = "rs-matter-server"
 # from every commit that lands on main and their patch number comes from the tag
 # history; bumping this is how a minor or major release is made. See "Releases"
 # in docs/DEVELOPMENT.md.
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.91"
 license = "Apache-2.0"
