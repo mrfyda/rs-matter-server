@@ -27,7 +27,7 @@ use rs_matter::transport::network::mdns::{CommissionableFilter, MdnsBrowseMatch,
 use rs_matter::transport::network::Address;
 use rs_matter::Matter;
 
-use crate::protocol::error::{ApiError, ErrorCode};
+use crate::protocol::error::{ApiError, DeviceStatus, ErrorCode};
 use crate::protocol::model::{AttributesData, CommissionableNodeData};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -217,7 +217,7 @@ pub enum MatterOutcome {
     Bytes(Vec<u8>),
     Attributes(AttributesData),
     Fabric(FabricInfo),
-    WriteStatus(u16),
+    WriteStatus(DeviceStatus),
     Commissioned {
         node_id: u64,
         address: String,
@@ -392,7 +392,7 @@ impl MatterHandle {
         attribute: u32,
         value: TlvNode,
         timed_timeout_ms: Option<u16>,
-    ) -> Result<u16, ApiError> {
+    ) -> Result<DeviceStatus, ApiError> {
         match self
             .call(MatterOp::WriteAttribute {
                 node_id,

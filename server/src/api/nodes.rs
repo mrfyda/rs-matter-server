@@ -300,6 +300,9 @@ pub async fn import_test_node(args: &Args, context: CallContext<'_>) -> ApiResul
                 .map(|(path, value)| (path.clone(), value.clone()))
                 .collect();
         }
+        node.endpoint_parents = dumped
+            .get("endpoint_parents")
+            .and_then(|parents| serde_json::from_value(parents.clone()).ok());
 
         context.server.nodes.upsert(StoredNode::new(node.clone()));
         context.server.events.publish(Event::node_added(&node));
@@ -540,6 +543,28 @@ mod tests {
         // A second import takes the next id in the range.
         block_on(import_test_node(&args, call(&context))).unwrap();
         assert!(context.nodes.contains(TEST_NODE_START + 1));
+    }
+
+    #[test]
+    fn an_imported_node_has_the_endpoint_parents_of_its_dump() {
+        let imported = |parents: Value| {
+            let context = test_context();
+            let node = json!({
+                "attributes": { "0/29/3": [1], "1/29/3": [] },
+                "endpoint_parents": parents,
+            });
+            let dump = json!({ "data": { "node": node } }).to_string();
+            let args = Args::new(json!({ "dump": dump }));
+            block_on(import_test_node(&args, call(&context))).unwrap();
+            let node = context.nodes.get(TEST_NODE_START).unwrap();
+            serde_json::to_value(node).unwrap()
+        };
+        assert_eq!(
+            imported(json!({ "1": 0 }))["endpoint_parents"],
+            json!({ "1": 0 })
+        );
+        // What a Python client writes for a server that does not send them.
+        assert!(imported(Value::Null).get("endpoint_parents").is_none());
     }
 
     #[test]

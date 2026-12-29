@@ -130,7 +130,13 @@ impl NodeStore {
             snapshot
                 .nodes
                 .into_iter()
-                .map(|node| (node.data.node_id, node))
+                .map(|mut node| {
+                    // The file may be from a version that did not store them.
+                    if !node.data.is_test_node() {
+                        node.data.endpoint_parents = Some(detect_endpoint_parents(&node.data));
+                    }
+                    (node.data.node_id, node)
+                })
                 .collect()
         } else {
             BTreeMap::new()
@@ -364,6 +370,7 @@ impl NodeStore {
         node.data.available = true;
         node.data.is_bridge = detect_bridge(&node.data.attributes);
         node.data.matter_version = detect_matter_version(&node.data.attributes);
+        node.data.endpoint_parents = Some(detect_endpoint_parents(&node.data));
 
         let endpoints_after = node.data.endpoints();
         let endpoints_added: Vec<u16> = endpoints_after
@@ -425,6 +432,7 @@ impl NodeStore {
         }
         node.data.is_bridge = detect_bridge(&node.data.attributes);
         node.data.matter_version = detect_matter_version(&node.data.attributes);
+        node.data.endpoint_parents = Some(detect_endpoint_parents(&node.data));
 
         let endpoints_after = node.data.endpoints();
         Some(InterviewDiff {
@@ -578,20 +586,88 @@ fn detect_bridge(attributes: &AttributesData) -> bool {
             .zip(path.split('/').nth(2))
             .map(|(cluster, attribute)| cluster == "29" && attribute == "0")
             .unwrap_or(false);
-        is_device_type_list
-            && value
-                .as_array()
-                .map(|entries| {
-                    entries.iter().any(|entry| {
-                        entry
-                            .get("deviceType")
-                            .or_else(|| entry.get("0"))
-                            .and_then(Value::as_u64)
-                            == Some(AGGREGATOR_DEVICE_TYPE)
-                    })
-                })
-                .unwrap_or(false)
+        is_device_type_list && device_types(value).any(|id| id == AGGREGATOR_DEVICE_TYPE)
     })
+}
+
+/// The ids in a Descriptor DeviceTypeList.
+fn device_types(list: &Value) -> impl Iterator<Item = u64> + '_ {
+    list.as_array().into_iter().flatten().filter_map(|entry| {
+        entry
+            .get("deviceType")
+            .or_else(|| entry.get("0"))
+            .and_then(Value::as_u64)
+    })
+}
+
+/// The direct parent of each endpoint other than 0, by the rules of matter.js.
+/// An endpoint that no chain of PartsLists connects to endpoint 0 has none.
+fn detect_endpoint_parents(node: &MatterNodeData) -> BTreeMap<u16, u16> {
+    let endpoints = node.endpoints();
+    let lists: BTreeMap<u16, BTreeSet<u16>> = endpoints
+        .iter()
+        .filter_map(|&id| {
+            let list = node.attributes.get(&format!("{id}/29/3"))?.as_array()?;
+            let parts = list
+                .iter()
+                .filter_map(|part| u16::try_from(part.as_u64()?).ok())
+                .filter(|&part| part != id && part != 0)
+                .collect();
+            Some((id, parts))
+        })
+        .collect();
+
+    let mut on_the_node = BTreeSet::from([0]);
+    let mut pending = vec![0];
+    while let Some(id) = pending.pop() {
+        for &part in lists.get(&id).into_iter().flatten() {
+            if on_the_node.insert(part) {
+                pending.push(part);
+            }
+        }
+    }
+
+    let parent_of = |part: u16| -> Option<u16> {
+        let named_by: Vec<(u16, &BTreeSet<u16>)> = lists
+            .iter()
+            .filter(|(id, parts)| on_the_node.contains(id) && parts.contains(&part))
+            .map(|(&id, parts)| (id, parts))
+            .collect();
+        let mut ranked = Vec::with_capacity(named_by.len());
+        for &(id, parts) in &named_by {
+            let above = named_by.iter().filter(|(other, _)| parts.contains(other));
+            let whole_family = lists_whole_family(&node.attributes, id)?;
+            ranked.push((whole_family, above.count(), parts.len(), id));
+        }
+        ranked.into_iter().min().map(|(.., id)| id)
+    };
+    let parents: BTreeMap<u16, u16> = endpoints
+        .iter()
+        .filter_map(|&id| Some((id, parent_of(id)?)))
+        .collect();
+
+    let mut connected = parents.clone();
+    connected.retain(|&id, _| {
+        std::iter::successors(Some(id), |id| parents.get(id).copied())
+            .take(parents.len() + 1)
+            .any(|id| id == 0)
+    });
+    connected
+}
+
+/// Whether an endpoint's PartsList names everything below it, and not only its
+/// children (Matter Core § 9.2.3). `None` if it has not said what it is.
+fn lists_whole_family(attributes: &AttributesData, endpoint: u16) -> Option<bool> {
+    const ROOT_NODE: u64 = 0x0016;
+    const AGGREGATOR: u64 = 0x000E;
+    const BRIDGED_NODE: u64 = 0x0013;
+    if endpoint == 0 {
+        return Some(true);
+    }
+    let types = device_types(attributes.get(&format!("{endpoint}/29/0"))?);
+    types
+        .map(|id| [ROOT_NODE, AGGREGATOR, BRIDGED_NODE].contains(&id))
+        .reduce(|any, whole_family| any || whole_family)
 }
 
 /// The Matter specification version a node implements.
@@ -751,6 +827,134 @@ mod tests {
         );
         let diff = store.apply_interview(1, attributes, "t".into()).unwrap();
         assert!(diff.node.is_bridge);
+    }
+
+    /// Endpoints as `(id, device types, PartsList)`.
+    fn descriptors(endpoints: &[(u16, &[u64], &[u16])]) -> AttributesData {
+        let mut attributes = AttributesData::new();
+        for (id, types, parts) in endpoints {
+            let types: Vec<Value> = types.iter().map(|id| json!({ "0": id, "1": 1 })).collect();
+            attributes.insert(format!("{id}/29/0"), json!(types));
+            attributes.insert(format!("{id}/29/3"), json!(parts));
+        }
+        attributes
+    }
+
+    fn parents(attributes: AttributesData) -> Vec<(u16, u16)> {
+        let store = store_with_node(1);
+        let diff = store.apply_interview(1, attributes, "t".into()).unwrap();
+        diff.node.endpoint_parents.unwrap().into_iter().collect()
+    }
+
+    /// The bridge that the reference's integration test asserts these parents for.
+    #[test]
+    fn the_parent_is_the_closest_endpoint_that_lists_the_part() {
+        let bridge = descriptors(&[
+            (0, &[22], &[1, 10, 11, 12, 13, 2, 3, 4, 5, 6, 7, 8, 9]),
+            (1, &[256], &[]),
+            (2, &[14], &[10, 11, 3, 4, 5, 6, 7, 8, 9]),
+            (3, &[256, 19], &[]),
+            (4, &[19], &[5, 6]),
+            (5, &[770], &[]),
+            (6, &[775], &[]),
+            (7, &[14, 19], &[10, 11, 8, 9]),
+            (8, &[256, 19], &[]),
+            (9, &[770, 19], &[]),
+            (10, &[256], &[]),
+            (11, &[256], &[]),
+            (12, &[14], &[13]),
+            (13, &[256, 19], &[]),
+        ]);
+        let expected = [
+            (1, 0),
+            (2, 0),
+            (3, 2),
+            (4, 2),
+            (5, 4),
+            (6, 4),
+            (7, 2),
+            (8, 7),
+            (9, 7),
+            (10, 7),
+            (11, 7),
+            (12, 0),
+            (13, 12),
+        ];
+        assert_eq!(parents(bridge), expected);
+    }
+
+    /// An oven (0x7B) lists its children, so it is closer to them than an
+    /// aggregator is, although it names another endpoint that has them too.
+    #[test]
+    fn a_list_of_children_comes_before_a_list_of_the_whole_family() {
+        let oven = descriptors(&[
+            (0, &[22], &[1, 2, 3]),
+            (1, &[0x7B], &[2, 3]),
+            (2, &[14], &[3]),
+            (3, &[0x71], &[]),
+        ]);
+        assert_eq!(parents(oven), [(1, 0), (2, 1), (3, 1)]);
+    }
+
+    #[test]
+    fn an_endpoint_with_no_way_to_the_root_has_no_parent() {
+        // 2 and 3 name each other, nobody names 9, and 4 is named only by 9.
+        let broken = descriptors(&[
+            (0, &[22], &[1, 2, 3]),
+            (1, &[256], &[1]),
+            (2, &[0x7B], &[3]),
+            (3, &[0x7B], &[2]),
+            (4, &[256], &[]),
+            (9, &[0x7B], &[4]),
+        ]);
+        assert_eq!(parents(broken), [(1, 0)]);
+
+        // 2 may be a child of 1 or only somewhere below it.
+        let mut untold = descriptors(&[(0, &[22], &[1, 2]), (1, &[], &[2]), (2, &[256], &[])]);
+        assert_eq!(parents(untold.clone()), [(1, 0)]);
+        untold.remove("1/29/0");
+        assert_eq!(parents(untold), [(1, 0)]);
+    }
+
+    #[test]
+    fn a_report_of_another_parts_list_moves_the_parents() {
+        let store = store_with_node(1);
+        let bridge = descriptors(&[
+            (0, &[22], &[1, 2, 3]),
+            (1, &[14], &[2, 3]),
+            (2, &[19], &[]),
+            (3, &[19], &[]),
+        ]);
+        store.apply_interview(1, bridge, "t".into()).unwrap();
+        let without_3 = AttributesData::from([
+            ("0/29/3".into(), json!([1, 2])),
+            ("1/29/3".into(), json!([2])),
+        ]);
+        let diff = store.merge_attributes(1, without_3, Coverage::Partial);
+        let parents = serde_json::to_value(diff.unwrap().node.endpoint_parents).unwrap();
+        assert_eq!(parents, json!({ "1": 0, "2": 1 }));
+    }
+
+    #[test]
+    fn a_node_stored_without_endpoint_parents_gets_them_when_loaded() {
+        use crate::protocol::model::TEST_NODE_START;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.json");
+        let store = NodeStore::load(&path).unwrap();
+        for id in [1, TEST_NODE_START] {
+            let mut node = StoredNode::new(MatterNodeData::new(id, "t".into()));
+            node.data.attributes = descriptors(&[(0, &[22], &[1]), (1, &[256], &[])]);
+            store.upsert(node);
+        }
+        store.save().unwrap();
+
+        let reloaded = NodeStore::load(&path).unwrap();
+        let parents = |id| reloaded.get(id).unwrap().endpoint_parents;
+        assert_eq!(parents(1), Some(BTreeMap::from([(1, 0)])));
+        assert_eq!(parents(TEST_NODE_START), None);
+        // They survive a round trip, for which JSON makes the endpoints strings.
+        reloaded.save().unwrap();
+        assert!(NodeStore::load(&path).is_ok());
     }
 
     #[test]

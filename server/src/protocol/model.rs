@@ -62,6 +62,12 @@ pub struct MatterNodeData {
     /// node's BasicInformation cluster. OHF extension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matter_version: Option<String>,
+    /// The direct parent of each endpoint other than 0. An endpoint whose
+    /// parent is not known has no entry. Absent before a node is first read, and
+    /// on a test node whose dump has none: clients then derive the parents from
+    /// the PartsLists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_parents: Option<BTreeMap<u16, u16>>,
 }
 
 impl MatterNodeData {
@@ -76,6 +82,7 @@ impl MatterNodeData {
             attributes: AttributesData::new(),
             attribute_subscriptions: Vec::new(),
             matter_version: None,
+            endpoint_parents: None,
         }
     }
 

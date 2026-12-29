@@ -47,11 +47,20 @@ pub fn response_envelope(message_id: &Value, result: ApiResult) -> Value {
             ("message_id".to_string(), message_id.clone()),
             ("result".to_string(), result),
         ])),
-        Err(error) => json!({
-            "message_id": message_id,
-            "error_code": error.code.as_i64(),
-            "details": error.details,
-        }),
+        Err(error) => {
+            let mut envelope = json!({
+                "message_id": message_id,
+                "error_code": error.code.as_i64(),
+                "details": error.details,
+            });
+            if let Some(answer) = error.status {
+                envelope["status"] = answer.status.into();
+                if let Some(cluster_status) = answer.cluster_status {
+                    envelope["cluster_status"] = cluster_status.into();
+                }
+            }
+            envelope
+        }
     }
 }
 
@@ -220,6 +229,7 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::error::DeviceStatus;
 
     #[test]
     fn missing_args_object_reads_as_empty() {
@@ -261,5 +271,28 @@ mod tests {
         assert_eq!(envelope["error_code"], json!(5));
         assert_eq!(envelope["details"], json!("Node 4 does not exist"));
         assert!(envelope.get("result").is_none());
+        assert!(envelope.get("status").is_none());
+    }
+
+    #[test]
+    fn error_envelope_carries_the_status_the_device_answered_with() {
+        let envelope = |cluster_status| {
+            let error = ApiError {
+                status: Some(DeviceStatus {
+                    status: 1,
+                    cluster_status,
+                }),
+                ..ApiError::sdk("refused")
+            };
+            response_envelope(&json!("7"), Err(error))
+        };
+        assert_eq!(
+            envelope(Some(2)),
+            json!({ "message_id": "7", "error_code": 7, "details": "refused", "status": 1, "cluster_status": 2 })
+        );
+        assert_eq!(
+            envelope(None),
+            json!({ "message_id": "7", "error_code": 7, "details": "refused", "status": 1 })
+        );
     }
 }

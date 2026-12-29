@@ -30,7 +30,7 @@ status below is measured against schema 13.
 | `diagnostics` | ✅ | `{ info, nodes, events }` — the documented key names, with the last 25 Matter events. |
 | `get_loglevel` / `set_loglevel` | ✅ | Accepts the matter.js aliases `fatal` and `warn`; applies the level to the running process. |
 | `start_listening` | ✅ | Returns all nodes and turns on this connection's event stream. |
-| `get_nodes` / `get_node` | ✅ | `only_available` honoured. |
+| `get_nodes` / `get_node` | ✅ | `only_available` honoured. Node data carries `endpoint_parents`, an addition of schema 14, resolved from the PartsLists by the rules of matter.js. |
 | `get_node_ip_addresses` | ✅ | `prefer_cache` answers from the record; without it the node's operational instance (`<compressed-fabric-id>-<node-id>._matter._tcp`) is resolved over mDNS, ordered as Matter dials them — link-local IPv6 first — and stored. A resolve nothing answers falls back to the record and a reachability check, so a node answering CASE is not reported as address-less. |
 | `remove_node` | ✅ | Sends `RemoveFabric` to the device, then forgets it locally. A node that cannot be reached is still removed locally (and logged), so an unplugged device is not undeletable. |
 | `interview_node` | ✅ | Wildcard read of every endpoint; publishes the attribute, endpoint and node events it produced. |
@@ -48,7 +48,7 @@ status below is measured against schema 13.
 | `open_commissioning_window` | ✅ | Enhanced window: a fresh passcode, a SPAKE2+ verifier computed here (validated against the Matter test vector), and manual + QR codes in the response. |
 | `discover` / `discover_commissionable_nodes` | ✅ | Browses `_matterc._udp` directly and reports the full TXT record: discriminator, vendor, product, device type and name, pairing hint and instruction, MRP intervals, TCP support, addresses. Filters are applied to the results. |
 | `read_attribute` | ✅ | Single path, lists, and wildcards. Values decode tag-based with base64 octet strings, matching the reference. Timestamps are passed on as the device counts them, from 2000-01-01, and Home Assistant converts them itself. |
-| `write_attribute` | ✅ | Returns `[{ Path: { EndpointId, ClusterId, AttributeId }, Status }]` — the capitalised shape the reference sends here (unlike ACL/binding writes), verified against a device. Both the plain and the timed (`timed_request_timeout_ms`) forms round-trip. Values encode by the attribute's declared type, inside lists and structs too: signed integers as signed TLV and floats in the width of the type, which strict devices insist on, and octet strings from base64. A write that must be timed is, like a command. The types of vendor attributes are the reference's. |
+| `write_attribute` | ✅ | Returns `[{ Path: { EndpointId, ClusterId, AttributeId }, Status, ClusterStatus? }]` — the capitalised shape the reference sends here (unlike ACL/binding writes), verified against a device. Both the plain and the timed (`timed_request_timeout_ms`) forms round-trip. Values encode by the attribute's declared type, inside lists and structs too: signed integers as signed TLV and floats in the width of the type, which strict devices insist on, and octet strings from base64. A write that must be timed is, like a command. The types of vendor attributes are the reference's. |
 | `device_command` | ✅ | `command_name` and named payload fields resolve through cluster metadata generated from rs-matter's own definitions (153 clusters, 411 commands) and, for vendor clusters, from the reference's. Fields inside a nested struct — and inside a list of structs — resolve by name too. Signed integers and floats encode as they do in a write. A null for a field that may be left out but not be null is left out, as clients send one for every field they have no value for, and so is a null for a field this server does not know. A command that must be timed is sent as a timed request even if the client gives no timeout, with the 10 seconds the reference uses. Responses decode name-based via each command's declared response struct, so a shared response (`NOCResponse`) is still named correctly, and so are the structs inside it. |
 | `get_matter_fabrics` | ✅ | Reads `OperationalCredentials.Fabrics`, decorated with vendor names. |
 | `remove_matter_fabric` | ✅ | `RemoveFabric` invoke. |
@@ -83,9 +83,10 @@ Not implemented. The reference documents both in its
 
 Commands that are implemented lack these additions:
 
-- `endpoint_parents` in node data
-- `status` and `cluster_status` on an error the device answered with, `reason` on
-  a failed commissioning, and `ClusterStatus` in the result of `write_attribute`
+- `reason` on a failed commissioning
+- `status` on an error where the device refused the whole request at once, and not
+  the one command or attribute in it: rs-matter turns that status into an error
+  code of its own, which several of them share
 - `discriminator`, `vendor_id`, `product_id` and `commissioning_timeout` in the
   result of `open_commissioning_window`
 - `expiresInMs` on a batch of Thread diagnostics
@@ -389,7 +390,7 @@ real button, sleepy sensor or updating device has been tried.** Entries marked
 cargo test --manifest-path server/Cargo.toml
 ```
 
-468 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
+478 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
 wire-naming registry, the SPAKE2+ verifier against the Matter test vector, the
 mDNS browser's message parsing, the update-ledger rules, storage and restart
 recovery, every command handler, 12 matterjs-server import tests that build a
