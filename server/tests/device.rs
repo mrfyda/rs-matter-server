@@ -352,6 +352,10 @@ async fn stub_mdns(matter: &Matter<'_>, port: u16) {
 
 /// Start a server that finds every device at `device`, and return its port.
 fn server(device: u16) -> (Arc<ServerContext>, u16) {
+    server_with(device, RuntimeInfo::default())
+}
+
+fn server_with(device: u16, runtime: RuntimeInfo) -> (Arc<ServerContext>, u16) {
     let (started, start) = std::sync::mpsc::channel();
     on_a_large_stack(move || {
         let dir = tempfile::tempdir().unwrap();
@@ -377,7 +381,7 @@ fn server(device: u16) -> (Arc<ServerContext>, u16) {
             handle,
             Arc::new(NodeStore::new()),
             Arc::new(ConfigStore::in_memory()),
-            RuntimeInfo::default(),
+            runtime,
             "info".into(),
         ));
         started.send((context.clone(), port)).unwrap();
@@ -666,6 +670,92 @@ fn a_refusal_carries_the_status_the_device_answered_with() {
             .await;
         let answer = client.answers(1).await.remove(0);
         assert!(answer.get("status").is_none(), "{answer}");
+    });
+}
+
+/// What a client words itself: a read, a batch, and a write to every endpoint.
+#[test]
+fn requests_that_a_client_words_itself_reach_the_device() {
+    let light = light();
+    let (_, server) = server(light);
+    block_on(async {
+        let mut client = Client::commission(server, light).await;
+        let node_id = client.node_id;
+        let args = json!({ "node_id": node_id, "attribute_paths": ["1/6/0", "1/6/9999"],
+            "event_paths": [{ "path": "0/40/0" }] });
+        client.send("read", "read", args).await;
+        let answer = client.answers(1).await.remove(0);
+        let report = &answer["result"];
+        assert_eq!(report["attributes"], json!({ "1/6/0": false }), "{answer}");
+        assert_eq!(report["attribute_status"]["1/6/9999"]["status"], json!(134));
+        assert!(report["events"].is_array());
+        let version = report["data_versions"]["1/6"].clone();
+        assert!(version.is_u64(), "{answer}");
+
+        // Nothing has changed since, so there is nothing to tell.
+        let args = json!({ "node_id": node_id, "attribute_paths": ["1/6/0"],
+            "data_version_filters": [{ "path": "1/6", "data_version": version }] });
+        client.send("again", "read", args).await;
+        let answer = client.answers(1).await.remove(0);
+        assert_eq!(answer["result"]["attributes"], json!({}), "{answer}");
+
+        let on = json!({ "endpoint_id": 1, "cluster_id": 6, "command_name": "On" });
+        let args = json!({ "node_id": node_id, "commands": [on] });
+        client.send("batch", "batched_device_commands", args).await;
+        let answer = client.answers(1).await.remove(0);
+        assert_eq!(answer["result"], json!([{ "status": 0 }]), "{answer}");
+        assert_eq!(client.is_on().await, json!(true));
+
+        let args = json!({ "node_id": node_id, "attribute_path": "*/40/5", "value": "lamp" });
+        client.send("label", "write_attribute", args).await;
+        let answer = client.answers(1).await.remove(0);
+        let path = json!({ "EndpointId": 0, "ClusterId": 40, "AttributeId": 5 });
+        assert_eq!(
+            answer["result"],
+            json!([{ "Path": path, "Status": 0 }]),
+            "{answer}"
+        );
+    });
+}
+
+/// The server leaves subscribing to the client, whose reports then come from the
+/// light itself.
+#[test]
+fn a_client_gets_the_reports_it_has_subscribed_to() {
+    let light = light();
+    let runtime = RuntimeInfo {
+        auto_subscription_disabled: true,
+        ..RuntimeInfo::default()
+    };
+    let (_, server) = server_with(light, runtime);
+    block_on(async {
+        let mut client = Client::commission(server, light).await;
+        let node_id = client.node_id;
+        let args = json!({ "node_id": node_id, "attribute_paths": ["1/6/0"],
+            "min_interval": 0, "max_interval": 60 });
+        client.send("subscribe", "subscribe", args).await;
+        let answer = client.answers(1).await.remove(0);
+        assert_eq!(
+            answer["result"]["attributes"],
+            json!({ "1/6/0": false }),
+            "{answer}"
+        );
+        let id = answer["result"]["subscription_id"].clone();
+
+        client.turn(1, true).await;
+        let report = loop {
+            let message = client.next().await;
+            if message["event"] == json!("subscription_report") {
+                break message["data"].clone();
+            }
+        };
+        assert_eq!(report["subscription_id"], id);
+        assert_eq!(report["attributes"], json!({ "1/6/0": true }), "{report}");
+
+        let args = json!({ "node_id": node_id, "subscription_id": id });
+        client.send("unsubscribe", "unsubscribe", args).await;
+        let answer = client.answers(1).await.remove(0);
+        assert_eq!(answer["result"], json!(null), "{answer}");
     });
 }
 

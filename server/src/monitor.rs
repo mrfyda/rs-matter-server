@@ -170,6 +170,9 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
         for node_id in context.subscriptions.forget_silent() {
             log::info!("Node {} stopped reporting; will re-subscribe", node_id);
         }
+        for ended in context.client_subscriptions.end_silent() {
+            context.events.publish(ended);
+        }
         // Forget nodes that have been removed, so the map cannot grow without
         // bound over a long run.
         attempts.retain(|node_id, _| context.nodes.contains(*node_id));
@@ -177,7 +180,9 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
         let has_room = running.len() < NODES_AT_ONCE && Instant::now() >= next_start;
         // One being visited stays until that is over: it may have been too early.
         let still_wanted = |node_id: &u64| {
-            context.nodes.contains(*node_id) && !context.subscriptions.is_live(*node_id)
+            context.nodes.contains(*node_id)
+                && context.auto_subscribes(*node_id)
+                && !context.subscriptions.is_live(*node_id)
         };
         awake.retain(still_wanted);
         due.retain(still_wanted);
@@ -191,6 +196,7 @@ pub async fn run(context: Arc<ServerContext>, config: MonitorConfig) {
             let devices = context.nodes.devices().into_iter();
             devices
                 .filter(|(node_id, _)| has_room && !busy.contains(node_id))
+                .filter(|(node_id, _)| context.auto_subscribes(*node_id))
                 // A node that is reporting for itself needs nothing from here.
                 .filter(|(node_id, _)| !context.subscriptions.is_live(*node_id))
                 .find(|(node_id, available)| match attempts.get(node_id) {
@@ -297,17 +303,26 @@ async fn subscribe_node(context: &Arc<ServerContext>, node_id: u64, ceiling: u16
                 subscription.subscription_id,
                 subscription.max_interval_secs
             );
+            // The device has dropped every other subscription for this one.
+            for ended in context.client_subscriptions.end_node(node_id) {
+                context.events.publish(ended);
+            }
+            if !context.auto_subscribes(node_id) {
+                // Switched off meanwhile. The device ends it at its next report.
+                return;
+            }
             // Told apart before the node may report any more.
-            let missed = context.missed_events(node_id, subscription.events);
+            let missed = context.missed_events(node_id, subscription.priming.events);
             context.subscriptions.established(
                 node_id,
                 subscription.subscription_id,
                 Duration::from_secs(subscription.max_interval_secs as u64),
             );
+            context.cameras.watch.note_events(&missed);
             // The priming report is a full read, so it is published the same
             // way a poll's answer would have been.
-            if !subscription.attributes.is_empty() {
-                read_in_full(context, node_id, subscription.attributes);
+            if !subscription.priming.attributes.is_empty() {
+                read_in_full(context, node_id, subscription.priming.attributes);
             }
             mark_available(context, node_id, true);
             for event in missed {
@@ -340,6 +355,19 @@ pub(crate) fn unreachable(error: &ApiError) -> bool {
         error.code,
         ProtocolError::NodeNotResolving | ProtocolError::NodeNotReady
     )
+}
+
+/// A node that did not answer a request has probably lost power, whatever its
+/// subscription says. Have the monitor find out now rather than when the
+/// subscription runs out. A sleepy node may only have been asleep, and would be
+/// again when the monitor tries.
+pub(crate) fn look_if_unreachable(context: &ServerContext, node_id: u64, error: &ApiError) {
+    let node = context.nodes.get(node_id);
+    let sleepy = node.is_some_and(|node| is_sleepy(&node));
+    if unreachable(error) && !sleepy {
+        context.subscriptions.forget(node_id);
+        context.look_at(node_id);
+    }
 }
 
 /// Read one node and publish whatever changed.
@@ -553,9 +581,7 @@ mod tests {
 
     fn ceiling(request: &actor::Request) -> u16 {
         match request.op() {
-            actor::MatterOp::Subscribe {
-                max_interval_secs, ..
-            } => *max_interval_secs,
+            actor::MatterOp::Subscribe { terms, .. } => terms.max_interval_secs,
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -630,11 +656,14 @@ mod tests {
                 let (_, request) = next_subscribed(&requests).await;
                 assert!((60..=70).contains(&ceiling(&request)));
                 request.answer(Ok(actor::MatterOutcome::Subscribed(
-                    crate::matter::interaction::Subscription {
+                    crate::matter::read::Subscription {
                         subscription_id: 1,
                         max_interval_secs: 60,
-                        attributes: bulb(role),
-                        events: Vec::new(),
+                        priming: crate::matter::read::Report {
+                            attributes: bulb(role),
+                            events: Vec::new(),
+                            ..Default::default()
+                        },
                     },
                 )));
                 async_io::Timer::after(Duration::from_millis(100)).await;
@@ -657,11 +686,14 @@ mod tests {
         let driver = async {
             let (_, request) = next_subscribed(&requests).await;
             request.answer(Ok(actor::MatterOutcome::Subscribed(
-                crate::matter::interaction::Subscription {
+                crate::matter::read::Subscription {
                     subscription_id: 1,
                     max_interval_secs: 60,
-                    attributes: bulb(2),
-                    events: Vec::new(),
+                    priming: crate::matter::read::Report {
+                        attributes: bulb(2),
+                        events: Vec::new(),
+                        ..Default::default()
+                    },
                 },
             )));
             let (_, request) = next_subscribed(&requests).await;
@@ -697,11 +729,14 @@ mod tests {
                 timestamp_type: 1,
                 data: json!({ "newPosition": 1 }),
             };
-            crate::matter::interaction::Subscription {
+            crate::matter::read::Subscription {
                 subscription_id: 1,
                 max_interval_secs: 60,
-                attributes: AttributesData::new(),
-                events: numbers.map(event).collect(),
+                priming: crate::matter::read::Report {
+                    attributes: AttributesData::new(),
+                    events: numbers.map(event).collect(),
+                    ..Default::default()
+                },
             }
         };
         let driver = async {

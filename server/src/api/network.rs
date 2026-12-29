@@ -26,7 +26,7 @@ use crate::protocol::model::{
 use crate::protocol::paths::parse_path;
 
 use crate::state::events::EventReceiver;
-use crate::state::thread_diagnostics::{ThreadNetwork, FIRST_BATCH_WAIT};
+use crate::state::thread_diagnostics::{self, ThreadNetwork, FIRST_BATCH_WAIT};
 use crate::state::ServerContext;
 
 use super::CallContext;
@@ -194,13 +194,13 @@ pub async fn get_thread_diagnostics(args: &Args, context: CallContext<'_>) -> Ap
         // watches it fill in.
         let cached = context.server.thread_diagnostics.all();
         collect_all(context.server, force).await;
-        return Ok(serde_json::to_value(cached).unwrap_or(Value::Null));
+        return Ok(cached.iter().map(thread_diagnostics::to_wire).collect());
     };
 
     let ext_pan_id = ext_pan_id.to_uppercase();
     if !force {
         if let Some(batch) = context.server.thread_diagnostics.fresh(&ext_pan_id) {
-            return Ok(serde_json::to_value(batch).unwrap_or(Value::Null));
+            return Ok(thread_diagnostics::to_wire(&batch));
         }
     }
 
@@ -220,7 +220,7 @@ pub async fn get_thread_diagnostics(args: &Args, context: CallContext<'_>) -> Ap
         force,
     );
     let batch = collection.first_batch(FIRST_BATCH_WAIT).await;
-    Ok(serde_json::to_value(batch).unwrap_or(Value::Null))
+    Ok(thread_diagnostics::to_wire(&batch))
 }
 
 /// Every Thread network a discovered Border Router claims to be on, with the

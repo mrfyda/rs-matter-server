@@ -83,7 +83,7 @@ async fn the_greeting_carries_the_documented_server_info() {
 
     assert!(info["fabric_id"].is_number());
     assert!(info["compressed_fabric_id"].is_number());
-    assert_eq!(info["schema_version"], json!(13));
+    assert_eq!(info["schema_version"], json!(15));
     assert_eq!(info["min_supported_schema_version"], json!(11));
     assert!(info["sdk_version"].as_str().unwrap().contains("rs-matter"));
     assert_eq!(info["wifi_credentials_set"], json!(false));

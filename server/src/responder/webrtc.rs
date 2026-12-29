@@ -31,7 +31,7 @@ use rs_matter::tlv::TLVBuilderParent;
 use rs_matter::with;
 use serde_json::{json, Map, Value};
 
-use crate::protocol::events::Event;
+use crate::camera::sessions::Signal;
 use crate::protocol::model::AttributesData;
 use crate::state::ServerContext;
 use rs_matter::{Matter, Transaction};
@@ -64,26 +64,26 @@ impl<'a> WebRtcRequestor<'a> {
         HandlerAsyncAdaptor(self)
     }
 
-    /// Publish one signalling step to the clients watching for it.
-    ///
-    /// `data` is `null` when the command's payload could not be read: the
-    /// reference's own model makes it nullable, and a client learning that a
-    /// camera answered is worth more than silence over an unreadable field.
-    fn publish(&self, ctx: &impl InvokeContext, session_id: u16, kind: &str, data: Value) {
-        let fabric_index = ctx.cmd().fab_idx;
+    /// Pass on one step of the negotiation. `data` is `null` if it could not be
+    /// read: a client that hears of an answer at all can do more than one that does
+    /// not.
+    fn publish(
+        &self,
+        ctx: &impl InvokeContext,
+        session_id: u16,
+        event_type: &'static str,
+        data: Value,
+    ) {
         let node_id = self.caller(ctx);
-        let endpoint = node_id
-            .and_then(|node_id| self.context.nodes.get(node_id))
-            .and_then(|node| session_endpoint(&node.attributes, session_id));
-
-        self.context.events.publish(Event::webrtc_callback(json!({
-            "webrtc_session_id": session_id,
-            "node_id": node_id,
-            "endpoint_id": endpoint,
-            "fabric_index": fabric_index,
-            "event_type": kind,
-            "data": data,
-        })));
+        let node = node_id.and_then(|node_id| self.context.nodes.get(node_id));
+        self.context.cameras.sessions.signal(Signal {
+            node_id,
+            endpoint_id: node.and_then(|node| session_endpoint(&node.attributes, session_id)),
+            session_id,
+            fabric_index: ctx.cmd().fab_idx,
+            event_type,
+            data,
+        });
     }
 
     /// Which node invoked this. The event goes out even if none is known: a
@@ -104,12 +104,7 @@ impl ClusterAsyncHandler for WebRtcRequestor<'_> {
         self.dataver.changed();
     }
 
-    /// The sessions this node is party to: none that it tracks.
-    ///
-    /// A session lives between the client and the camera; this server relays
-    /// the signalling and keeps no state of its own, so there is nothing to
-    /// report. The attribute is mandatory, so it is answered rather than
-    /// omitted.
+    /// The attribute is mandatory, but no camera needs to be told what it knows.
     async fn current_sessions<P: TLVBuilderParent>(
         &self,
         _ctx: impl ReadContext,
@@ -216,14 +211,12 @@ fn offer_data(request: &OfferRequest<'_>) -> Value {
     let mut data = Map::new();
     data.insert("sdp".into(), Value::String(sdp.to_string()));
 
-    // Both are optional on the wire. The reference types the server list as
-    // opaque, so each entry is reported by its TLV tags rather than being
-    // given names this server would be inventing.
     if let Ok(Some(servers)) = request.ice_servers() {
         let servers: Vec<Value> = servers
             .iter()
             .filter_map(|server| server.ok())
             .filter_map(|server| crate::matter::tlv_json::to_json(server.tlv_element()).ok())
+            .map(|server| ice_server(&server))
             .collect();
         data.insert("ice_servers".into(), Value::Array(servers));
     }
@@ -234,6 +227,21 @@ fn offer_data(request: &OfferRequest<'_>) -> Value {
         );
     }
     Value::Object(data)
+}
+
+/// An `ICEServerStruct` under the names that browsers use.
+fn ice_server(server: &Value) -> Value {
+    let names = [
+        ("0", "urls"),
+        ("1", "username"),
+        ("2", "credential"),
+        ("3", "caid"),
+    ];
+    let stated = names.into_iter().filter_map(|(tag, name)| {
+        let value = server.get(tag).filter(|value| !value.is_null())?;
+        Some((name.to_string(), value.clone()))
+    });
+    Value::Object(stated.collect())
 }
 
 /// One ICE candidate, in the spelling the reference's model uses.

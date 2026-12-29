@@ -9,6 +9,7 @@ pub(crate) mod clusters;
 pub(crate) mod commissioning;
 pub mod controller;
 pub(crate) mod interaction;
+pub(crate) mod read;
 pub(crate) mod spake2p_verifier;
 pub(crate) mod tlv_json;
 pub(crate) mod turns;

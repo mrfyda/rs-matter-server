@@ -3,19 +3,22 @@
 //! The API, the responder and the background loops all hold a [`ServerContext`]
 //! and meet nowhere else. What has to survive a restart is in `storage`.
 
+pub(crate) mod atomic_writes;
+pub(crate) mod client_subscriptions;
 pub(crate) mod confirmations;
 pub(crate) mod events;
 pub mod firmware;
 pub(crate) mod subscriptions;
 pub(crate) mod thread_diagnostics;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use async_channel::{Receiver, Sender};
 
+use crate::camera::Cameras;
 use crate::clients::dcl::DclClient;
 use crate::matter::actor::{FabricInfo, MatterHandle};
 use crate::protocol::error::ApiError;
@@ -57,6 +60,9 @@ pub struct RuntimeInfo {
     /// Whether to consult the CSA's *test* ledger for devices with test vendor
     /// ids. Off by default, matching the reference.
     pub test_net_dcl: bool,
+    /// Leave subscribing to clients (`--disable-auto-subscription`), and send a
+    /// device nothing that no client has asked for.
+    pub auto_subscription_disabled: bool,
 }
 
 impl Default for RuntimeInfo {
@@ -71,6 +77,7 @@ impl Default for RuntimeInfo {
             mdns_interfaces: None,
             pinned_fabric_label: None,
             test_net_dcl: false,
+            auto_subscription_disabled: false,
         }
     }
 }
@@ -94,6 +101,12 @@ pub struct ServerContext {
     pub subscriptions: subscriptions::Registry,
     /// Commands whose effect is still to be confirmed.
     pub confirmations: Queue,
+    pub atomic_writes: atomic_writes::AtomicWrites,
+    pub client_subscriptions: client_subscriptions::ClientSubscriptions,
+    pub cameras: Cameras,
+    /// The nodes that the server subscribes to although it is told not to. See
+    /// [`ServerContext::auto_subscribes`].
+    auto_subscribed: Mutex<BTreeSet<u64>>,
     /// The Thread networks' diagnostics, as last collected.
     pub thread_diagnostics: ThreadDiagnosticsCache,
     /// When each intermittently connected device last checked in.
@@ -133,15 +146,20 @@ impl ServerContext {
         let test_dcl = runtime
             .test_net_dcl
             .then(|| Arc::new(DclClient::test_net()));
+        let events = Arc::new(EventBus::new());
         Self {
             matter,
             nodes,
             config,
-            events: Arc::new(EventBus::new()),
+            events: events.clone(),
             runtime,
             ota: OtaUploadRegistry::new(),
             subscriptions: subscriptions::Registry::new(),
             confirmations: Queue::new(),
+            atomic_writes: atomic_writes::AtomicWrites::default(),
+            client_subscriptions: Default::default(),
+            cameras: Cameras::new(events),
+            auto_subscribed: Mutex::default(),
             thread_diagnostics: ThreadDiagnosticsCache::new(),
             check_ins: Mutex::new(BTreeMap::new()),
             awake: async_channel::bounded(64),
@@ -165,6 +183,12 @@ impl ServerContext {
         let fabric = self.matter.fabric_info().await?;
         *self.fabric.lock().unwrap() = Some(fabric.clone());
         Ok(fabric)
+    }
+
+    /// This server's id on its fabric, once it is known.
+    pub fn own_node_id(&self) -> Option<u64> {
+        let fabric = self.fabric.lock().unwrap();
+        fabric.as_ref().map(|fabric| fabric.node_id)
     }
 
     /// Seed or replace the cached fabric identity.
@@ -250,6 +274,24 @@ impl ServerContext {
         self.check_ins.lock().unwrap().insert(node_id, at);
         self.subscriptions.forget(node_id);
         let _ = self.awake.0.try_send(node_id);
+    }
+
+    /// Whether the server subscribes to a node on its own.
+    pub fn auto_subscribes(&self, node_id: u64) -> bool {
+        !self.runtime.auto_subscription_disabled
+            || self.auto_subscribed.lock().unwrap().contains(&node_id)
+    }
+
+    /// Switch the server's own subscription to one node, where that is not on for
+    /// all.
+    pub fn set_auto_subscribes(&self, node_id: u64, on: bool) {
+        let mut nodes = self.auto_subscribed.lock().unwrap();
+        if on {
+            nodes.insert(node_id);
+        } else {
+            nodes.remove(&node_id);
+            self.subscriptions.forget(node_id);
+        }
     }
 
     /// Have the monitor look at a node as soon as there is room: something

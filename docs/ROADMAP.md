@@ -16,23 +16,16 @@ is optional and where matter.js leaves it out. The fix is upstream, in
 is released, [#14](https://github.com/mrfyda/rs-matter-server/pull/14) brings
 it here.
 
-### Schemas 14 and 15
+### A time limit per command
 
-matterjs-server is at schema 15 and this server at 13. PARITY.md lists what is
-missing. In order of use:
+`interaction_timeout_ms` lets a client wait longer for a slow device. It is
+checked and has no effect: rs-matter's limit for an answer is fixed, so this
+starts with a change there.
 
-1. **The `camera_*` commands and their events.** Home Assistant creates a Matter
-   camera only for a server at schema 14 or later. The signalling below them is
-   built; what is left is choosing, reusing and freeing the camera's streams.
-2. **The rest of the additions to existing commands**: writes to every endpoint
-   at once and to a group, and `expiresInMs` on Thread diagnostics.
-3. **`write_atomic_attribute`**, `batched_device_commands`,
-   `parse_onboarding_payload` and `read`.
-4. **`subscribe` and the commands around it**, which serve only the reference's
-   `--disable-auto-subscription` mode.
+### Cameras on hardware
 
-Clients take `schema_version` as a promise of everything up to it, so it stays
-at 13 until schema 14 is complete.
+The camera commands are complete, and have only met virtual cameras. See
+[HARDWARE-TESTING.md](HARDWARE-TESTING.md).
 
 ## Deferred
 

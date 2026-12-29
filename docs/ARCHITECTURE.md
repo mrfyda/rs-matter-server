@@ -24,6 +24,8 @@ WebSocket / HTTP client                     a Matter device
 ## Modules
 
 A module only uses the ones below it in this list, and `protocol` uses none.
+`camera` is the exception: `state` holds its records, and `updates` tells it of new
+values.
 
 - `server/src/server.rs` — startup and the run loop that owns the Matter stack:
   the transport (UDP, TCP and, on Linux, BTP chained together), mDNS, the
@@ -41,6 +43,12 @@ A module only uses the ones below it in this list, and `protocol` uses none.
   over a controller-shaped data model — one endpoint, hosting the OTA Provider
   cluster a device must reach to be updated and the WebRTC Requestor a camera
   answers to. Subscription reports and ICD check-ins arrive here too.
+- `server/src/camera/` — what a client gets from a camera. `start` opens and ends
+  sessions, `capture` takes pictures, and both get their streams from `streams`,
+  which reuses, allocates and frees them. What to ask for is decided without a
+  camera, in `policy`, `search`, `snapshots` and `sdp`. `sessions` knows every
+  session until it ends and who hears of it, and `watch` compares that with what
+  cameras report.
 - `server/src/monitor.rs`, `confirm.rs`, `time_sync.rs` — background loops:
   keeping devices subscribed, or polled where they will not be; checking what a
   command did; sending devices the time.

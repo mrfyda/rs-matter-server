@@ -138,6 +138,7 @@ variable under `environment:` in `docker-compose.yml`, or use the flag.
 | `--default-fabric-label` | `DEFAULT_FABRIC_LABEL` | — | Pin the fabric label, ignoring clients |
 | `--disable-ota` | `DISABLE_OTA` | off | Turn off update checks and the upload endpoint |
 | `--disable-thread-diagnostics` | `DISABLE_THREAD_DIAGNOSTICS` | off | Turn off Thread discovery |
+| `--disable-auto-subscription` | `DISABLE_AUTO_SUBSCRIPTION` | off | Leave subscribing to the clients. For certification tests: nothing is known of a device that no client has asked for |
 | `--enable-time-sync` | `ENABLE_TIME_SYNC` | off | Send UTC to devices with a Time Synchronization cluster — see [PARITY.md](PARITY.md#time-synchronization) |
 | `--disable-bluetooth` | `DISABLE_BLUETOOTH` | off | Turn off Bluetooth commissioning where an adapter exists |
 | `--enable-test-net-dcl` | `ENABLE_TEST_NET_DCL` | off | Also query the CSA test ledger |
@@ -169,7 +170,7 @@ Look at the ratios, not at the exact numbers. Two things to keep in mind:
 - `ws://<host>:5580/ws` is the WebSocket API of matterjs-server, which
   [documents it](https://github.com/matter-js/matterjs-server/blob/main/docs/websockets_api.md).
   The server sends `server_info` when you connect, and events after
-  `start_listening`. This server is at schema version 13, matterjs-server at 15.
+  `start_listening`. This server is at schema version 15, like matterjs-server.
   [PARITY.md](PARITY.md) compares them command by command.
 - `POST /ota-upload/<id>` takes a local `.ota` firmware image. Get the id from
   `initiate_ota_upload` first.

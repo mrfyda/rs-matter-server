@@ -1,8 +1,8 @@
 //! Protocol error codes.
 //!
 //! The numeric values are part of the wire contract: they match the Python
-//! Matter Server codes that matterjs-server reuses, plus the two Open Home
-//! Foundation extensions (100, 101). Clients switch on the number, so the
+//! Matter Server codes that matterjs-server reuses, plus the Open Home
+//! Foundation extensions from 100 on. Clients switch on the number, so the
 //! discriminants must never be reordered.
 
 use std::fmt;
@@ -29,6 +29,12 @@ pub enum ErrorCode {
     IcdMultiAdmin = 100,
     /// OHF extension: OTA image upload failed.
     OtaUploadError = 101,
+    // OHF extensions for cameras. The details of each are a JSON document.
+    CameraStreamIncompatible = 102,
+    CameraResourceExhausted = 103,
+    CameraStreamInUse = 104,
+    CameraNotSupported = 105,
+    CameraPrivacyMode = 106,
 }
 
 impl ErrorCode {
@@ -43,6 +49,20 @@ impl ErrorCode {
 pub struct DeviceStatus {
     pub status: u16,
     pub cluster_status: Option<u8>,
+}
+
+impl DeviceStatus {
+    pub fn is_success(self) -> bool {
+        self.status == 0
+    }
+
+    pub fn to_json(self) -> serde_json::Value {
+        let mut wire = serde_json::json!({ "status": self.status });
+        if let Some(cluster_status) = self.cluster_status {
+            wire["cluster_status"] = cluster_status.into();
+        }
+        wire
+    }
 }
 
 /// Why commissioning failed, for a client to act on.

@@ -25,14 +25,15 @@ export const known = [
     { cause: BUG, count: 18, at: /^write .* sent$/, when: ({ ours, reference }) => ours !== reference && withoutFabricIndex(ours) === reference, reason: "The fabric index a list entry was read with is written back; a client is not to send it." },
     { cause: BUG, count: 2, at: /^command GroupKeyManagement\.KeySetWrite /, when: reason(/Unknown field 'fabricIndex'/), reason: "A struct with a fabric index is refused in a command." },
     { cause: BUG, count: 7, at: /^(command GroupKeyManagement\.KeySetRead full answer|event Messages\.\w+ \w+ data)$/, reason: "The fabric index in an answer or an event is keyed 254, not fabricIndex." },
-    { cause: BUG, count: 142, at: /^(command .* answer|event .* data)$/, when: ({ ours, reference, model }) => same(ours, model) && withoutAliases(reference, ours), reason: "The reference passes on a field like groupID under its matter.js name, groupId, as well." },
+    { cause: BUG, count: 143, at: /^((command|camera) .* answer|event .* data)$/, when: ({ ours, reference, model }) => (model === undefined || same(ours, model)) && withoutAliases(reference, ours), reason: "The reference passes on a field like groupID under its matter.js name, groupId, as well." },
 
-    { cause: CHOICE, count: 501, at: /^command .* answer$/, when: ({ ours, reference }) => same(ours, { result: {} }) && same(reference, { result: null }), reason: "A command without a response answers {} here and null there." },
-    { cause: CHOICE, count: 33, at: /^refusal of a command/, when: ({ ours, reference }) => same(ours, { ...reference, error: 7 }) && reference.error === 0, reason: "A command that the device refuses is error 7, the SDK, here and error 0, unknown, there." },
+    { cause: CHOICE, count: 502, at: /^(command|camera) .* answer$/, when: ({ ours, reference }) => same(ours, { result: {} }) && same(reference, { result: null }), reason: "A command without a response answers {} here and null there." },
+    { cause: CHOICE, count: 35, at: /^(refusal of a command|camera .* answer$)/, when: ({ ours, reference }) => same(ours, { ...reference, error: 7 }) && reference.error === 0, reason: "A command that the device refuses is error 7, the SDK, here and error 0, unknown, there." },
     { cause: CHOICE, count: 68, at: /^event .* data$/, when: ({ ours, reference }) => same(ours, {}) && reference === null, reason: "An event without fields has the data {} here and null there." },
 
     { cause: REFERENCE, count: 40, at: /^\w+ (RefrigeratorAlarm|DishwasherAlarm|TemperatureAlarm)\./, when: oursIsRight, reason: "It reads and writes every alarm bitmap as 0." },
     { cause: REFERENCE, count: 30, at: /^\w+ CommissionerControl\./, when: nothingFromReference, reason: "It cannot build a client for the Commissioner Control cluster, and leaves it out." },
+    { cause: REFERENCE, count: 1, at: /^camera refused, no codec, 1 answer$/, reason: "It names a camera's codec once for every size that it states." },
     { cause: REFERENCE, count: 16, at: /^event (Actions|MediaPlayback)\.StateChanged /, when: nothingFromReference, reason: "It fails on an event named StateChanged and drops it." },
 
     { cause: MODEL, count: 18, at: /^model \w+$/, when: ({ ours }) => ours === "present", reason: "A cluster is missing in matter.js, so the suite does not cover it." },

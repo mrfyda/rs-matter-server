@@ -30,12 +30,16 @@ use crate::state::ServerContext;
 use crate::storage::nodes::Coverage;
 
 use crate::matter::interaction::{collect_attributes, node_events};
+use crate::matter::read::Report;
 use crate::state::subscriptions::Registry;
 
 /// Turns incoming reports into the protocol's events.
 pub struct ReportReceiver {
     context: Arc<ServerContext>,
     unfinished: Unfinished,
+    /// Reports for clients that take more than one message, by node and
+    /// subscription.
+    for_clients: Mutex<BTreeMap<(u64, u32), Report>>,
 }
 
 impl ReportReceiver {
@@ -43,7 +47,35 @@ impl ReportReceiver {
         Self {
             context,
             unfinished: Unfinished::default(),
+            for_clients: Mutex::default(),
         }
+    }
+
+    /// Take a message of a report on a subscription that a client has opened.
+    fn receive_for_client(
+        &self,
+        node_id: u64,
+        subscription_id: u32,
+        message: &ReportDataResp<'_>,
+    ) -> Result<(), ApiError> {
+        let key = (node_id, subscription_id);
+        let mut unfinished = self.for_clients.lock().unwrap();
+        let mut report = unfinished.remove(&key).unwrap_or_default();
+        report.collect(node_id, message)?;
+        if message.more_chunks == Some(true) {
+            unfinished.insert(key, report);
+            return Ok(());
+        }
+        drop(unfinished);
+        let attributes = report.attributes.clone();
+        let subscriptions = &self.context.client_subscriptions;
+        if let Some(received) = subscriptions.received(node_id, subscription_id, report) {
+            self.context.events.publish(received.event);
+            if received.fabric_filtered {
+                crate::updates::accessed(&self.context, node_id, attributes);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -114,6 +146,19 @@ impl ReportDataHandler for ReportReceiver {
     ) -> Result<(), IMStatusCode> {
         let subscription = ctx.subscription();
         let node_id = subscription.peer_node_id;
+        let subscriptions = &self.context.subscriptions;
+        if let Some(id) = subscription.subscription_id {
+            if !subscriptions.accepts(node_id, id)
+                && self.context.client_subscriptions.expects(node_id, id)
+            {
+                return self
+                    .receive_for_client(node_id, id, report)
+                    .map_err(|error| {
+                        log::warn!("Node {}'s report could not be decoded: {}", node_id, error);
+                        IMStatusCode::Failure
+                    });
+            }
+        }
 
         if verdict(
             &self.context.subscriptions,
@@ -145,12 +190,14 @@ impl ReportDataHandler for ReportReceiver {
                 IMStatusCode::Failure
             })?;
 
+        let events = node_events(node_id, report);
+        self.context.cameras.watch.note_events(&events);
         if !attributes.is_empty() {
             // A report carries only what changed, never the whole node.
             crate::updates::reported(&self.context, node_id, attributes, Coverage::Partial);
         }
 
-        for event in node_events(node_id, report) {
+        for event in events {
             crate::updates::event_reported(&self.context, event);
         }
 

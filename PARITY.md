@@ -2,9 +2,8 @@
 
 The contract this server implements is the WebSocket API of
 [`matter-js/matterjs-server`](https://github.com/matter-js/matterjs-server)
-at **schema version 13** (minimum supported 11) — the same API Home Assistant's
-Matter integration speaks. The reference is at schema 15 as of 1.6.2; what that
-adds is in [Schemas 14 and 15](#schemas-14-and-15). Shapes below come from the
+at **schema version 15** (minimum supported 11), which is that of 1.6.2 — the
+same API Home Assistant's Matter integration speaks. Shapes below come from the
 reference's own
 [`docs/websockets_api.md`](https://github.com/matter-js/matterjs-server/blob/main/docs/websockets_api.md)
 and
@@ -18,11 +17,11 @@ mean duplicating matter.js internals.
 
 ## Commands
 
-All 43 commands of schema 13 are routed; none falls through to "unknown
+All 58 commands of schema 15 are routed; none falls through to "unknown
 command", and none is advertised that the reference does not have. The
 `every_advertised_command_is_routed` contract test enforces that against
-`api::COMMANDS`. The 15 commands that schemas 14 and 15 add are not routed. A
-status below is measured against schema 13.
+`api::COMMANDS`. What applies to more than one command is in
+[Differences](#differences).
 
 | Command | Status | Notes |
 |---|---|---|
@@ -30,7 +29,7 @@ status below is measured against schema 13.
 | `diagnostics` | ✅ | `{ info, nodes, events }` — the documented key names, with the last 25 Matter events. |
 | `get_loglevel` / `set_loglevel` | ✅ | Accepts the matter.js aliases `fatal` and `warn`; applies the level to the running process. |
 | `start_listening` | ✅ | Returns all nodes and turns on this connection's event stream. |
-| `get_nodes` / `get_node` | ✅ | `only_available` honoured. Node data carries `endpoint_parents`, an addition of schema 14, resolved from the PartsLists by the rules of matter.js. |
+| `get_nodes` / `get_node` | ✅ | `only_available` honoured. Node data carries `endpoint_parents`, resolved from the PartsLists by the rules of matter.js. |
 | `get_node_ip_addresses` | ✅ | `prefer_cache` answers from the record; without it the node's operational instance (`<compressed-fabric-id>-<node-id>._matter._tcp`) is resolved over mDNS, ordered as Matter dials them — link-local IPv6 first — and stored. A resolve nothing answers falls back to the record and a reachability check, so a node answering CASE is not reported as address-less. |
 | `remove_node` | ✅ | Sends `RemoveFabric` to the device, then forgets it locally. A node that cannot be reached is still removed locally (and logged), so an unplugged device is not undeletable. |
 | `interview_node` | ✅ | Wildcard read of every endpoint; publishes the attribute, endpoint and node events it produced. |
@@ -46,10 +45,16 @@ status below is measured against schema 13.
 | `commission_with_code` | ⚠️ | QR and manual codes, mDNS discovery, PASE → AddNOC → CASE → CommissioningComplete, first interview, `node_added`. Bluetooth is tried when mDNS finds nothing, on a Linux build with the `bluetooth` feature and an adapter present — see the gaps below. The search takes 15 seconds, and 30 more over Bluetooth; with `discovery_timeout_s` the two take turns until it is over, where the reference does both at once for 3 minutes. A node commissioned that way has no address of its own to record, so it is resolved from `_matter._tcp` once it has joined its network. |
 | `commission_on_network` | ✅ | Explicit `ip_addr`, or `filter_type`/`filter` (none / short discriminator / long discriminator / vendor / device type), searched for 15 seconds or `discovery_timeout_s`. The reference searches as well when nothing answers at `ip_addr`; this server does not. |
 | `open_commissioning_window` | ✅ | Enhanced window: a fresh passcode, a SPAKE2+ verifier computed here (validated against the Matter test vector), and manual + QR codes in the response, next to the discriminator, the vendor and product ids and how long the window is open. |
+| `parse_onboarding_payload` | ✅ | Decodes a QR or manual pairing code without contacting a device. |
 | `discover` / `discover_commissionable_nodes` | ✅ | Browses `_matterc._udp` directly and reports the full TXT record: discriminator, vendor, product, device type and name, pairing hint and instruction, MRP intervals, TCP support, addresses. Filters are applied to the results. |
 | `read_attribute` | ✅ | Single path, lists, and wildcards. Values decode tag-based with base64 octet strings, matching the reference. Timestamps are passed on as the device counts them, from 2000-01-01, and Home Assistant converts them itself. |
-| `write_attribute` | ✅ | Returns `[{ Path: { EndpointId, ClusterId, AttributeId }, Status, ClusterStatus? }]` — the capitalised shape the reference sends here (unlike ACL/binding writes), verified against a device. Both the plain and the timed (`timed_request_timeout_ms`) forms round-trip. Values encode by the attribute's declared type, inside lists and structs too: signed integers as signed TLV and floats in the width of the type, which strict devices insist on, and octet strings from base64. A write that must be timed is, like a command. The types of vendor attributes are the reference's. |
+| `read` | ✅ | Attributes and events in one request, with a status for each path that has no value, the data versions, and filters on both. Returned as the device gave them; the values reach other clients too, unless the fabric filter is off. |
+| `subscribe` / `unsubscribe` | ✅ | Only with `--disable-auto-subscription`, as in the reference. A subscription belongs to its connection, and ends with it. |
+| `enable_auto_subscription` / `disable_auto_subscription` | ✅ | The same mode only. Switches this server's own subscription to one node. |
+| `write_attribute` | ✅ | Returns `[{ Path: { EndpointId, ClusterId, AttributeId }, Status, ClusterStatus? }]` — the capitalised shape the reference sends here (unlike ACL/binding writes), verified against a device. Both the plain and the timed (`timed_request_timeout_ms`) forms round-trip. Values encode by the attribute's declared type, inside lists and structs too: signed integers as signed TLV and floats in the width of the type, which strict devices insist on, and octet strings from base64. A write that must be timed is, like a command. The types of vendor attributes are the reference's. A path may have a wildcard for the endpoint, and is then written wherever the cluster is. |
+| `write_atomic_attribute` | ✅ | Begin, write and commit for an attribute that needs it, such as the Thermostat's `Presets`; rolled back if the device refuses a part. Only a device that is made up has answered it so far. |
 | `device_command` | ✅ | `command_name` and named payload fields resolve through cluster metadata generated from rs-matter's own definitions (153 clusters, 411 commands) and, for vendor clusters, from the reference's. Fields inside a nested struct — and inside a list of structs — resolve by name too. Signed integers and floats encode as they do in a write. A null for a field that may be left out but not be null is left out, as clients send one for every field they have no value for, and so is a null for a field this server does not know. A command that must be timed is sent as a timed request even if the client gives no timeout, with the 10 seconds the reference uses. Responses decode name-based via each command's declared response struct, so a shared response (`NOCResponse`) is still named correctly, and so are the structs inside it. |
+| `batched_device_commands` | ✅ | Several commands in one request, up to what the node takes at once, with a status and a response for each. |
 | `get_matter_fabrics` | ✅ | Reads `OperationalCredentials.Fabrics`, decorated with vendor names. |
 | `remove_matter_fabric` | ✅ | `RemoveFabric` invoke. |
 | `set_acl_entry` | ✅ | Writes the fabric-scoped ACL; returns the snake_case `AttributeWriteResult`. |
@@ -64,38 +69,33 @@ status below is measured against schema 13.
 | `get_thread_border_routers` | ✅ | Passive `_meshcop._udp` browse reporting extended address, extended PAN id, network name, host name, addresses and vendor/model. |
 | `get_thread_diagnostics` | ⚠️ | Both forms answer in the reference's shape: `ext_pan_id` starts or joins that network's collection, waits up to 5 s, and returns the batch as it stands (or `null` when no discovered Border Router claims the network); the bare form returns the cache for every known network at once and refreshes behind it. Collection is over a Border Router's OpenThread REST API on port 8081, task by task, streaming `in_progress` batches as `thread_diagnostics_updated` and a complete one at the end; both the task API and the older one-shot `GET /diagnostics` are spoken. `force` bypasses the cache and re-probes, and only a *complete* batch is ever a cache hit. A network with no REST Border Router answers `source: "none"`, `partialReason: "no_credentials"`, as the reference does with neither source — MeshCoP is not spoken here. Not yet run against a physical Border Router: see the gaps below. |
 | `get_network_topology` | ✅ | Real graph derived from the nodes' Thread and Wi-Fi diagnostics: roles, neighbour links with per-direction LQI/RSSI, route-table fallback edges, unknown Thread neighbours, and synthetic Wi-Fi access points. `refresh` re-reads the diagnostics clusters. |
-| `send_webrtc_provider_command` | ⚠️ | The reference's four commands are invoked on the camera's provider cluster, over TCP, with payload fields resolved by name through the same metadata `device_command` uses. `originatingEndpointID` is always this server's own, whatever the client sends. The camera's reply arrives on the `WebRTCTransportRequestor` cluster this node hosts and reaches the client as `webrtc_callback`. Run against a virtual camera only; see gap 7. |
+| `camera_get_capabilities` | ⚠️ | What the camera states, the streams and the sessions that it has. The ⚠️ of the camera commands is for all of them: they have only met virtual cameras, see gap 7. |
+| `camera_start_stream` | ⚠️ | Picks a video and an audio stream that suit the offer, the client's limits and the camera's free encoders: one that is there, a new one, or a lesser one. The rules are the reference's, and so is every request that the camera gets. Frees idle streams for room, and puts back what it did not need. |
+| `camera_provide_answer` / `camera_provide_ice_candidates` | ⚠️ | Candidates may name the session by the client's own key, and then wait for it to open. |
+| `camera_stop_stream` | ⚠️ | By id or by key, also while the session is being opened. Sessions also end with their connection, with the server, and at the first report after a start if an earlier run has left them. |
+| `camera_snapshot` | ⚠️ | From a stream that is there or a new one. The picture can have up to 64,000 bytes, which is what Matter allows. |
+| `camera_release_stream` | ⚠️ | |
+| `send_webrtc_provider_command` | ⚠️ | The reference's four commands, over TCP, with the same checks of the payload. The camera's reply arrives on the `WebRTCTransportRequestor` cluster this node hosts and reaches the client as `webrtc_callback`. The reference ends a new session that names no usage or no stream; here the camera decides. |
 | `subscribe_attribute` | ❌ | Error 9, as the reference answers. |
 
-## Schemas 14 and 15
+## Differences
 
-Not implemented. The reference documents both in its
-[schema changelog](https://github.com/matter-js/matterjs-server/blob/main/docs/websocket-api-schema-changelog.md).
-
-| Commands | Schema | |
-|---|---|---|
-| `camera_get_capabilities`, `camera_start_stream`, `camera_provide_answer`, `camera_provide_ice_candidates`, `camera_stop_stream`, `camera_snapshot`, `camera_release_stream` | 14 | The server picks and tracks a camera's streams for the client. They come with the events `camera_session_ended` and `camera_stream_evicted`, and with error codes 102 to 106. Home Assistant creates a camera only for a server at schema 14 or later, so with this one it has none. |
-| `batched_device_commands` | 14 | Several commands to one node in one request. |
-| `parse_onboarding_payload` | 14 | Decodes a pairing code without contacting a device. |
-| `read` | 14 | Attributes and events in one request. |
-| `subscribe`, `unsubscribe`, `enable_auto_subscription`, `disable_auto_subscription` | 14 | Only for the reference's `--disable-auto-subscription` mode. |
-| `write_atomic_attribute` | 15 | For attributes such as the Thermostat's `Presets`. |
-
-Commands that are implemented lack these additions:
-
-- the `reason` `attestation-rejected` on a failed commissioning, as this server
-  accepts any device certificate. `passcode-mismatch` can also mean a device that
-  takes no session now, such as one another controller is adding: rs-matter gives
-  the same error for both, and the reference says `other` for the second
-- `status` on an error where the device refused the whole request at once, and not
-  the one command or attribute in it: rs-matter turns that status into an error
-  code of its own, which several of them share
-- `expiresInMs` on a batch of Thread diagnostics
-- a wildcard endpoint in `write_attribute`, and a group as the target of
-  `write_attribute` and `device_command`
-
-Outside the schema, the reference pings its WebSocket clients every 30 seconds,
-so that a proxy does not close an idle connection. This server does not.
+- `interaction_timeout_ms` is checked and has no effect: rs-matter's limit for an
+  answer is fixed.
+- A group as the target of `write_attribute` or `device_command` is always error
+  0, as it is with the reference: neither has a command that gives it a group's
+  key.
+- A failed commissioning never has the `reason` `attestation-rejected`, as this
+  server accepts any device certificate. `passcode-mismatch` can also mean a
+  device that takes no session now, such as one another controller is adding:
+  rs-matter gives the same error for both, and the reference says `other` for the
+  second.
+- An error has no `status` where the device refused the whole request at once,
+  and not the one command or attribute in it: rs-matter turns that status into an
+  error code of its own, which several of them share.
+- What a device refuses is error 7 here and error 0 with the reference.
+- The reference pings its WebSocket clients every 30 seconds, so that a proxy
+  does not close an idle connection. This server does not.
 
 ## Events
 
@@ -106,17 +106,21 @@ so that a proxy does not close an idle connection. This server does not.
 | `node_removed` | ✅ | Bare node id as the payload. |
 | `attribute_updated` | ✅ | `[node_id, path, value]`. Produced by a node's own subscription reports, and by reads, writes, interviews and polling. |
 | `endpoint_added` / `endpoint_removed` | ✅ | Derived from the endpoints an interview or poll reports, and from a node's subscription reports: an endpoint that is taken off the root endpoint's `PartsList` is removed. |
+| `subscription_report` / `subscription_ended` | ✅ | To the one connection that has subscribed. |
 | `server_info_updated` | ✅ | After credential and fabric-label changes. |
 | `server_shutdown` | ✅ | Published before the listener closes. |
 | `node_event` | ✅ | Emitted from the event reports a node's subscription produces, with the endpoint, cluster, event id, number, priority and timestamp the device sent. The fields of `data` have names, except those of events that neither rs-matter nor the reference's vendor clusters define, which keep their TLV tags. A delta-encoded timestamp is resolved against the previous event in the same report. Events are asked for as urgent, so a device sends them at once. What happened while a node was not subscribed to is announced with the next subscription, but not after a start of this server. |
 | `thread_diagnostics_updated` | ⚠️ | Published for each network as its batch is produced, gated as the reference gates it: `in_progress` as nodes arrive, then complete, or empty for a network with no REST Border Router. Not yet run against a physical one. |
 | `network_topology_updated` | ✅ | Published when a node change moves the graph — a node added or removed, one coming or going, or a poll bringing back different Thread or Wi-Fi diagnostics. A rebuild that produces the same graph is not announced, and `collected_at` is excluded from that comparison so a rebuild alone is not a change. |
-| `webrtc_callback` | ⚠️ | Raised for each of the four commands a camera invokes on the hosted `WebRTCTransportRequestor`: `offer`, `answer`, `ice_candidates` and `end`, carrying the session id, node, endpoint and fabric index, and the `data` object the reference's model defines for that type. The endpoint is the camera's. Run against a virtual camera only. |
+| `webrtc_callback` | ⚠️ | Raised for each of the four commands a camera invokes on the hosted `WebRTCTransportRequestor`: `offer`, `answer`, `ice_candidates` and `end`. Those of a session opened with `camera_start_stream` go to its connection alone, and never before the response that names the session. An answer is narrowed to the media directions of its offer. |
+| `camera_session_ended` | ⚠️ | To the client of the session, unless it ended it itself: by another client, the camera, its restart, or the removal of the node. |
+| `camera_stream_evicted` | ⚠️ | A stream was freed to make room for another. |
 
-Event gating matches the reference: nothing is delivered before
-`start_listening`, and the Thread, topology and WebRTC events additionally
-require the connection to have issued the corresponding command — which latches
-even when that command returns an error.
+Event gating matches the reference. Nothing is delivered before
+`start_listening`, and the Thread and topology events additionally require the
+connection to have issued the corresponding command — which latches even when
+that command returns an error. The events of cameras and of a client's own
+subscriptions need no `start_listening`, only one of their commands.
 
 ## Time synchronization
 
@@ -289,33 +293,22 @@ runs that would prove the rest are in
    Note that a Matter update is not the same thing as a vendor update: a device
    can be current in the ledger while the vendor's own app offers newer
    firmware over its own channel, which Matter cannot see.
-7. **WebRTC signalling has never met a real camera**, and Home Assistant does not
-   use it: its camera needs schema 14. It has met two virtual
-   ones that do the signalling and no video: one of matter.js, and the one of
-   rs-matter in `server/tests/device.rs`. Against the first, offers and answers
-   of 300 bytes to 20 KB went both ways as they do with matterjs-server 1.6.2,
-   ICE candidates and the end of a session too. Matter cameras are rare;
-   connectedhomeip's `camera-app` is the next thing to verify this against.
+7. **No real camera has been used.** The commands have met a virtual one of
+   matter.js, which keeps streams and sessions and answers offers but has no
+   video, next to matterjs-server 1.6.2: both asked the camera for the same
+   streams with the same values, and told the client the same. Signalling also
+   ran against one of rs-matter, in `server/tests/device.rs`. Matter cameras are
+   rare; connectedhomeip's `camera-app` is the next thing to verify this against.
 
-   Matter allows these commands over TCP only, whatever their size, and so does
-   this server: the registry marks them, `device_command` included. A device
-   that does not take TCP is an error. Known limits:
+   Matter allows most of these commands over TCP only, whatever their size, and
+   so does this server: the registry marks them, `device_command` included. A
+   device that does not take TCP is an error. Known limits:
 
-   - A message is 32 KB at most, and 64 KB with the reference. Session
-     descriptions fit; a snapshot may not. The limit is rs-matter's
-     `large-buffers-*` feature, which costs processor time on every packet.
    - Eight devices can be connected over TCP at once, and a camera stays
      connected once it has been used. Commands to a ninth time out, and hold up
      those to other devices for seconds (`TCP_PEERS` in `server.rs`).
    - The first command to a camera takes a second or two longer, to find it
      again and to open a session over TCP next to the one over UDP.
-   - The reference holds back a callback for a session until the camera has
-     answered the command that starts it. Here a client may see the callback
-     first.
-   - On a node with several cameras, a callback for a new session names the
-     first of them until the node has reported the session.
-   - The reference corrects the media directions of an answer that its offer does
-     not allow. Here an answer is relayed as it is.
 
    Media itself never touches this server; the reference relays signalling
    only, as does this.
@@ -384,16 +377,19 @@ real button, sleepy sensor or updating device has been tried.** Entries marked
 | `get_icd_state` | `awake` true after a check-in, and false once the active period was over. **fixed** — `next_expected_checkin` named a time for a device that would not check in |
 | `resync_icd`, `unregister_icd` | A check-in with the new key was read; after unregistering, none came |
 
+| `camera_*` | 157 answers, requests to the camera and events compared with matterjs-server 1.6.2, in `conformance/`: sessions shared and ended by either side, a camera that refuses or is full, evictions that were needed or not, privacy, pictures up to 60 kB |
+
 ## Verifying
 
 ```bash
 cargo test --manifest-path server/Cargo.toml
 ```
 
-487 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
+605 tests: protocol models and envelopes, TLV↔JSON round trips, the cluster and
 wire-naming registry, the SPAKE2+ verifier against the Matter test vector, the
 mDNS browser's message parsing, the update-ledger rules, storage and restart
-recovery, every command handler, 12 matterjs-server import tests that build a
+recovery, every command handler, camera streams and sessions against a made-up
+camera, 12 matterjs-server import tests that build a
 source directory from real certificates and adopt it, 23 end-to-end contract
 tests over a real WebSocket (including the HTTP endpoints), and two that open a
 Matter exchange against the responder over a real round-trip — one on each

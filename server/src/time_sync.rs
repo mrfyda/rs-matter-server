@@ -199,7 +199,7 @@ async fn sync(
 /// because it holds a better source — would decline again a minute later, so
 /// only a node that could not be *reached* stays due.
 async fn sync_node(
-    context: &Arc<ServerContext>,
+    context: &ServerContext,
     node: &MatterNodeData,
     endpoints: &[u16],
     granularity: u64,
@@ -244,6 +244,17 @@ async fn sync_node(
         }
     }
     done
+}
+
+/// Send a node the time now, whether time synchronization is on or not. Returns
+/// whether it was sent.
+pub async fn set_clock(context: &ServerContext, node_id: u64) -> bool {
+    let (Some(node), Some(granularity)) = (context.nodes.get(node_id), host_clock().granularity())
+    else {
+        return false;
+    };
+    let endpoints = time_sync_endpoints(&node);
+    !endpoints.is_empty() && sync_node(context, &node, &endpoints, granularity).await
 }
 
 fn is_unreachable(error: &crate::protocol::error::ApiError) -> bool {

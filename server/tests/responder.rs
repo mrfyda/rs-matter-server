@@ -72,15 +72,19 @@ fn context() -> Arc<ServerContext> {
 /// An ephemeral port for a Matter stack to answer on, over both transports.
 ///
 /// Bound before the stack that will own it, so the port is known to the test
-/// without having to ask the thread for it afterwards — and bound on UDP
-/// first, since TCP can then be asked for the same number.
+/// without having to ask the thread for it afterwards.
 fn matter_sockets() -> (UdpSocket, TcpListener, u16) {
-    let socket = UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
-        .expect("an ephemeral UDP port");
-    let port = socket.local_addr().unwrap().port();
-    let listener = TcpListener::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0))
-        .expect("the same port for TCP");
-    (socket, listener, port)
+    // A port that is free for UDP may be taken for TCP.
+    for _ in 0..20 {
+        let socket = UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+            .expect("an ephemeral UDP port");
+        let port = socket.local_addr().unwrap().port();
+        let address = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
+        if let Ok(listener) = TcpListener::bind(address) {
+            return (socket, listener, port);
+        }
+    }
+    panic!("no port is free for both transports");
 }
 
 /// A server: its transport and its responder, on their own thread, for the

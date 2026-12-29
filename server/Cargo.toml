@@ -4,7 +4,7 @@ name = "rs-matter-server"
 # from every commit that lands on main and their patch number comes from the tag
 # history; bumping this is how a minor or major release is made. See "Releases"
 # in docs/DEVELOPMENT.md.
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.91"
 license = "Apache-2.0"
@@ -87,14 +87,14 @@ test-support = []
 # container — the built-in responder is used, and pulling in `astro-dnssd`
 # there would mean linking against Avahi's compatibility library for no reason.
 #
-# `large-buffers-32768` is what the session description of a camera needs.
-# rs-matter clears a buffer of that size for every packet, so a larger one costs
-# processor time on all of them.
+# `large-buffers-65536` is what a camera's snapshot needs: Matter allows 64,000
+# bytes over TCP. rs-matter clears a buffer of that size for every packet, which
+# takes a quarter more processor time per request than 32768 does.
 [target.'cfg(target_os = "macos")'.dependencies]
-rs-matter = { version = "0.5.1", features = ["std", "async-io", "astro-dnssd", "max-sessions-32", "max-fabrics-8", "large-buffers-32768"] }
+rs-matter = { version = "0.5.1", features = ["std", "async-io", "astro-dnssd", "max-sessions-32", "max-fabrics-8", "large-buffers-65536"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-rs-matter = { version = "0.5.1", features = ["std", "async-io", "max-sessions-32", "max-fabrics-8", "large-buffers-32768"] }
+rs-matter = { version = "0.5.1", features = ["std", "async-io", "max-sessions-32", "max-fabrics-8", "large-buffers-65536"] }
 
 [dev-dependencies]
 rs-matter-server = { path = ".", features = ["test-support"] }

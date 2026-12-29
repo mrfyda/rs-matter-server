@@ -1,6 +1,6 @@
-//! One operation at a time per node, in the order they were asked for.
+//! One at a time for the same thing, in the order they asked.
 //!
-//! rs-matter refuses a sixth exchange with a node instead of queueing it, and a
+//! It is there for operations on a node: rs-matter refuses a sixth exchange with a node instead of queueing it, and a
 //! node that is out of them closes the session. Two at once can also swap: if
 //! the first packet of "on" is lost, "off" gets there before it.
 
@@ -20,25 +20,30 @@ pub enum Lane {
     Full,
 }
 
-type Key = (u64, Lane);
-
-#[derive(Default)]
-pub struct Turns {
+/// `Key` is what there is one turn for at a time.
+pub struct Turns<Key> {
     /// Who has the turn, and who is waiting behind them.
     queues: Mutex<BTreeMap<Key, VecDeque<Sender<()>>>>,
 }
 
+impl<Key> Default for Turns<Key> {
+    fn default() -> Self {
+        Self {
+            queues: Mutex::default(),
+        }
+    }
+}
+
 /// Held for as long as an operation runs.
-pub struct Turn {
-    turns: Arc<Turns>,
+pub struct Turn<Key: Ord + Copy> {
+    turns: Arc<Turns<Key>>,
     key: Key,
     given: Receiver<()>,
     held: bool,
 }
 
-impl Turns {
-    pub async fn take(self: &Arc<Self>, node_id: u64, lane: Lane) -> Turn {
-        let key = (node_id, lane);
+impl<Key: Ord + Copy> Turns<Key> {
+    pub async fn take(self: &Arc<Self>, key: Key) -> Turn<Key> {
         let (give, given) = async_channel::bounded(1);
         {
             let mut queues = self.queues.lock().unwrap();
@@ -75,7 +80,7 @@ impl Turns {
     }
 }
 
-impl Drop for Turn {
+impl<Key: Ord + Copy> Drop for Turn<Key> {
     fn drop(&mut self) {
         // Given but not yet noticed counts: nobody else would pass it on.
         if self.held || self.given.try_recv().is_ok() {
@@ -93,14 +98,14 @@ mod tests {
     fn turns_are_taken_in_order_and_per_node_and_lane() {
         block_on(async {
             let turns = Arc::new(Turns::default());
-            let first = turns.take(1, Lane::Client).await;
-            let mut second = Box::pin(turns.take(1, Lane::Client));
-            let mut third = Box::pin(turns.take(1, Lane::Client));
+            let first = turns.take((1, Lane::Client)).await;
+            let mut second = Box::pin(turns.take((1, Lane::Client)));
+            let mut third = Box::pin(turns.take((1, Lane::Client)));
             assert!(poll_once(&mut second).await.is_none());
             assert!(poll_once(&mut third).await.is_none());
 
-            turns.take(2, Lane::Client).await;
-            turns.take(1, Lane::Background).await;
+            turns.take((2, Lane::Client)).await;
+            turns.take((1, Lane::Background)).await;
 
             drop(first);
             assert!(poll_once(&mut third).await.is_none());
@@ -115,10 +120,10 @@ mod tests {
     fn whoever_gives_up_holds_up_nobody() {
         block_on(async {
             let turns = Arc::new(Turns::default());
-            let first = turns.take(1, Lane::Client).await;
-            let mut waiting = Box::pin(turns.take(1, Lane::Client));
-            let mut given = Box::pin(turns.take(1, Lane::Client));
-            let mut last = Box::pin(turns.take(1, Lane::Client));
+            let first = turns.take((1, Lane::Client)).await;
+            let mut waiting = Box::pin(turns.take((1, Lane::Client)));
+            let mut given = Box::pin(turns.take((1, Lane::Client)));
+            let mut last = Box::pin(turns.take((1, Lane::Client)));
             for turn in [&mut waiting, &mut given, &mut last] {
                 assert!(poll_once(turn).await.is_none());
             }

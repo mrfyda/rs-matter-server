@@ -20,8 +20,13 @@ pub enum EventClass {
     ThreadDiagnostics,
     /// Requires the connection to have issued `get_network_topology`.
     NetworkTopology,
-    /// Requires the connection to have issued a WebRTC command.
+    // The rest come to a connection whether it is listening or not.
+    /// Requires the connection to have issued a command that signals.
     WebRtc,
+    /// Requires the connection to have issued a `camera_*` command.
+    Camera,
+    /// Goes to the one connection that opened the subscription.
+    ClientSubscription,
 }
 
 /// An event plus its delivery class.
@@ -29,6 +34,10 @@ pub enum EventClass {
 pub struct Event {
     pub class: EventClass,
     pub payload: Value,
+    /// The only connection to get it, if it is not for all.
+    pub only: Option<u64>,
+    /// The connection that asked for what happened, and has its answer.
+    pub except: Option<u64>,
     text: String,
 }
 
@@ -42,6 +51,17 @@ impl Event {
             class,
             text: payload.to_string(),
             payload,
+            only: None,
+            except: None,
+        }
+    }
+
+    /// Limit the event to one connection, if one is given, and leave out another.
+    pub fn limited(self, only: Option<u64>, except: Option<u64>) -> Self {
+        Self {
+            only,
+            except,
+            ..self
         }
     }
 
@@ -123,6 +143,27 @@ impl Event {
     pub fn webrtc_callback(data: Value) -> Self {
         Self::new(EventClass::WebRtc, "webrtc_callback", data)
     }
+
+    /// Something about a camera, under the name that clients know it by.
+    pub fn camera(name: &str, data: Value) -> Self {
+        Self::new(EventClass::Camera, name, data)
+    }
+
+    /// `subscription` is its node, and the id that the node gave it.
+    pub fn subscription_report(subscription: (u64, u32), only: u64, mut report: Value) -> Self {
+        (report["node_id"], report["subscription_id"]) =
+            (subscription.0.into(), subscription.1.into());
+        Self::of_subscription("subscription_report", only, report)
+    }
+
+    pub fn subscription_ended((node_id, id): (u64, u32), only: u64) -> Self {
+        let data = json!({ "node_id": node_id, "subscription_id": id });
+        Self::of_subscription("subscription_ended", only, data)
+    }
+
+    fn of_subscription(name: &str, only: u64, data: Value) -> Self {
+        Self::new(EventClass::ClientSubscription, name, data).limited(Some(only), None)
+    }
 }
 
 /// Wire models are infallible to serialize; a failure here would mean a model
@@ -137,10 +178,12 @@ fn to_value<T: Serialize>(value: &T) -> Value {
 /// issuing it is what proves the client understands the event.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EventSubscriptions {
+    pub connection_id: u64,
     pub listening: bool,
     pub thread_diagnostics: bool,
     pub network_topology: bool,
     pub webrtc: bool,
+    pub camera: bool,
 }
 
 impl EventSubscriptions {
@@ -152,20 +195,30 @@ impl EventSubscriptions {
                 self.thread_diagnostics = true
             }
             "get_network_topology" => self.network_topology = true,
-            "send_webrtc_provider_command" => self.webrtc = true,
             _ => {}
         }
+        self.camera |= command.starts_with("camera_");
+        self.webrtc |= matches!(
+            command,
+            "send_webrtc_provider_command"
+                | "camera_start_stream"
+                | "camera_provide_answer"
+                | "camera_provide_ice_candidates"
+        );
     }
 
     pub fn accepts(&self, event: &Event) -> bool {
-        if !self.listening {
+        let own = Some(self.connection_id);
+        if (event.only.is_some() && event.only != own) || event.except == own {
             return false;
         }
         match event.class {
-            EventClass::Always => true,
-            EventClass::ThreadDiagnostics => self.thread_diagnostics,
-            EventClass::NetworkTopology => self.network_topology,
+            EventClass::Always => self.listening,
+            EventClass::ThreadDiagnostics => self.listening && self.thread_diagnostics,
+            EventClass::NetworkTopology => self.listening && self.network_topology,
             EventClass::WebRtc => self.webrtc,
+            EventClass::Camera => self.camera,
+            EventClass::ClientSubscription => true,
         }
     }
 }
@@ -190,6 +243,36 @@ mod tests {
     fn nothing_is_delivered_before_start_listening() {
         let subscriptions = EventSubscriptions::default();
         assert!(!subscriptions.accepts(&Event::node_removed(1)));
+    }
+
+    #[test]
+    fn a_report_goes_to_the_connection_that_subscribed_and_no_other() {
+        let report = Event::subscription_report((1, 7), 5, json!({ "events": [] }));
+        assert_eq!(
+            report.payload["data"],
+            json!({ "events": [], "node_id": 1, "subscription_id": 7 })
+        );
+        let connection = |connection_id| EventSubscriptions {
+            connection_id,
+            ..EventSubscriptions::default()
+        };
+        assert!(connection(5).accepts(&report));
+        assert!(!connection(6).accepts(&report));
+    }
+
+    #[test]
+    fn camera_events_need_a_camera_command_and_no_listening() {
+        let mut connection = EventSubscriptions {
+            connection_id: 5,
+            ..EventSubscriptions::default()
+        };
+        let signal = Event::webrtc_callback(json!({}));
+        let evicted = Event::camera("camera_stream_evicted", json!({}));
+        connection.observe_command("send_webrtc_provider_command");
+        assert!(connection.accepts(&signal) && !connection.accepts(&evicted));
+        connection.observe_command("camera_snapshot");
+        assert!(connection.accepts(&evicted));
+        assert!(!connection.accepts(&evicted.limited(None, Some(5))));
     }
 
     #[test]

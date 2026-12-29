@@ -1,12 +1,13 @@
 //! One client connection: the WebSocket lifecycle and the OTA upload endpoint.
 
 use std::future::{pending, Future};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_tungstenite::tungstenite::Message;
-use futures_lite::future::{or, poll_once};
+use futures_lite::future::{or, poll_once, zip};
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures_lite::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -80,7 +81,10 @@ where
     };
 
     let connection_id = next_connection_id();
-    let mut subscriptions = EventSubscriptions::default();
+    let mut subscriptions = EventSubscriptions {
+        connection_id,
+        ..EventSubscriptions::default()
+    };
     // Subscribe before the greeting so no event is missed between the two.
     let events = context.events.subscribe();
 
@@ -137,13 +141,8 @@ where
                 if text.trim().is_empty() {
                     continue;
                 }
-                let mut request = Box::pin(handle_request(
-                    &text,
-                    &context,
-                    connection_id,
-                    &peer,
-                    &mut subscriptions,
-                ));
+                let mut request =
+                    handle_request(&text, &context, connection_id, &peer, &mut subscriptions);
                 // Most requests need no device and finish here, which answers
                 // them in the order they arrived.
                 match poll_once(&mut request).await {
@@ -189,7 +188,11 @@ where
     // still has to be recorded.
     drop(websocket);
     drop(events);
-    while running.next().await.is_some() {}
+    let finish = async { while running.next().await.is_some() {} };
+    let release = crate::camera::start::release(&context, Some(connection_id));
+    zip(release, finish).await;
+    // Only now: one may have been opened by what was still running.
+    context.client_subscriptions.close_connection(connection_id);
 }
 
 enum Next {
@@ -200,13 +203,16 @@ enum Next {
 
 /// Parse and envelope one request. What it opts the connection into takes
 /// effect at once; the command runs as the returned future is polled.
+///
+/// What a handler publishes when it finishes comes after its response: the
+/// client learns from that what the event is about.
 fn handle_request<'a>(
     text: &str,
     context: &'a ServerContext,
     connection_id: u64,
     peer: &'a str,
     subscriptions: &mut EventSubscriptions,
-) -> impl Future<Output = Value> + 'a {
+) -> Pin<Box<dyn Future<Output = Value> + 'a>> {
     let request = serde_json::from_str::<Value>(text)
         .ok()
         .map(|raw| Request::from_value(&raw));
@@ -216,7 +222,7 @@ fn handle_request<'a>(
         subscriptions.observe_command(command);
     }
 
-    async move {
+    Box::pin(async move {
         let Some(request) = request else {
             // There is no message id to correlate a malformed frame with, so the
             // error is reported against the empty id the protocol uses.
@@ -248,7 +254,7 @@ fn handle_request<'a>(
             log::info!("{}: {} failed: {}", peer, command, error);
         }
         response_envelope(&request.message_id, result)
-    }
+    })
 }
 
 /// The OTA upload endpoint, plus the errors for everything else.

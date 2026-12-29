@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod message;
 pub mod model;
+pub mod node_ids;
 pub mod paths;
 
 pub use error::{ApiError, ApiResult, ErrorCode};

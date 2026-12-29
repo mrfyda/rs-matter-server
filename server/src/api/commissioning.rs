@@ -6,13 +6,14 @@ use rs_matter::pairing::qr::{no_optional_data, CommFlowType, QrPayload};
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::transport::network::mdns::CommissionableFilter;
 use rs_matter::BasicCommData;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 use crate::matter::actor::CommissionTarget;
 use crate::matter::clusters::FieldKind;
 use crate::matter::commissioning::{
-    parse_pairing_code, NetworkCredentials, ThreadCredentials, WifiCredentials,
+    decode_setup_code, parse_pairing_code, NetworkCredentials, SetupCode, SetupCodeForm,
+    ThreadCredentials, WifiCredentials, FORBIDDEN_PASSCODES,
 };
 use crate::matter::spake2p_verifier::{DEFAULT_ITERATIONS, MAX_SALT_LEN};
 use crate::matter::tlv_json::TlvNode;
@@ -50,10 +51,7 @@ pub async fn commission_with_code(args: &Args, context: CallContext<'_>) -> ApiR
     let code = args.req_str("code")?;
     let network_only = args.bool_or("network_only", false)?;
     let reach_by = reach_by(args)?;
-    let pairing = parse_pairing_code(code).map_err(|error| ApiError {
-        reason: Some(CommissionFailure::InvalidPayload),
-        ..error
-    })?;
+    let pairing = parse_pairing_code(code)?;
 
     // A device already on the network is found over mDNS, which is quicker
     // and needs no radio, so that is always tried first. Bluetooth is the
@@ -110,6 +108,54 @@ pub async fn commission_with_code(args: &Args, context: CallContext<'_>) -> ApiR
             return Err(error);
         }
     }
+}
+
+/// Decode a pairing code as `commission_with_code` does, without looking for
+/// the device.
+pub fn parse_onboarding_payload(args: &Args) -> ApiResult {
+    let decoded = decode_setup_code(args.req_str("code")?)?;
+    let ids = |wire: &mut Value, code: &SetupCode| {
+        for (name, id) in [
+            ("vendor_id", code.vendor_id),
+            ("product_id", code.product_id),
+        ] {
+            if let Some(id) = id {
+                wire[name] = id.into();
+            }
+        }
+    };
+    let mut payloads = Vec::with_capacity(decoded.len());
+    for code in &decoded {
+        let passcode = code.pairing.passcode;
+        let mut wire = match code.form {
+            SetupCodeForm::Manual {
+                short_discriminator,
+            } => {
+                let mut wire = json!({
+                    "type": "manual",
+                    "short_discriminator": short_discriminator,
+                    "setup_pin_code": passcode,
+                });
+                ids(&mut wire, code);
+                return Ok(wire);
+            }
+            SetupCodeForm::Qr {
+                version,
+                flow_type,
+                discovery_capabilities,
+                discriminator,
+            } => json!({
+                "version": version,
+                "flow_type": flow_type,
+                "discovery_capabilities": discovery_capabilities,
+                "discriminator": discriminator,
+                "setup_pin_code": passcode,
+            }),
+        };
+        ids(&mut wire, code);
+        payloads.push(wire);
+    }
+    Ok(json!({ "type": "qr", "payloads": payloads }))
 }
 
 /// When a device is to be found and a session set up with it, if the client
@@ -541,6 +587,11 @@ fn discovery_filter(args: &Args) -> Result<CommissionableFilter, ApiError> {
 
     if let Some(filter_type) = args.u64("filter_type")? {
         let value = args.u64("filter")?;
+        if value.is_none() && (1..=4).contains(&filter_type) {
+            return Err(ApiError::invalid_args(format!(
+                "filter_type {filter_type} needs a filter"
+            )));
+        }
         match filter_type {
             // 0 is "no filter"; the value, if any, is ignored.
             0 => {}
@@ -577,12 +628,6 @@ fn discovery_filter(args: &Args) -> Result<CommissionableFilter, ApiError> {
     Ok(filter)
 }
 
-/// Passcodes the Matter spec forbids, because they are trivially guessable.
-const FORBIDDEN_PASSCODES: &[u32] = &[
-    0, 11111111, 22222222, 33333333, 44444444, 55555555, 66666666, 77777777, 88888888, 99999999,
-    12345678, 87654321,
-];
-
 fn random_passcode() -> u32 {
     use rand_core_10::{Rng, UnwrapErr};
     loop {
@@ -611,7 +656,6 @@ mod tests {
     use super::*;
     use crate::api::tests_support::{call, test_context_with_fabric};
     use futures_lite::future::block_on;
-    use serde_json::json;
 
     #[test]
     fn a_missing_code_is_an_argument_error() {
@@ -619,6 +663,7 @@ mod tests {
         let error = block_on(commission_with_code(&Args::default(), call(&context))).unwrap_err();
         assert_eq!(error.code.as_i64(), 8);
         assert!(error.details.contains("Missing code"));
+        assert_eq!(error.reason, None);
     }
 
     #[test]
@@ -717,6 +762,31 @@ mod tests {
         assert_eq!(told(Timeout, Other), "bluetooth");
     }
 
+    /// The examples are the reference's, and chip-tool's code with a vendor.
+    #[test]
+    fn a_pairing_code_is_decoded_without_a_device() {
+        let decode = |code: &str| parse_onboarding_payload(&Args::new(json!({ "code": code })));
+        let qr = json!({ "version": 0, "vendor_id": 65521, "product_id": 32768, "flow_type": 0,
+            "discovery_capabilities": 4, "discriminator": 3840, "setup_pin_code": 20202021 });
+        assert_eq!(
+            decode("MT:Y.K90AFN00KA0648G00").unwrap(),
+            json!({ "type": "qr", "payloads": [qr] })
+        );
+        assert_eq!(
+            decode("MT:Y.K90AFN00KA0648G00*Y.K90AFN00KA0648G00").unwrap()["payloads"],
+            json!([qr, qr])
+        );
+        assert_eq!(
+            decode("3497-011-2332").unwrap(),
+            json!({ "type": "manual", "short_discriminator": 15, "setup_pin_code": 20202021 })
+        );
+        for undecodable in ["", "MT:", "MT:GARBAGE", "34970112333", "123"] {
+            let error = decode(undecodable).unwrap_err();
+            assert_eq!(error.code.as_i64(), 8, "{undecodable}");
+            assert_eq!(error.reason, Some(CommissionFailure::InvalidPayload));
+        }
+    }
+
     #[test]
     fn filter_types_map_onto_the_right_filter_field() {
         let short =
@@ -745,6 +815,8 @@ mod tests {
         let error =
             discovery_filter(&Args::new(json!({ "filter_type": 9, "filter": 1 }))).unwrap_err();
         assert!(error.details.contains("Unsupported filter_type"));
+        let without = discovery_filter(&Args::new(json!({ "filter_type": 4 }))).unwrap_err();
+        assert_eq!(without.code.as_i64(), 8);
     }
 
     #[test]

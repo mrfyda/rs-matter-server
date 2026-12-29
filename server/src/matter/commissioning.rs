@@ -20,7 +20,7 @@ use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::onboard::{CommissionOptions, Commissioner};
-use rs_matter::pairing::qr::QrPayload;
+use rs_matter::pairing::qr::{QrPayload, QR_PREFIX};
 use rs_matter::sc::ExchangeInitiator;
 use rs_matter::tlv::OctetStr;
 use rs_matter::transport::exchange::Exchange;
@@ -94,40 +94,126 @@ pub struct CommissionOutcome {
     pub device_fabric_index: u8,
 }
 
-/// Parse a QR (`MT:`) or manual pairing code.
+/// One device as its setup code describes it. An id of 0 says nothing, and is
+/// `None`.
+#[derive(Clone, Debug)]
+pub struct SetupCode {
+    pub pairing: PairingInfo,
+    pub vendor_id: Option<u16>,
+    pub product_id: Option<u16>,
+    pub form: SetupCodeForm,
+}
+
+#[derive(Clone, Debug)]
+pub enum SetupCodeForm {
+    Qr {
+        version: u8,
+        flow_type: u8,
+        discovery_capabilities: u8,
+        discriminator: u16,
+    },
+    Manual {
+        short_discriminator: u8,
+    },
+}
+
+impl SetupCode {
+    /// Refuses what no device may have (Matter Core § 5.1.7.1 and § 2.5.2).
+    fn checked(
+        pairing: PairingInfo,
+        (vendor_id, product_id): (u16, u16),
+        form: SetupCodeForm,
+    ) -> Result<Self, ApiError> {
+        const LAST_VENDOR: u16 = 0xFFF4;
+        let stated = |id: u16| (id != 0).then_some(id);
+        if FORBIDDEN_PASSCODES.contains(&pairing.passcode) || pairing.passcode > 99_999_998 {
+            return Err(undecodable("its passcode is not valid"));
+        }
+        if vendor_id > LAST_VENDOR || (vendor_id != 0 && product_id == 0) {
+            return Err(undecodable("its vendor and product ids are not valid"));
+        }
+        Ok(Self {
+            pairing,
+            vendor_id: stated(vendor_id),
+            product_id: stated(product_id),
+            form,
+        })
+    }
+}
+
+/// Passcodes the Matter spec forbids, because they are trivially guessable.
+pub const FORBIDDEN_PASSCODES: &[u32] = &[
+    0, 11111111, 22222222, 33333333, 44444444, 55555555, 66666666, 77777777, 88888888, 99999999,
+    12345678, 87654321,
+];
+
+fn undecodable(why: impl std::fmt::Display) -> ApiError {
+    ApiError {
+        reason: Some(CommissionFailure::InvalidPayload),
+        ..ApiError::invalid_args(format!("Invalid pairing code: {why}"))
+    }
+}
+
+/// Parse a QR (`MT:`) or manual pairing code into the device to look for. Of
+/// several devices in one QR code, that is the first.
 pub fn parse_pairing_code(code: &str) -> Result<PairingInfo, ApiError> {
+    Ok(decode_setup_code(code)?.remove(0).pairing)
+}
+
+/// Every device in a QR (`MT:`) or manual pairing code: at least one.
+pub fn decode_setup_code(code: &str) -> Result<Vec<SetupCode>, ApiError> {
     let code = code.trim();
-    if code.is_empty() {
-        return Err(ApiError::invalid_args("Missing code"));
+    if let Some(payloads) = code.strip_prefix(QR_PREFIX) {
+        return payloads.split('*').map(decode_qr_payload).collect();
     }
+    decode_manual_code(code).map(|decoded| vec![decoded])
+}
 
-    if let Some(rest) = code.strip_prefix("MT:") {
-        let _ = rest;
-        let mut buf = [0u8; 256];
-        let payload = QrPayload::parse(code, &mut buf).map_err(|e| {
-            ApiError::invalid_args(format!("Invalid QR pairing code: {:?}", e.code()))
-        })?;
-        return Ok(PairingInfo {
-            passcode: payload.passcode(),
-            filter: CommissionableFilter::for_qr_code(&payload),
-        });
+fn decode_qr_payload(payload: &str) -> Result<SetupCode, ApiError> {
+    let mut buf = [0u8; 256];
+    let payload = QrPayload::parse(&format!("{QR_PREFIX}{payload}"), &mut buf)
+        .map(|payload| {
+            SetupCode::checked(
+                PairingInfo {
+                    passcode: payload.passcode(),
+                    filter: CommissionableFilter::for_qr_code(&payload),
+                },
+                (payload.vid(), payload.pid()),
+                SetupCodeForm::Qr {
+                    version: payload.version(),
+                    flow_type: payload.comm_flow() as u8,
+                    discovery_capabilities: payload.discovery_capabilities().bits(),
+                    discriminator: payload.discriminator(),
+                },
+            )
+        })
+        .map_err(|e| undecodable(format!("{:?}", e.code())))??;
+    match payload.form {
+        SetupCodeForm::Qr { version, .. } if version != 0 => {
+            Err(undecodable(format!("its version is {version}")))
+        }
+        _ => Ok(payload),
     }
+}
 
+fn decode_manual_code(code: &str) -> Result<SetupCode, ApiError> {
     let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() != code.chars().filter(|c| !matches!(c, '-' | ' ')).count() {
-        return Err(ApiError::invalid_args(format!(
-            "Unrecognized pairing code format: {}",
-            code
-        )));
+        return Err(undecodable("it has other characters than digits"));
     }
 
-    let payload = QrPayload::parse_pairing_code(&digits).map_err(|e| {
-        ApiError::invalid_args(format!("Invalid manual pairing code: {:?}", e.code()))
-    })?;
-    Ok(PairingInfo {
-        passcode: payload.passcode(),
-        filter: CommissionableFilter::for_pairing_code(&payload),
-    })
+    let payload = QrPayload::parse_pairing_code(&digits)
+        .map_err(|e| undecodable(format!("{:?}", e.code())))?;
+    SetupCode::checked(
+        PairingInfo {
+            passcode: payload.passcode(),
+            filter: CommissionableFilter::for_pairing_code(&payload),
+        },
+        payload.vid_pid().unwrap_or_default(),
+        SetupCodeForm::Manual {
+            short_discriminator: payload.short_discriminator(),
+        },
+    )
 }
 
 /// Run PASE, AddNOC, CASE and CommissioningComplete against a device at a

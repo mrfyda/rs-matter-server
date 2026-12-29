@@ -6,6 +6,8 @@
 //! rs-matter. That is what lets the whole command surface be exercised by the
 //! contract tests without a radio.
 
+pub(crate) mod atomic;
+pub(crate) mod camera;
 pub(crate) mod commissioning;
 pub(crate) mod fabrics;
 pub(crate) mod icd;
@@ -13,11 +15,16 @@ pub(crate) mod interaction;
 pub(crate) mod network;
 pub(crate) mod nodes;
 pub(crate) mod ota;
+pub(crate) mod read;
 pub mod server_info;
+pub(crate) mod subscribe;
 pub(crate) mod webrtc;
+
+use serde_json::Value;
 
 use crate::protocol::error::{ApiError, ApiResult};
 use crate::protocol::message::Args;
+use crate::protocol::node_ids::Target;
 use crate::state::ServerContext;
 
 /// Per-request context: the shared state plus who is asking.
@@ -59,11 +66,19 @@ pub const COMMANDS: &[&str] = &[
     "commission_with_code",
     "commission_on_network",
     "open_commissioning_window",
+    "parse_onboarding_payload",
     "discover",
     "discover_commissionable_nodes",
+    "read",
     "read_attribute",
     "write_attribute",
+    "write_atomic_attribute",
     "device_command",
+    "batched_device_commands",
+    "subscribe",
+    "unsubscribe",
+    "enable_auto_subscription",
+    "disable_auto_subscription",
     "get_matter_fabrics",
     "remove_matter_fabric",
     "set_acl_entry",
@@ -79,10 +94,22 @@ pub const COMMANDS: &[&str] = &[
     "get_thread_diagnostics",
     "get_network_topology",
     "send_webrtc_provider_command",
+    "camera_get_capabilities",
+    "camera_start_stream",
+    "camera_stop_stream",
+    "camera_provide_answer",
+    "camera_provide_ice_candidates",
+    "camera_snapshot",
+    "camera_release_stream",
 ];
 
 /// Route a command to its handler.
 pub async fn dispatch(command: &str, args: &Args, context: CallContext<'_>) -> ApiResult {
+    if !matches!(args.raw(), Value::Null | Value::Object(_)) {
+        return Err(ApiError::invalid_args(format!(
+            "The args of {command} must be an object"
+        )));
+    }
     match command {
         // -- listening and server state ------------------------------------
         "start_listening" => nodes::start_listening(args, context).await,
@@ -116,14 +143,24 @@ pub async fn dispatch(command: &str, args: &Args, context: CallContext<'_>) -> A
         "open_commissioning_window" => {
             commissioning::open_commissioning_window(args, context).await
         }
+        "parse_onboarding_payload" => commissioning::parse_onboarding_payload(args),
         "discover" | "discover_commissionable_nodes" => {
             commissioning::discover(args, context).await
         }
 
         // -- interaction model ---------------------------------------------
+        "read" => read::read(args, context).await,
         "read_attribute" => interaction::read_attribute(args, context).await,
         "write_attribute" => interaction::write_attribute(args, context).await,
+        "write_atomic_attribute" => atomic::write_atomic_attribute(args, context).await,
         "device_command" => interaction::device_command(args, context).await,
+        "batched_device_commands" => interaction::batched_device_commands(args, context).await,
+
+        // -- subscriptions that clients open themselves --------------------
+        "subscribe" => subscribe::subscribe(args, context).await,
+        "unsubscribe" => subscribe::unsubscribe(args, context),
+        "enable_auto_subscription" => subscribe::enable_auto_subscription(args, context).await,
+        "disable_auto_subscription" => subscribe::disable_auto_subscription(args, context),
 
         // -- fabrics, ACLs and bindings ------------------------------------
         "get_matter_fabrics" => fabrics::get_matter_fabrics(args, context).await,
@@ -147,7 +184,14 @@ pub async fn dispatch(command: &str, args: &Args, context: CallContext<'_>) -> A
         "get_thread_diagnostics" => network::get_thread_diagnostics(args, context).await,
         "get_network_topology" => network::get_network_topology(args, context).await,
 
-        // -- WebRTC --------------------------------------------------------
+        // -- cameras -------------------------------------------------------
+        "camera_get_capabilities" => camera::get_capabilities(args, context).await,
+        "camera_start_stream" => camera::start_stream(args, context).await,
+        "camera_stop_stream" => camera::stop_stream(args, context).await,
+        "camera_provide_answer" => camera::provide_answer(args, context).await,
+        "camera_provide_ice_candidates" => camera::provide_ice_candidates(args, context).await,
+        "camera_snapshot" => camera::snapshot(args, context).await,
+        "camera_release_stream" => camera::release_stream(args, context).await,
         "send_webrtc_provider_command" => webrtc::send_provider_command(args, context).await,
 
         other => Err(ApiError::invalid_command(other)),
@@ -161,7 +205,7 @@ pub fn vendor_name(vendor_id: u16) -> Option<String> {
 
 /// Resolve a node id argument, rejecting one that names no known node.
 pub fn require_node(args: &Args, context: CallContext<'_>) -> Result<u64, ApiError> {
-    let node_id = args.req_u64("node_id")?;
+    let node_id = Target::node(args.req_u64("node_id")?)?;
     if !context.server.nodes.contains(node_id) {
         return Err(ApiError::node_not_exists(node_id));
     }
@@ -181,6 +225,23 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), COMMANDS.len(), "duplicate command name");
+    }
+
+    #[test]
+    fn args_are_an_object_or_left_out() {
+        let context = tests_support::test_context_with_fabric();
+        let info = |args| {
+            let args = Args::new(args);
+            futures_lite::future::block_on(dispatch(
+                "server_info",
+                &args,
+                tests_support::call(&context),
+            ))
+        };
+        assert!(info(Value::Null).is_ok());
+        assert!(info(serde_json::json!({})).is_ok());
+        let refused = info(serde_json::json!([1])).unwrap_err();
+        assert_eq!(refused.code.as_i64(), 8);
     }
 }
 

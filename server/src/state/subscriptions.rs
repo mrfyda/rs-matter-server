@@ -135,7 +135,7 @@ impl Registry {
 /// seconds, about what the reference allows, for a device that is always
 /// on. The long intervals belong to sleepy devices, which retransmit slowly,
 /// and those get a whole second interval.
-fn silent_after(max_interval: Duration) -> Duration {
+pub(super) fn silent_after(max_interval: Duration) -> Duration {
     const GRACE: Duration = Duration::from_secs(40);
     const SHORT: Duration = Duration::from_secs(120);
     if max_interval > SHORT {

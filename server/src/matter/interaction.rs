@@ -14,7 +14,7 @@ use rs_matter::crypto::Crypto;
 use rs_matter::error::ErrorCode;
 use rs_matter::im::{
     AttrPath, AttrResp, CmdResp, EventDataTimestamp, EventPath, EventResp, GenericPath,
-    IMStatusCode, ImClient, ReportDataResp, Status, SubscribeOutcome, TxOutcome,
+    IMStatusCode, ImClient, ReportDataResp, Status, TxOutcome,
 };
 use rs_matter::sc::case::CaseInitiator;
 use rs_matter::sc::ExchangeInitiator;
@@ -29,6 +29,7 @@ use crate::protocol::model::{AttributesData, MatterNodeEvent};
 use crate::protocol::paths::{format_path, ParsedPath};
 
 use super::clusters::{self, FieldKind};
+use super::read::ReadRequest;
 use super::tlv_json::{self, TlvNode};
 
 /// Status code the protocol reports for a successful write.
@@ -42,7 +43,7 @@ pub(crate) const TIMESTAMP_EPOCH: u8 = 1;
 /// Open a CASE exchange, translating the failure modes the protocol
 /// distinguishes: a node we cannot reach at all is "not resolving", a node that
 /// refuses the session is "not ready".
-async fn open<'a, C: Crypto>(
+pub(super) async fn open<'a, C: Crypto>(
     matter: &'a Matter<'a>,
     crypto: C,
     fabric_index: NonZeroU8,
@@ -137,14 +138,14 @@ fn reach_error(node_id: u64, error: rs_matter::error::Error) -> ApiError {
 
 /// The error for a request on a session that was there already. If it was never
 /// answered the node has gone since, or gone to sleep.
-fn no_answer(node_id: u64, context: &str, error: rs_matter::error::Error) -> ApiError {
+pub(super) fn no_answer(node_id: u64, context: &str, error: rs_matter::error::Error) -> ApiError {
     match error.code() {
         ErrorCode::RxTimeout | ErrorCode::TxTimeout => ApiError::node_not_resolving(node_id),
         _ => im_error(context, error),
     }
 }
 
-fn im_error(context: &str, error: impl Into<rs_matter::error::Error>) -> ApiError {
+pub(super) fn im_error(context: &str, error: impl Into<rs_matter::error::Error>) -> ApiError {
     ApiError::sdk(format!("{}: {:?}", context, error.into().code()))
 }
 
@@ -156,7 +157,7 @@ fn status_error(context: &str, status: &Status) -> ApiError {
     }
 }
 
-fn device_status(status: &Status) -> DeviceStatus {
+pub(super) fn device_status(status: &Status) -> DeviceStatus {
     DeviceStatus {
         status: status.status as u16,
         cluster_status: status.cluster_status.map(NonZeroU8::get),
@@ -225,101 +226,20 @@ pub async fn read_attributes<C: Crypto>(
     Ok(attributes)
 }
 
-/// What a device confirmed when it accepted a subscription, plus the snapshot
-/// it primed the subscription with.
+/// Subscribe to every attribute and event on a node.
 ///
-/// The priming report is a full read of everything subscribed, so establishing
-/// a subscription doubles as an interview — the caller gets the node's current
-/// state without a second round-trip.
-#[derive(Debug)]
-pub struct Subscription {
-    pub subscription_id: u32,
-    /// The longest the device may stay silent before it owes a report. It
-    /// chooses this, within the ceiling the request asked for.
-    pub max_interval_secs: u16,
-    pub attributes: AttributesData,
-    /// Every event the node still remembers.
-    pub events: Vec<MatterNodeEvent>,
-}
-
-/// Subscribe to every attribute on a node.
-///
-/// `keep_subscriptions` is deliberately *false*: this controller wants exactly
+/// Other subscriptions are deliberately *not* kept: this controller wants exactly
 /// one subscription per node, and a device that still holds one from a previous
 /// run of this server would otherwise keep pushing reports nothing here can
 /// match — while occupying one of the handful of subscription slots devices
 /// typically have. Asking the device to drop its others is how that is cleaned
 /// up, and it is safe because the slots being dropped are only those belonging
 /// to this controller on this fabric.
-pub async fn subscribe<C: Crypto>(
-    matter: &Matter<'_>,
-    crypto: C,
-    fabric_index: NonZeroU8,
-    node_id: u64,
-    min_interval_secs: u16,
-    max_interval_secs: u16,
-) -> Result<Subscription, ApiError> {
-    let paths = interview_paths();
-    let events = event_paths();
-    let exchange = open(matter, crypto, fabric_index, node_id).await?;
-    let mut sender = exchange
-        .subscribe_sender()
-        .await
-        .map_err(|e| im_error("subscribe exchange", e))?;
-
-    let mut chunk = loop {
-        match sender
-            .tx()
-            .await
-            .map_err(|e| no_answer(node_id, "subscribe request", e))?
-        {
-            TxOutcome::BuildRequest(builder) => {
-                sender = builder
-                    .keep_subs(false)
-                    .map_err(|e| im_error("subscribe keep", e))?
-                    .min_int_floor(min_interval_secs)
-                    .map_err(|e| im_error("subscribe min interval", e))?
-                    .max_int_ceil(max_interval_secs)
-                    .map_err(|e| im_error("subscribe max interval", e))?
-                    .attr_requests_from(&paths)
-                    .map_err(|e| im_error("subscribe path", e))?
-                    .event_requests_from(&events)
-                    .map_err(|e| im_error("subscribe event path", e))?
-                    .fabric_filtered(false)
-                    .map_err(|e| im_error("subscribe filter", e))?
-                    .end()
-                    .map_err(|e| im_error("subscribe build", e))?;
-            }
-            TxOutcome::GotResponse(chunk) => break chunk,
-        }
-    };
-
-    // The priming report arrives before the subscription is confirmed, in as
-    // many chunks as the node needs.
-    let mut attributes = AttributesData::new();
-    let mut events = Vec::new();
-    loop {
-        let response = chunk
-            .response()
-            .map_err(|e| im_error("subscribe report", e))?;
-        collect_attributes(&mut attributes, &response, &mut None)?;
-        events.extend(node_events(node_id, &response));
-
-        match chunk
-            .complete()
-            .await
-            .map_err(|e| im_error("subscribe priming", e))?
-        {
-            SubscribeOutcome::NextChunk(next) => chunk = next,
-            SubscribeOutcome::Established(established) => {
-                return Ok(Subscription {
-                    subscription_id: established.subscription_id,
-                    max_interval_secs: established.max_int,
-                    attributes,
-                    events,
-                })
-            }
-        }
+pub fn everything() -> ReadRequest {
+    ReadRequest {
+        attributes: interview_paths(),
+        events: event_paths(),
+        ..ReadRequest::default()
     }
 }
 
@@ -494,25 +414,34 @@ fn apply_attribute_entry(
     }
 }
 
-/// Write one attribute, returning the Interaction Model status the node
-/// reported. The protocol surfaces that number rather than turning a non-zero
-/// status into an error.
-///
-/// The argument list is long because an IM write is addressed by that many
-/// independent things; a parameter struct would relocate the list rather than
-/// shorten it.
-#[allow(clippy::too_many_arguments)]
+/// One attribute to write, on one endpoint or on every one that has it.
+#[derive(Clone, Debug)]
+pub struct WriteRequest {
+    pub endpoint: Option<u16>,
+    pub cluster: u32,
+    pub attribute: u32,
+    pub value: TlvNode,
+    /// Refuse the write unless the cluster still has this version.
+    pub data_version: Option<u32>,
+    pub timed_timeout_ms: Option<u16>,
+}
+
+/// Write an attribute, returning the Interaction Model status the node reported
+/// for each endpoint. The protocol surfaces that number rather than turning a
+/// non-zero status into an error.
 pub async fn write_attribute<C: Crypto>(
     matter: &Matter<'_>,
     crypto: C,
     fabric_index: NonZeroU8,
     node_id: u64,
-    endpoint: u16,
-    cluster: u32,
-    attribute: u32,
-    value: TlvNode,
-    timed_timeout_ms: Option<u16>,
-) -> Result<DeviceStatus, ApiError> {
+    request: &WriteRequest,
+) -> Result<Vec<(u16, DeviceStatus)>, ApiError> {
+    let timed_timeout_ms = request.timed_timeout_ms;
+    let path = AttrPath::from_gp(&GenericPath::new(
+        request.endpoint,
+        Some(request.cluster),
+        Some(request.attribute),
+    ));
     let exchange = open(matter, crypto, fabric_index, node_id).await?;
     let mut sender = exchange
         .write_sender(timed_timeout_ms)
@@ -525,37 +454,36 @@ pub async fn write_attribute<C: Crypto>(
             .map_err(|e| no_answer(node_id, "write request", e))?
         {
             TxOutcome::BuildRequest(builder) => {
-                sender = builder
-                    // Mandatory in `WriteRequestMessage`, and rs-matter's
-                    // builder does not insist: `write_requests()` may be
-                    // opened straight from the initial state, which silently
-                    // leaves the field off the wire. A device is entitled to
-                    // reject the whole action for it, and a real one does —
-                    // the Shelly plug answers `StatusResponse(0x80)`,
-                    // INVALID_ACTION, which rs-matter's client then reports
-                    // as the far less helpful `InvalidOpcode`.
-                    //
-                    // It must also agree with whether a `TimedRequest`
-                    // message preceded this one, or the device answers
-                    // TIMED_REQUEST_MISMATCH instead.
-                    .timed_request(timed_timeout_ms.is_some())
-                    .map_err(|e| im_error("write timed flag", e))?
-                    .write_requests()
-                    .map_err(|e| im_error("write requests", e))?
-                    .push()
-                    .map_err(|e| im_error("write entry", e))?
-                    .path(endpoint, cluster, attribute)
-                    .map_err(|e| im_error("write path", e))?
-                    // The MRP layer may rebuild the request, so this closure
-                    // must be deterministic; writing the same resolved node is.
-                    .data(|w| Ok(value.write(w, &TLVTag::Context(2))?))
-                    .map_err(|e| im_error("write value", e))?
-                    .end()
-                    .map_err(|e| im_error("write entry end", e))?
-                    .end()
-                    .map_err(|e| im_error("write array", e))?
-                    .end()
-                    .map_err(|e| im_error("write message", e))?;
+                let build = || -> Result<_, rs_matter::error::Error> {
+                    let entry = builder
+                        // Mandatory in `WriteRequestMessage`, and rs-matter's
+                        // builder does not insist: `write_requests()` may be
+                        // opened straight from the initial state, which silently
+                        // leaves the field off the wire. A device is entitled to
+                        // reject the whole action for it, and a real one does —
+                        // the Shelly plug answers `StatusResponse(0x80)`,
+                        // INVALID_ACTION, which rs-matter's client then reports
+                        // as the far less helpful `InvalidOpcode`.
+                        //
+                        // It must also agree with whether a `TimedRequest`
+                        // message preceded this one, or the device answers
+                        // TIMED_REQUEST_MISMATCH instead.
+                        .timed_request(timed_timeout_ms.is_some())?
+                        .write_requests()?
+                        .push()?;
+                    let entry = match request.data_version {
+                        Some(version) => entry.data_version(version)?.path_from(&path)?,
+                        None => entry.path_from(&path)?,
+                    };
+                    entry
+                        // The MRP layer may rebuild the request, so this closure
+                        // must be deterministic; writing the same resolved node is.
+                        .data(|w| Ok(request.value.write(w, &TLVTag::Context(2))?))?
+                        .end()?
+                        .end()?
+                        .end()
+                };
+                sender = build().map_err(|e| im_error("write build", e))?;
             }
             TxOutcome::GotResponse(handle) => break handle,
         }
@@ -564,16 +492,125 @@ pub async fn write_attribute<C: Crypto>(
     let response = handle
         .response()
         .map_err(|e| im_error("write response", e))?;
+    let mut answers: Vec<(u16, DeviceStatus)> = Vec::new();
     for entry in response.write_responses.iter() {
         let entry = entry.map_err(|e| im_error("write status", e))?;
-        if entry.status.status != IMStatusCode::Success {
-            return Ok(device_status(&entry.status));
+        let endpoint = entry.path.endpoint.or(request.endpoint).unwrap_or(0);
+        let status = device_status(&entry.status);
+        match answers.iter_mut().find(|(known, _)| *known == endpoint) {
+            // One endpoint is reported once, with its first failure.
+            Some((_, first)) if first.status == STATUS_SUCCESS => *first = status,
+            Some(_) => {}
+            None => answers.push((endpoint, status)),
         }
     }
-    Ok(DeviceStatus {
+    Ok(answers)
+}
+
+/// One command of a batch.
+#[derive(Clone, Debug)]
+pub struct BatchedCommand {
+    pub endpoint: u16,
+    pub cluster: u32,
+    pub command: u32,
+    pub payload: TlvNode,
+    pub response_kind: FieldKind,
+}
+
+/// What the device said to one command of a batch, and the response it gave.
+pub type BatchedAnswer = (DeviceStatus, Option<Value>);
+
+/// Invoke several commands in one request. An answer is `None` where the device
+/// said nothing to a command.
+pub async fn invoke_batch<C: Crypto>(
+    matter: &Matter<'_>,
+    crypto: C,
+    fabric_index: NonZeroU8,
+    node_id: u64,
+    commands: &[BatchedCommand],
+    timed_timeout_ms: Option<u16>,
+) -> Result<Vec<Option<BatchedAnswer>>, ApiError> {
+    let exchange = open(matter, crypto, fabric_index, node_id).await?;
+    let mut sender = exchange
+        .invoke_sender(timed_timeout_ms)
+        .await
+        .map_err(|e| no_answer(node_id, "invoke exchange", e))?;
+    let mut chunk = loop {
+        match sender
+            .tx()
+            .await
+            .map_err(|e| no_answer(node_id, "invoke request", e))?
+        {
+            TxOutcome::BuildRequest(builder) => {
+                let build = || -> Result<_, rs_matter::error::Error> {
+                    let mut requests = builder
+                        .suppress_response(false)?
+                        .timed_request(timed_timeout_ms.is_some())?
+                        .invoke_requests()?;
+                    for (index, command) in commands.iter().enumerate() {
+                        let entry = requests
+                            .push()?
+                            .path(command.endpoint, command.cluster, command.command)?
+                            .data(|w| Ok(command.payload.write(w, &TLVTag::Context(1))?))?;
+                        requests = match commands.len() {
+                            1 => entry.end()?,
+                            _ => entry.command_ref(index as u16)?.end()?,
+                        };
+                    }
+                    requests.end()?.end()
+                };
+                sender = build().map_err(|e| im_error("invoke build", e))?;
+            }
+            TxOutcome::GotResponse(chunk) => break chunk,
+        }
+    };
+
+    const SUCCESS: DeviceStatus = DeviceStatus {
         status: STATUS_SUCCESS,
         cluster_status: None,
-    })
+    };
+    let mut answers = vec![None; commands.len()];
+    // Without an answer to each, the device accepted them all.
+    let mut answered = false;
+    loop {
+        let response = chunk
+            .response()
+            .map_err(|e| im_error("invoke response", e))?;
+        let responses = response.and_then(|response| response.invoke_responses);
+        for entry in responses.iter().flat_map(|list| list.iter()) {
+            answered = true;
+            let (index, answer) = match entry.map_err(|e| im_error("invoke response entry", e))? {
+                CmdResp::Cmd(data) => {
+                    let index = usize::from(data.command_ref.unwrap_or(0));
+                    let kind = commands
+                        .get(index)
+                        .map_or(&FieldKind::Other, |command| &command.response_kind);
+                    let value = tlv_json::to_json_named(&data.data, kind)
+                        .map_err(|e| im_error("invoke response value", e))?;
+                    (index, (SUCCESS, Some(value)))
+                }
+                CmdResp::Status(status) => {
+                    let index = usize::from(status.command_ref.unwrap_or(0));
+                    (index, (device_status(&status.status), None))
+                }
+            };
+            if let Some(slot) = answers.get_mut(index) {
+                *slot = Some(answer);
+            }
+        }
+        match chunk
+            .complete()
+            .await
+            .map_err(|e| im_error("invoke completion", e))?
+        {
+            Some(next) => chunk = next,
+            None => break,
+        }
+    }
+    if !answered {
+        answers.fill(Some((SUCCESS, None)));
+    }
+    Ok(answers)
 }
 
 /// Invoke a command.
