@@ -11,7 +11,9 @@ pub const IMAGE_CODECS: Names = &["JPEG", "HEIC"];
 pub const STREAM_USAGES: Names = &["Internal", "Recording", "Analysis", "LiveView"];
 pub const TALK_SUPPORT: Names = &["NotSupported", "HalfDuplex", "FullDuplex"];
 
+#[cfg(test)]
 pub const H264: u32 = 0;
+#[cfg(test)]
 pub const H265: u32 = 1;
 
 pub const USAGE_INTERNAL: u32 = 0;

@@ -5,9 +5,12 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
+use crate::camera::sessions::{End, SessionId};
+use crate::camera::state::WEBRTC_PROVIDER;
 use crate::matter::clusters;
 use crate::matter::interaction::{BatchedAnswer, BatchedCommand, WriteRequest};
 use crate::matter::tlv_json::{self, TlvNode};
+use crate::monitor::look_if_unreachable;
 use crate::protocol::error::{ApiError, ApiResult, DeviceStatus};
 use crate::protocol::message::Args;
 use crate::protocol::model::{AttributesData, TEST_NODE_START};
@@ -122,7 +125,7 @@ pub async fn write_attribute(args: &Args, context: CallContext<'_>) -> ApiResult
         .matter
         .write_attribute(node_id, request)
         .await
-        .inspect_err(|error| look_if_unreachable(context, node_id, error))?;
+        .inspect_err(|error| look_if_unreachable(context.server, node_id, error))?;
 
     // What a wildcard has changed is known from the next report.
     if let (Some(endpoint), [(_, status)]) = (endpoint, answers.as_slice()) {
@@ -248,20 +251,27 @@ pub async fn device_command(args: &Args, context: CallContext<'_>) -> ApiResult 
     let timed_timeout_ms = timed_timeout(args, command.must_be_timed)?;
     check_interaction_timeout(args)?;
 
-    let (response, sent) = context
-        .server
-        .matter
-        .invoke_and_time(
-            node_id,
-            endpoint,
-            command.cluster,
-            command.id,
-            command.payload,
-            timed_timeout_ms,
-            command.response_kind,
-        )
-        .await
-        .inspect_err(|error| look_if_unreachable(context, node_id, error))?;
+    let ends = ended_session(&command);
+    let invoke = context.server.matter.invoke_and_time(
+        node_id,
+        endpoint,
+        command.cluster,
+        command.id,
+        command.payload,
+        timed_timeout_ms,
+        command.response_kind,
+    );
+    let answer = match ends {
+        Some(id) => {
+            let place = (node_id, endpoint);
+            let end = End::By(context.connection_id);
+            let sessions = &context.server.cameras.sessions;
+            sessions.end(SessionId { place, id }, end, invoke).await
+        }
+        None => invoke.await,
+    };
+    let (response, sent) =
+        answer.inspect_err(|error| look_if_unreachable(context.server, node_id, error))?;
     confirm_later(context, node_id, endpoint, sent);
     Ok(response)
 }
@@ -282,9 +292,20 @@ fn confirm_later(context: CallContext<'_>, node_id: u64, endpoint: u16, sent: In
         .request(node_id, endpoint, sent, after);
 }
 
-/// The WebRTC Transport Provider cluster, whose sessions are followed command by
-/// command.
-const WEBRTC_PROVIDER: u32 = 0x0553;
+/// The session that a command ends, if it is the camera's `EndSession`.
+fn ended_session(command: &ResolvedCommand) -> Option<u16> {
+    const END_SESSION: u32 = 6;
+    let TlvNode::Struct(fields) = &command.payload else {
+        return None;
+    };
+    if (command.cluster, command.id) != (WEBRTC_PROVIDER, END_SESSION) {
+        return None;
+    }
+    match fields.iter().find(|(tag, _)| *tag == 0) {
+        Some((_, TlvNode::U64(id))) => u16::try_from(*id).ok(),
+        _ => None,
+    }
+}
 
 /// Invoke several commands on one node in a single request.
 pub async fn batched_device_commands(args: &Args, context: CallContext<'_>) -> ApiResult {
@@ -324,7 +345,7 @@ pub async fn batched_device_commands(args: &Args, context: CallContext<'_>) -> A
         .matter
         .invoke_batch(node_id, commands, timed_timeout_ms)
         .await
-        .inspect_err(|error| look_if_unreachable(context, node_id, error))?;
+        .inspect_err(|error| look_if_unreachable(context.server, node_id, error))?;
     for endpoint in endpoints {
         confirm_later(context, node_id, endpoint, sent);
     }
@@ -410,19 +431,6 @@ fn check_interaction_timeout(args: &Args) -> Result<(), ApiError> {
             "{INTERACTION_TIMEOUT} must be at most {MAX_SAFE_INTEGER}"
         ))),
         _ => Ok(()),
-    }
-}
-
-/// A node that did not answer a request has probably lost power, whatever its
-/// subscription says. Have the monitor find out now rather than when the
-/// subscription runs out. A sleepy node may only have been asleep, and would be
-/// again when the monitor tries.
-fn look_if_unreachable(context: CallContext<'_>, node_id: u64, error: &ApiError) {
-    let node = context.server.nodes.get(node_id);
-    let sleepy = node.is_some_and(|node| crate::monitor::is_sleepy(&node));
-    if crate::monitor::unreachable(error) && !sleepy {
-        context.server.subscriptions.forget(node_id);
-        context.server.look_at(node_id);
     }
 }
 

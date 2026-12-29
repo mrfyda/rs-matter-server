@@ -285,7 +285,7 @@ impl Request {
 #[derive(Clone)]
 pub struct MatterHandle {
     tx: Sender<Request>,
-    turns: Arc<Turns>,
+    turns: Arc<Turns<(u64, Lane)>>,
 }
 
 impl MatterHandle {
@@ -306,7 +306,7 @@ impl MatterHandle {
         turn: Option<(u64, Lane)>,
     ) -> Result<MatterOutcome, ApiError> {
         let _turn = match turn {
-            Some((node_id, lane)) => Some(self.turns.take(node_id, lane).await),
+            Some(turn) => Some(self.turns.take(turn).await),
             None => None,
         };
         let timeout = op.timeout();
@@ -855,7 +855,7 @@ fn fabric_index(matter: &Matter<'_>) -> Result<NonZeroU8, ApiError> {
         .ok_or_else(|| ApiError::sdk("No fabric is installed on the controller"))
 }
 
-fn read_fabric_info(matter: &Matter<'_>) -> Result<FabricInfo, ApiError> {
+pub(crate) fn read_fabric_info(matter: &Matter<'_>) -> Result<FabricInfo, ApiError> {
     matter
         .with_state(|state| {
             state.fabrics.iter().next().map(|fabric| FabricInfo {

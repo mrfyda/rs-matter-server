@@ -190,12 +190,14 @@ impl ReportDataHandler for ReportReceiver {
                 IMStatusCode::Failure
             })?;
 
+        let events = node_events(node_id, report);
+        self.context.cameras.watch.note_events(&events);
         if !attributes.is_empty() {
             // A report carries only what changed, never the whole node.
             crate::updates::reported(&self.context, node_id, attributes, Coverage::Partial);
         }
 
-        for event in node_events(node_id, report) {
+        for event in events {
             crate::updates::event_reported(&self.context, event);
         }
 

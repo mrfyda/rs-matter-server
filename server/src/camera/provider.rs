@@ -41,8 +41,8 @@ impl ProviderCommand {
         all.find(|command| command.name().eq_ignore_ascii_case(name))
     }
 
-    /// Whether the answer has the id of a session.
-    pub fn opens_session(self) -> bool {
+    /// Whether it opens a session, or makes a new offer in one.
+    pub fn is_offer(self) -> bool {
         matches!(self, Self::ProvideOffer | Self::SolicitOffer)
     }
 
@@ -223,17 +223,45 @@ impl ProviderRequest {
         }
     }
 
-    /// Whether the answers to it can be told to belong to it: it has a usage and at
-    /// least one stream.
-    pub fn is_trackable(&self) -> bool {
-        let has = |name| !matches!(self.get(name), None | Some(TlvNode::Null));
-        let streams = [
-            "videoStreams",
-            "audioStreams",
-            "videoStreamId",
-            "audioStreamId",
+    /// The candidates of `ProvideIceCandidates`, for a session.
+    pub fn with_candidates(session_id: u16, candidates: Vec<TlvNode>) -> Self {
+        let fields = [
+            ("webRtcSessionId", (0, TlvNode::U64(session_id.into()))),
+            ("iceCandidates", (1, TlvNode::Array(candidates))),
         ];
-        has("streamUsage") && streams.into_iter().any(has)
+        Self {
+            command: ProviderCommand::ProvideIceCandidates,
+            fields: BTreeMap::from(fields),
+            needs_clock: false,
+        }
+    }
+
+    pub fn take_candidates(&mut self) -> Vec<TlvNode> {
+        match self.fields.remove("iceCandidates") {
+            Some((_, TlvNode::Array(candidates))) => candidates,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Name the streams of an offer, in the form that the camera takes.
+    pub fn set_streams(
+        &mut self,
+        video: Option<u16>,
+        audio: Option<u16>,
+        revision: Option<u64>,
+    ) -> Result<(), ApiError> {
+        for (name, id) in [("videoStreams", video), ("audioStreams", audio)] {
+            let field = self
+                .command
+                .fields()
+                .iter()
+                .find(|field| field.name == name);
+            if let (Some(field), Some(id)) = (field, id) {
+                let streams = TlvNode::Array(vec![TlvNode::U64(id.into())]);
+                self.fields.insert(field.name, (field.tag, streams));
+            }
+        }
+        self.select_streams(revision)
     }
 
     /// Bring the streams into the form that the camera takes: lists since revision
@@ -455,7 +483,6 @@ mod tests {
             "video_streams": [1], "originatingEndpointID": 9 }),
         )
         .unwrap();
-        assert!(request.is_trackable());
         assert_eq!((request.session_id(), request.sdp()), (None, Some("v=0")));
         let tags: Vec<u8> = fields(&request).iter().map(|(tag, _)| *tag).collect();
         assert_eq!(tags, [0, 1, 2, 3, 10]);

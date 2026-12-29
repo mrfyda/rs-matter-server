@@ -18,6 +18,7 @@ use std::time::SystemTime;
 
 use async_channel::{Receiver, Sender};
 
+use crate::camera::Cameras;
 use crate::clients::dcl::DclClient;
 use crate::matter::actor::{FabricInfo, MatterHandle};
 use crate::protocol::error::ApiError;
@@ -102,6 +103,7 @@ pub struct ServerContext {
     pub confirmations: Queue,
     pub atomic_writes: atomic_writes::AtomicWrites,
     pub client_subscriptions: client_subscriptions::ClientSubscriptions,
+    pub cameras: Cameras,
     /// The nodes that the server subscribes to although it is told not to. See
     /// [`ServerContext::auto_subscribes`].
     auto_subscribed: Mutex<BTreeSet<u64>>,
@@ -144,17 +146,19 @@ impl ServerContext {
         let test_dcl = runtime
             .test_net_dcl
             .then(|| Arc::new(DclClient::test_net()));
+        let events = Arc::new(EventBus::new());
         Self {
             matter,
             nodes,
             config,
-            events: Arc::new(EventBus::new()),
+            events: events.clone(),
             runtime,
             ota: OtaUploadRegistry::new(),
             subscriptions: subscriptions::Registry::new(),
             confirmations: Queue::new(),
             atomic_writes: atomic_writes::AtomicWrites::default(),
             client_subscriptions: Default::default(),
+            cameras: Cameras::new(events),
             auto_subscribed: Mutex::default(),
             thread_diagnostics: ThreadDiagnosticsCache::new(),
             check_ins: Mutex::new(BTreeMap::new()),
@@ -179,6 +183,12 @@ impl ServerContext {
         let fabric = self.matter.fabric_info().await?;
         *self.fabric.lock().unwrap() = Some(fabric.clone());
         Ok(fabric)
+    }
+
+    /// This server's id on its fabric, once it is known.
+    pub fn own_node_id(&self) -> Option<u64> {
+        let fabric = self.fabric.lock().unwrap();
+        fabric.as_ref().map(|fabric| fabric.node_id)
     }
 
     /// Seed or replace the cached fabric identity.

@@ -7,6 +7,7 @@
 //! contract tests without a radio.
 
 pub(crate) mod atomic;
+pub(crate) mod camera;
 pub(crate) mod commissioning;
 pub(crate) mod fabrics;
 pub(crate) mod icd;
@@ -93,6 +94,13 @@ pub const COMMANDS: &[&str] = &[
     "get_thread_diagnostics",
     "get_network_topology",
     "send_webrtc_provider_command",
+    "camera_get_capabilities",
+    "camera_start_stream",
+    "camera_stop_stream",
+    "camera_provide_answer",
+    "camera_provide_ice_candidates",
+    "camera_snapshot",
+    "camera_release_stream",
 ];
 
 /// Route a command to its handler.
@@ -176,7 +184,14 @@ pub async fn dispatch(command: &str, args: &Args, context: CallContext<'_>) -> A
         "get_thread_diagnostics" => network::get_thread_diagnostics(args, context).await,
         "get_network_topology" => network::get_network_topology(args, context).await,
 
-        // -- WebRTC --------------------------------------------------------
+        // -- cameras -------------------------------------------------------
+        "camera_get_capabilities" => camera::get_capabilities(args, context).await,
+        "camera_start_stream" => camera::start_stream(args, context).await,
+        "camera_stop_stream" => camera::stop_stream(args, context).await,
+        "camera_provide_answer" => camera::provide_answer(args, context).await,
+        "camera_provide_ice_candidates" => camera::provide_ice_candidates(args, context).await,
+        "camera_snapshot" => camera::snapshot(args, context).await,
+        "camera_release_stream" => camera::release_stream(args, context).await,
         "send_webrtc_provider_command" => webrtc::send_provider_command(args, context).await,
 
         other => Err(ApiError::invalid_command(other)),

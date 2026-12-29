@@ -3,6 +3,7 @@
 //! Reports, polls, interviews, reads and writes all end here, so a value is
 //! never announced without being stored, or stored without being saved.
 
+use crate::camera::watch;
 use crate::protocol::error::ApiError;
 use crate::protocol::events::Event;
 use crate::protocol::model::{AttributesData, MatterNodeData, MatterNodeEvent};
@@ -24,6 +25,7 @@ pub fn reported(
     else {
         return;
     };
+    watch::note_changes(context, &diff, true);
     if diff.changed_attributes.is_empty()
         && diff.endpoints_added.is_empty()
         && diff.endpoints_removed.is_empty()
@@ -52,6 +54,7 @@ pub fn accessed(context: &ServerContext, node_id: u64, attributes: AttributesDat
     if diff.changed_attributes.is_empty() {
         return false;
     }
+    watch::note_changes(context, &diff, false);
     announce(context, &diff);
     context.nodes.save_soon();
     true
@@ -94,6 +97,7 @@ fn store_interview(
         .nodes
         .apply_interview(node_id, attributes, now_iso())
         .ok_or_else(|| ApiError::node_not_exists(node_id))?;
+    watch::note_changes(context, &diff, true);
     if let Err(error) = context.nodes.save() {
         log::warn!("Could not persist node {}'s interview: {}", node_id, error);
     }

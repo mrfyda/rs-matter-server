@@ -203,6 +203,33 @@ impl CameraState {
         })
     }
 
+    pub fn lists(&self, kind: StreamKind, id: u16) -> bool {
+        self.references(kind, id).is_some()
+    }
+
+    /// How many sessions use a stream. `None` if there is no such stream.
+    pub fn references(&self, kind: StreamKind, id: u16) -> Option<u32> {
+        let (videos, audios) = (self.videos.iter(), self.audios.iter());
+        let ids: Vec<(u16, u32)> = match kind {
+            StreamKind::Video => videos.map(|s| (s.id, s.reference_count)).collect(),
+            StreamKind::Audio => audios.map(|s| (s.id, s.reference_count)).collect(),
+            StreamKind::Snapshot => {
+                let snapshots = self.snapshots.iter();
+                snapshots.map(|s| (s.id, s.reference_count)).collect()
+            }
+        };
+        let found = ids.into_iter().find(|(known, _)| *known == id);
+        found.map(|(_, count)| count)
+    }
+
+    pub fn forget(&mut self, kind: StreamKind, id: u16) {
+        match kind {
+            StreamKind::Video => self.videos.retain(|stream| stream.id != id),
+            StreamKind::Audio => self.audios.retain(|stream| stream.id != id),
+            StreamKind::Snapshot => self.snapshots.retain(|stream| stream.id != id),
+        }
+    }
+
     /// Each codec once, in the order the camera states them.
     pub fn video_codecs(&self) -> Vec<u32> {
         let mut codecs = Vec::new();
@@ -274,7 +301,13 @@ fn snapshot(stream: &Value) -> Option<SnapshotStream> {
 pub fn sessions(attributes: &AttributesData, endpoint: u16) -> Option<Vec<CameraSession>> {
     let provider = Cluster::new(attributes, endpoint, WEBRTC_PROVIDER);
     provider.get(0)?;
+    // CurrentFabricIndex. Other fabrics have nodes with the same ids.
+    let own_fabric = attributes.get("0/62/5").and_then(whole);
     Some(provider.list(0, |session| {
+        let fabric = member(session, 254);
+        if fabric.is_some() && own_fabric.is_some() && fabric != own_fabric {
+            return None;
+        }
         // Lists since revision 2 of the cluster, and one id before.
         let streams = |list: u8, single: u8| {
             let ids = numbers(session, list);
@@ -383,6 +416,18 @@ pub mod tests {
         assert_eq!(sessions[0].videos, [1, 2]);
         assert_eq!(sessions[0].audios, [9]);
         assert_eq!(super::sessions(&attributes, 2), None);
+
+        attributes.insert("0/62/5".into(), json!(2));
+        attributes.insert(
+            "1/1363/0".into(),
+            json!([{ "0": 3, "1": 5, "2": 0, "3": 3, "254": 1 },
+                { "0": 4, "1": 5, "2": 0, "3": 3, "254": 2 }]),
+        );
+        let own = super::sessions(&attributes, 1).unwrap();
+        assert_eq!(
+            own.iter().map(|session| session.id).collect::<Vec<_>>(),
+            [4]
+        );
         assert_eq!(provider_revision(&attributes, 1), Some(2));
     }
 }

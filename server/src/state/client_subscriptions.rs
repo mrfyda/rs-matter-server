@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::matter::read::Report;
-use crate::protocol::events::{Event, Stream};
+use crate::protocol::events::Event;
 
 use super::subscriptions::silent_after;
 
@@ -157,7 +157,7 @@ impl ClientSubscriptions {
         inner.entries.retain(|key, entry| {
             let ended = over(key, entry);
             if ended {
-                events.push(Event::subscription_ended(stream(*key), entry.connection_id));
+                events.push(Event::subscription_ended(*key, entry.connection_id));
             }
             !ended
         });
@@ -165,16 +165,8 @@ impl ClientSubscriptions {
     }
 }
 
-fn stream((node_id, id): (u64, u32)) -> Stream {
-    Stream {
-        node_id,
-        endpoint_id: None,
-        id,
-    }
-}
-
 fn report_event(key: (u64, u32), connection_id: u64, report: &Report) -> Event {
-    Event::subscription_report(stream(key), connection_id, report.to_json())
+    Event::subscription_report(key, connection_id, report.to_json())
 }
 
 #[cfg(test)]

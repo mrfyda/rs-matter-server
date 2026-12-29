@@ -20,21 +20,13 @@ pub enum EventClass {
     ThreadDiagnostics,
     /// Requires the connection to have issued `get_network_topology`.
     NetworkTopology,
-    /// Requires the connection to have issued a WebRTC command.
+    // The rest come to a connection whether it is listening or not.
+    /// Requires the connection to have issued a command that signals.
     WebRtc,
-    /// Goes to the one connection that opened the subscription, listening or
-    /// not.
+    /// Requires the connection to have issued a `camera_*` command.
+    Camera,
+    /// Goes to the one connection that opened the subscription.
     ClientSubscription,
-}
-
-/// What an event is a part of, by an id that the device gave it: a subscription
-/// or a WebRTC session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Stream {
-    pub node_id: u64,
-    /// `None` for a subscription, whose ids are the node's.
-    pub endpoint_id: Option<u16>,
-    pub id: u32,
 }
 
 /// An event plus its delivery class.
@@ -44,7 +36,8 @@ pub struct Event {
     pub payload: Value,
     /// The only connection to get it, if it is not for all.
     pub only: Option<u64>,
-    pub stream: Option<Stream>,
+    /// The connection that asked for what happened, and has its answer.
+    pub except: Option<u64>,
     text: String,
 }
 
@@ -59,7 +52,16 @@ impl Event {
             text: payload.to_string(),
             payload,
             only: None,
-            stream: None,
+            except: None,
+        }
+    }
+
+    /// Limit the event to one connection, if one is given, and leave out another.
+    pub fn limited(self, only: Option<u64>, except: Option<u64>) -> Self {
+        Self {
+            only,
+            except,
+            ..self
         }
     }
 
@@ -142,23 +144,25 @@ impl Event {
         Self::new(EventClass::WebRtc, "webrtc_callback", data)
     }
 
-    pub fn subscription_report(stream: Stream, connection_id: u64, mut report: Value) -> Self {
-        report["node_id"] = stream.node_id.into();
-        report["subscription_id"] = stream.id.into();
-        Self::of_subscription("subscription_report", stream, connection_id, report)
+    /// Something about a camera, under the name that clients know it by.
+    pub fn camera(name: &str, data: Value) -> Self {
+        Self::new(EventClass::Camera, name, data)
     }
 
-    pub fn subscription_ended(stream: Stream, connection_id: u64) -> Self {
-        let data = json!({ "node_id": stream.node_id, "subscription_id": stream.id });
-        Self::of_subscription("subscription_ended", stream, connection_id, data)
+    /// `subscription` is its node, and the id that the node gave it.
+    pub fn subscription_report(subscription: (u64, u32), only: u64, mut report: Value) -> Self {
+        (report["node_id"], report["subscription_id"]) =
+            (subscription.0.into(), subscription.1.into());
+        Self::of_subscription("subscription_report", only, report)
     }
 
-    fn of_subscription(name: &str, stream: Stream, connection_id: u64, data: Value) -> Self {
-        Self {
-            only: Some(connection_id),
-            stream: Some(stream),
-            ..Self::new(EventClass::ClientSubscription, name, data)
-        }
+    pub fn subscription_ended((node_id, id): (u64, u32), only: u64) -> Self {
+        let data = json!({ "node_id": node_id, "subscription_id": id });
+        Self::of_subscription("subscription_ended", only, data)
+    }
+
+    fn of_subscription(name: &str, only: u64, data: Value) -> Self {
+        Self::new(EventClass::ClientSubscription, name, data).limited(Some(only), None)
     }
 }
 
@@ -179,6 +183,7 @@ pub struct EventSubscriptions {
     pub thread_diagnostics: bool,
     pub network_topology: bool,
     pub webrtc: bool,
+    pub camera: bool,
 }
 
 impl EventSubscriptions {
@@ -190,23 +195,30 @@ impl EventSubscriptions {
                 self.thread_diagnostics = true
             }
             "get_network_topology" => self.network_topology = true,
-            "send_webrtc_provider_command" => self.webrtc = true,
             _ => {}
         }
+        self.camera |= command.starts_with("camera_");
+        self.webrtc |= matches!(
+            command,
+            "send_webrtc_provider_command"
+                | "camera_start_stream"
+                | "camera_provide_answer"
+                | "camera_provide_ice_candidates"
+        );
     }
 
     pub fn accepts(&self, event: &Event) -> bool {
-        if event.only.is_some_and(|only| only != self.connection_id) {
-            return false;
-        }
-        if !self.listening && event.class != EventClass::ClientSubscription {
+        let own = Some(self.connection_id);
+        if (event.only.is_some() && event.only != own) || event.except == own {
             return false;
         }
         match event.class {
-            EventClass::Always | EventClass::ClientSubscription => true,
-            EventClass::ThreadDiagnostics => self.thread_diagnostics,
-            EventClass::NetworkTopology => self.network_topology,
+            EventClass::Always => self.listening,
+            EventClass::ThreadDiagnostics => self.listening && self.thread_diagnostics,
+            EventClass::NetworkTopology => self.listening && self.network_topology,
             EventClass::WebRtc => self.webrtc,
+            EventClass::Camera => self.camera,
+            EventClass::ClientSubscription => true,
         }
     }
 }
@@ -235,12 +247,7 @@ mod tests {
 
     #[test]
     fn a_report_goes_to_the_connection_that_subscribed_and_no_other() {
-        let stream = Stream {
-            node_id: 1,
-            endpoint_id: None,
-            id: 7,
-        };
-        let report = Event::subscription_report(stream, 5, json!({ "events": [] }));
+        let report = Event::subscription_report((1, 7), 5, json!({ "events": [] }));
         assert_eq!(
             report.payload["data"],
             json!({ "events": [], "node_id": 1, "subscription_id": 7 })
@@ -251,6 +258,21 @@ mod tests {
         };
         assert!(connection(5).accepts(&report));
         assert!(!connection(6).accepts(&report));
+    }
+
+    #[test]
+    fn camera_events_need_a_camera_command_and_no_listening() {
+        let mut connection = EventSubscriptions {
+            connection_id: 5,
+            ..EventSubscriptions::default()
+        };
+        let signal = Event::webrtc_callback(json!({}));
+        let evicted = Event::camera("camera_stream_evicted", json!({}));
+        connection.observe_command("send_webrtc_provider_command");
+        assert!(connection.accepts(&signal) && !connection.accepts(&evicted));
+        connection.observe_command("camera_snapshot");
+        assert!(connection.accepts(&evicted));
+        assert!(!connection.accepts(&evicted.limited(None, Some(5))));
     }
 
     #[test]

@@ -115,6 +115,9 @@ pub async fn run(
         config.console_loglevel,
     ));
 
+    let own = actor::read_fabric_info(&matter).map_err(|error| anyhow::anyhow!(error.details))?;
+    context.set_fabric_info(own);
+
     let (ended, background) = async_channel::bounded(1);
 
     // Attribute monitoring runs off the Matter thread: it holds only the actor
@@ -130,6 +133,13 @@ pub async fn run(
         let context = context.clone();
         spawn_background("confirmations", &ended, move || {
             block_on(crate::confirm::run(context))
+        })?;
+    }
+
+    {
+        let context = context.clone();
+        spawn_background("cameras", &ended, move || {
+            block_on(crate::camera::watch::run(context))
         })?;
     }
 
@@ -206,6 +216,8 @@ pub async fn run(
     );
     let stopped = async {
         let _ = stop.recv().await;
+        // While devices can still be reached.
+        crate::camera::start::release(&context, None).await;
         Ok(())
     };
     let failed = async {

@@ -318,6 +318,7 @@ async fn subscribe_node(context: &Arc<ServerContext>, node_id: u64, ceiling: u16
                 subscription.subscription_id,
                 Duration::from_secs(subscription.max_interval_secs as u64),
             );
+            context.cameras.watch.note_events(&missed);
             // The priming report is a full read, so it is published the same
             // way a poll's answer would have been.
             if !subscription.priming.attributes.is_empty() {
@@ -354,6 +355,19 @@ pub(crate) fn unreachable(error: &ApiError) -> bool {
         error.code,
         ProtocolError::NodeNotResolving | ProtocolError::NodeNotReady
     )
+}
+
+/// A node that did not answer a request has probably lost power, whatever its
+/// subscription says. Have the monitor find out now rather than when the
+/// subscription runs out. A sleepy node may only have been asleep, and would be
+/// again when the monitor tries.
+pub(crate) fn look_if_unreachable(context: &ServerContext, node_id: u64, error: &ApiError) {
+    let node = context.nodes.get(node_id);
+    let sleepy = node.is_some_and(|node| is_sleepy(&node));
+    if unreachable(error) && !sleepy {
+        context.subscriptions.forget(node_id);
+        context.look_at(node_id);
+    }
 }
 
 /// Read one node and publish whatever changed.

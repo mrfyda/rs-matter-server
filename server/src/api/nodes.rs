@@ -184,6 +184,7 @@ pub async fn remove_node(args: &Args, context: CallContext<'_>) -> ApiResult {
 
     context.server.nodes.remove(node_id);
     context.server.set_auto_subscribes(node_id, false);
+    context.server.cameras.node_removed(node_id);
     for ended in context.server.client_subscriptions.end_node(node_id) {
         context.server.events.publish(ended);
     }
