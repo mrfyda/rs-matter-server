@@ -67,7 +67,7 @@ command", and none is advertised that the reference does not have. The
 | `update_node` | ⚠️ | Invokes `AnnounceOTAProvider` on the node; the device then queries this server's OTA Provider cluster, where it is offered the version asked for and no other, downloads over BDX, and applies on its own schedule — visible as `attribute_updated` on the requestor's `UpdateState`. An image uploaded here is served as is. One only the ledger knows about is fetched from the vendor URL the ledger publishes, checked against the ledger's SHA-256 digest and its own OTA header, and stored before the device is told — so the call takes as long as that download. A mismatch on either check is refused with error 11 and a reason. |
 | `initiate_ota_upload` | ✅ | Single-use, client-bound, expiring ticket; the HTTP endpoint parses the OTA header and stores the image. Since 1.6.0 the reference refuses this without `--enable-test-net-dcl`, because it serves local images only with that flag; here neither needs it. |
 | `get_thread_border_routers` | ✅ | Passive `_meshcop._udp` browse reporting extended address, extended PAN id, network name, host name, addresses and vendor/model. |
-| `get_thread_diagnostics` | ⚠️ | Both forms answer in the reference's shape: `ext_pan_id` starts or joins that network's collection, waits up to 5 s, and returns the batch as it stands (or `null` when no discovered Border Router claims the network); the bare form returns the cache for every known network at once and refreshes behind it. Collection is over a Border Router's OpenThread REST API on port 8081, task by task, streaming `in_progress` batches as `thread_diagnostics_updated` and a complete one at the end; both the task API and the older one-shot `GET /diagnostics` are spoken. `force` bypasses the cache and re-probes, and only a *complete* batch is ever a cache hit. A network with no REST Border Router answers `source: "none"`, `partialReason: "no_credentials"`, as the reference does with neither source — MeshCoP is not spoken here. Not yet run against a physical Border Router: see the gaps below. |
+| `get_thread_diagnostics` | ⚠️ | Both forms answer in the reference's shape: `ext_pan_id` starts or joins that network's collection, waits up to 5 s, and returns the batch as it stands (or `null` when no discovered Border Router claims the network); the bare form returns the cache for every known network at once and refreshes behind it. Collection is over MeshCoP when the network's dataset is stored, and otherwise, or when that fails, over a Border Router's OpenThread REST API on port 8081: the task API or the older one-shot `GET /diagnostics`. Both stream `in_progress` batches as `thread_diagnostics_updated` and a complete one at the end. The reference also reads a missing dataset from the REST API; this server then collects over REST. `force` bypasses the cache and re-probes, and only a *complete* batch is ever a cache hit. A network with neither source answers `source: "none"`, `partialReason: "no_credentials"`, as the reference does. Not yet run against a physical Border Router: see the gaps below. |
 | `get_network_topology` | ✅ | Real graph derived from the nodes' Thread and Wi-Fi diagnostics: roles, neighbour links with per-direction LQI/RSSI, route-table fallback edges, unknown Thread neighbours, and synthetic Wi-Fi access points. `refresh` re-reads the diagnostics clusters. |
 | `camera_get_capabilities` | ⚠️ | What the camera states, the streams and the sessions that it has. The ⚠️ of the camera commands is for all of them: they have only met virtual cameras, see gap 7. |
 | `camera_start_stream` | ⚠️ | Picks a video and an audio stream that suit the offer, the client's limits and the camera's free encoders: one that is there, a new one, or a lesser one. The rules are the reference's, and so is every request that the camera gets. Frees idle streams for room, and puts back what it did not need. |
@@ -110,7 +110,7 @@ command", and none is advertised that the reference does not have. The
 | `server_info_updated` | ✅ | After credential and fabric-label changes. |
 | `server_shutdown` | ✅ | Published before the listener closes. |
 | `node_event` | ✅ | Emitted from the event reports a node's subscription produces, with the endpoint, cluster, event id, number, priority and timestamp the device sent. The fields of `data` have names, except those of events that neither rs-matter nor the reference's vendor clusters define, which keep their TLV tags. A delta-encoded timestamp is resolved against the previous event in the same report. Events are asked for as urgent, so a device sends them at once. What happened while a node was not subscribed to is announced with the next subscription, but not after a start of this server. |
-| `thread_diagnostics_updated` | ⚠️ | Published for each network as its batch is produced, gated as the reference gates it: `in_progress` as nodes arrive, then complete, or empty for a network with no REST Border Router. Not yet run against a physical one. |
+| `thread_diagnostics_updated` | ⚠️ | Published for each network as its batch is produced, gated as the reference gates it: `in_progress` as nodes arrive, then complete, or empty for a network with no source. Not yet run against a physical one. |
 | `network_topology_updated` | ✅ | Published when a node change moves the graph — a node added or removed, one coming or going, or a poll bringing back different Thread or Wi-Fi diagnostics. A rebuild that produces the same graph is not announced, and `collected_at` is excluded from that comparison so a rebuild alone is not a change. |
 | `webrtc_callback` | ⚠️ | Raised for each of the four commands a camera invokes on the hosted `WebRTCTransportRequestor`: `offer`, `answer`, `ice_candidates` and `end`. Those of a session opened with `camera_start_stream` go to its connection alone, and never before the response that names the session. An answer is narrowed to the media directions of its offer. |
 | `camera_session_ended` | ⚠️ | To the client of the session, unless it ended it itself: by another client, the camera, its restart, or the removal of the node. |
@@ -269,12 +269,13 @@ runs that would prove the rest are in
    Border Router has been used, so real radio loss, large meshes and real
    sleepy devices are what is left. See docs/HARDWARE-TESTING.md.
 
-   **MeshCoP is not spoken.** The reference prefers it and it is the only way
-   into a mesh behind an Apple or Google Border Router, which expose no REST
-   API. Such a network answers `no_credentials` here, exactly as the
-   reference does when it has neither source. Adding MeshCoP is a
-   dependency decision — CoAP over DTLS — before it is a coding one; the
-   roadmap has the options.
+   **Nobody has shown that Apple and Google Border Routers accept MeshCoP.**
+   They expose no REST API, so for a mesh behind one it is the only way in. The
+   client was run against `otbr-agent` 7c7c3bb with a simulated radio, where it
+   finds the same devices as REST with the same values, less the Network Data
+   and the channel pages, which the reference does not ask for either. Whether
+   those Border Routers let a commissioner with the network's PSKc in is
+   unknown. See docs/HARDWARE-TESTING.md.
 6. **An update has only run against a virtual device.** `responder` hosts the
    OTA Software Update Provider cluster, `update_node` announces this server to
    the node, and the image goes out over BDX — for an image uploaded here through

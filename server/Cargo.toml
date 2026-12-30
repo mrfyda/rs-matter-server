@@ -6,7 +6,7 @@ name = "rs-matter-server"
 # in docs/DEVELOPMENT.md.
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.95"
 license = "Apache-2.0"
 publish = false
 
@@ -44,6 +44,13 @@ env_logger = "0.11"
 
 # DCL (firmware update registry) lookups over HTTPS
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+# DTLS and CoAP for Thread border routers, whose cipher suite no general DTLS
+# crate has. Pinned to the version whose security was reviewed; the next one
+# needs Rust 1.100. The default features would add the DTLS server.
+rs-thread-coap = { version = "=0.1.4", default-features = false }
+rs-thread-core = { version = "=0.1.4", default-features = false, features = ["ecjpake", "soft-crypto"] }
+rs-thread-dtls = { version = "=0.1.4", default-features = false, features = ["soft-crypto"] }
 
 # Utilities
 base64 = "0.22"
@@ -98,6 +105,7 @@ rs-matter = { version = "0.5.1", features = ["std", "async-io", "max-sessions-32
 
 [dev-dependencies]
 rs-matter-server = { path = ".", features = ["test-support"] }
+rs-thread-dtls = { version = "=0.1.4", default-features = false, features = ["dtls-server"] }
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.30"
 futures-util = "0.3"

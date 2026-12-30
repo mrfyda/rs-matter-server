@@ -11,7 +11,7 @@ LISTEN_ADDRESS=0.0.0.0:5580 STORAGE_PATH=./data \
 ## Test
 
 ```bash
-cargo test --manifest-path server/Cargo.toml               # 605 tests
+cargo test --manifest-path server/Cargo.toml               # 618 tests
 cargo test --manifest-path server/Cargo.toml -- --ignored  # the 4 ignored; 3 need the network
 tools/linux-check.sh                                       # Linux-only paths
 tools/linux-check.sh --features bluetooth                  # needs >8 GB

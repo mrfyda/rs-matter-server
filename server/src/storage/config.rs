@@ -12,6 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use super::thread_dataset::CommissionerCredentials;
 use crate::protocol::model::{
     AllCredentialsSummary, ThreadCredentialSummary, WifiCredentialSummary,
 };
@@ -347,6 +348,21 @@ impl ConfigStore {
             .map(|entry| entry.dataset.clone())
     }
 
+    /// What it takes to become the commissioner of the network with this
+    /// extended PAN id, if one of the stored datasets is of that network.
+    pub fn commissioner_credentials(&self, ext_pan_id: &str) -> Option<CommissionerCredentials> {
+        let data = self.data.lock().unwrap();
+        let additional = data.additional_thread.iter().map(|entry| &entry.dataset);
+        data.thread_dataset
+            .iter()
+            .chain(additional)
+            .filter(|dataset| {
+                let decoded = super::thread_dataset::decode(dataset);
+                decoded.is_some_and(|d| d.ext_pan_id.as_deref() == Some(ext_pan_id))
+            })
+            .find_map(|dataset| super::thread_dataset::commissioner_credentials(dataset))
+    }
+
     pub fn thread_credentials_set(&self) -> bool {
         self.data.lock().unwrap().thread_dataset.is_some()
     }
@@ -518,6 +534,25 @@ mod tests {
         // Different SSID, no password: rejected.
         let error = store.set_wifi_credentials(None, "guest", None).unwrap_err();
         assert!(error.contains("WiFi password is required"));
+    }
+
+    #[test]
+    fn a_network_is_commissioned_with_its_own_dataset() {
+        let dataset = |id: u8, pskc: u8| {
+            let id = format!("{id:02x}").repeat(8);
+            let pskc = format!("{pskc:02x}").repeat(16);
+            format!("0208{id}0410{pskc}0708fd00000000000000")
+        };
+        let store = ConfigStore::in_memory();
+        store.set_thread_dataset(None, &dataset(0xaa, 1)).unwrap();
+        store
+            .set_thread_dataset(Some("cabin"), &dataset(0xbb, 2))
+            .unwrap();
+
+        let pskc = |id| store.commissioner_credentials(id).map(|c| c.pskc);
+        assert_eq!(pskc("AAAAAAAAAAAAAAAA"), Some([1; 16]));
+        assert_eq!(pskc("BBBBBBBBBBBBBBBB"), Some([2; 16]));
+        assert_eq!(pskc("CCCCCCCCCCCCCCCC"), None);
     }
 
     #[test]
