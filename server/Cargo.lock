@@ -36,6 +36,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures",
+ "zeroize",
 ]
 
 [[package]]
@@ -337,6 +338,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -439,6 +441,7 @@ dependencies = [
  "block-buffer",
  "crypto-common",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -480,6 +483,17 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
+name = "cmac"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac78aa94ce13e432b332a4d1bf2eff167d3a2520188ee05b337180a42fd2e62e"
+dependencies = [
+ "cipher",
+ "dbl",
+ "digest",
+]
 
 [[package]]
 name = "cmov"
@@ -604,6 +618,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
+name = "dbl"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d7a944e61df464668c5f51f56cc667396a8821434273112948ea0b66e405d7"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "defmt"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -672,6 +695,7 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -2441,6 +2465,9 @@ dependencies = [
  "rand_core",
  "rs-matter",
  "rs-matter-server",
+ "rs-thread-coap",
+ "rs-thread-core",
+ "rs-thread-dtls",
  "serde",
  "serde_json",
  "sha2",
@@ -2546,6 +2573,92 @@ dependencies = [
  "pinned-init",
  "serde",
  "zbus",
+]
+
+[[package]]
+name = "rs-thread-coap"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "190a65fb1375305d939289ed7b26f6d0895b8b92cbca1459701abbbe514a6d48"
+dependencies = [
+ "rand_core",
+ "rs-thread-core",
+ "rs-thread-net",
+]
+
+[[package]]
+name = "rs-thread-core"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b16958c70e265b4e8db859042228c0a3c31386ce5652de925c3e192c3b0e1f02"
+dependencies = [
+ "aes",
+ "cmac",
+ "hmac",
+ "p256",
+ "rand_core",
+ "sha2",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rs-thread-dtls"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1937bdcd77f3881397b4d34b70abb35009009c513fb914d2cbecaf2754b41173"
+dependencies = [
+ "rand_core",
+ "rs-thread-coap",
+ "rs-thread-core",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rs-thread-lowpan"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0f2c8cb1a1f1d055f2bdb63edff319a4047003e174d89cedd53b601e4ca1e03"
+dependencies = [
+ "rs-thread-core",
+ "rs-thread-mac",
+]
+
+[[package]]
+name = "rs-thread-mac"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c12f9ffade455b1efcfdafcb3a5e1b48356b830fabf09a6917550440110e8b0c"
+dependencies = [
+ "embassy-futures",
+ "heapless",
+ "rand_core",
+ "rs-thread-core",
+ "rs-thread-platform",
+]
+
+[[package]]
+name = "rs-thread-net"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d38dbde7d575f61df61291616e639b413901934c3562df3aafef958ce462a21"
+dependencies = [
+ "rand_core",
+ "rs-thread-core",
+ "rs-thread-lowpan",
+]
+
+[[package]]
+name = "rs-thread-platform"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9d6608fa038fc35c819a147328c73d835506ccb9c5682793d68c163af32b94"
+dependencies = [
+ "bitflags 2.13.2",
+ "heapless",
+ "rand_core",
+ "rs-thread-core",
 ]
 
 [[package]]

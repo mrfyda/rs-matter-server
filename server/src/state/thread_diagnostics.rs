@@ -9,14 +9,15 @@
 //! takes whatever the collection has by then, which is what the reference
 //! does too.
 //!
-//! The source is a border router's OpenThread REST API, found by probing the
-//! addresses mDNS advertised for the network on port 8081. MeshCoP, which the
-//! reference prefers, is not spoken here — see the roadmap — so a network
-//! whose border routers serve no REST API answers `no_credentials`, as the
-//! reference does when it has neither.
+//! There are two sources, tried in the reference's order. MeshCoP works with any
+//! border router, but needs the network's dataset. Without that, or when it
+//! fails, it is a border router's OpenThread REST API, found by probing the
+//! addresses mDNS advertised for the network on port 8081. A network with
+//! neither answers `no_credentials`.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::fmt::Display;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::clients::meshcop::{self, Commissioner};
 use crate::clients::otbr_rest::{self, Capability, Client};
 use crate::mdns::browser::ServiceInstance;
 use crate::protocol::events::Event;
@@ -165,9 +167,12 @@ impl ThreadDiagnosticsCache {
     /// than racing two sweeps against the same border router, whose task
     /// queue is global. `force` bears on the caches, not on a run already in
     /// progress: it is joined like any other.
+    ///
+    /// Without a `commissioner` only REST is tried.
     pub fn collection(
         &self,
         network: &ThreadNetwork,
+        commissioner: Option<Commissioner>,
         events: Arc<EventBus>,
         force: bool,
     ) -> Arc<Collection> {
@@ -197,6 +202,7 @@ impl ThreadDiagnosticsCache {
             cache: self.clone(),
             events,
             network: network.clone(),
+            commissioner,
             force,
             collection: collection.clone(),
         };
@@ -296,6 +302,23 @@ fn probe_border_routers(network: &ThreadNetwork, port: u16) -> Option<Capability
     fallback
 }
 
+/// Where a network's border routers take a commissioner. The advertised port is
+/// that of the border agent; link-local addresses are left out as they are for
+/// REST.
+fn border_agents(network: &ThreadNetwork) -> Vec<SocketAddr> {
+    let mut agents = Vec::new();
+    for router in &network.border_routers {
+        let Some(port) = router.port else {
+            continue;
+        };
+        let mut addresses = router.addresses.clone();
+        addresses.retain(|address| !is_link_local(address));
+        addresses.sort_by_key(IpAddr::is_ipv4);
+        agents.extend(addresses.iter().map(|ip| SocketAddr::new(*ip, port)));
+    }
+    agents
+}
+
 fn is_link_local(address: &IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => address.is_link_local(),
@@ -316,9 +339,8 @@ struct CollectionState {
 }
 
 impl Collection {
-    /// The batch as it stands. Mid-collection it says `in_progress`, or
-    /// `rest_no_responses_yet` while nothing has answered; finished, it is
-    /// the final batch.
+    /// The batch as it stands. Mid-collection it says `in_progress`, or which
+    /// source nothing has answered from yet; finished, it is the final batch.
     pub fn snapshot(&self) -> ThreadDiagnosticsBatch {
         let state = self.state.lock().unwrap();
         let mut batch = state.batch.clone();
@@ -329,7 +351,10 @@ impl Collection {
                     ThreadDiagnosticsSource::OtbrRest => {
                         ThreadDiagnosticsPartial::RestNoResponsesYet
                     }
-                    _ => ThreadDiagnosticsPartial::InProgress,
+                    ThreadDiagnosticsSource::Meshcop => {
+                        ThreadDiagnosticsPartial::MeshcopNoResponsesYet
+                    }
+                    ThreadDiagnosticsSource::None => ThreadDiagnosticsPartial::InProgress,
                 }
             } else {
                 ThreadDiagnosticsPartial::InProgress
@@ -365,62 +390,92 @@ struct Run {
     cache: ThreadDiagnosticsCache,
     events: Arc<EventBus>,
     network: ThreadNetwork,
+    commissioner: Option<Commissioner>,
     force: bool,
     collection: Arc<Collection>,
 }
 
 impl Run {
     fn execute(self) {
-        let started = Instant::now();
+        let meshcop_failure = match &self.commissioner {
+            Some(commissioner) => {
+                let agents = border_agents(&self.network);
+                match self.collect_from(ThreadDiagnosticsSource::Meshcop, |on_node| {
+                    meshcop::collect(&agents, commissioner, on_node)
+                }) {
+                    Ok(()) => return self.finish(ThreadDiagnosticsSource::Meshcop, None),
+                    Err(error) => Some(error),
+                }
+            }
+            None => None,
+        };
+
         let Some(capability) = self.cache.rest_capability(&self.network, self.force) else {
             log::info!(
                 "Thread network {} has no border router serving diagnostics over REST",
                 self.network.ext_pan_id_hex
             );
-            self.finish(
-                ThreadDiagnosticsSource::None,
-                Some(ThreadDiagnosticsPartial::NoCredentials),
-            );
-            return;
+            return match meshcop_failure {
+                Some(error) => self.finish(
+                    ThreadDiagnosticsSource::Meshcop,
+                    Some(error.partial_reason()),
+                ),
+                None => self.finish(
+                    ThreadDiagnosticsSource::None,
+                    Some(ThreadDiagnosticsPartial::NoCredentials),
+                ),
+            };
         };
-        self.collection.state.lock().unwrap().batch.source = ThreadDiagnosticsSource::OtbrRest;
-
         let client = Client::for_base_url(&capability.base_url);
+        let result = self.collect_from(ThreadDiagnosticsSource::OtbrRest, |on_node| {
+            otbr_rest::collect(&client, &capability, on_node)
+        });
+        if matches!(result, Err(otbr_rest::RestError::Unreachable(_))) {
+            self.cache.forget_capability(&self.network.ext_pan_id_hex);
+        }
+        self.finish(
+            ThreadDiagnosticsSource::OtbrRest,
+            result.err().map(|error| error.partial_reason()),
+        );
+    }
+
+    /// Run one source's collection from the start, announcing its nodes as they
+    /// arrive.
+    fn collect_from<E: Display + Send>(
+        &self,
+        source: ThreadDiagnosticsSource,
+        collect: impl FnOnce(&dyn Fn(ThreadDiagnosticsNode)) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let started = Instant::now();
+        {
+            let mut state = self.collection.state.lock().unwrap();
+            state.batch.source = source;
+            state.batch.nodes.clear();
+        }
         let result = thread::scope(|scope| {
             let (found, nodes) = mpsc::channel();
             scope.spawn(|| self.announce(nodes));
-            otbr_rest::collect(&client, &capability, &|node| {
+            collect(&|node| {
                 let _ = found.send(node);
             })
         });
-
-        match result {
-            Ok(()) => {
-                let count = self.collection.state.lock().unwrap().batch.nodes.len();
-                log::info!(
-                    "Thread network {}: {} node(s) collected over REST in {:?}",
-                    self.network.ext_pan_id_hex,
-                    count,
-                    started.elapsed()
-                );
-                self.finish(ThreadDiagnosticsSource::OtbrRest, None);
-            }
-            Err(error) => {
-                log::warn!(
-                    "Thread network {}: collection over REST failed after {:?}: {}",
-                    self.network.ext_pan_id_hex,
-                    started.elapsed(),
-                    error
-                );
-                if matches!(error, otbr_rest::RestError::Unreachable(_)) {
-                    self.cache.forget_capability(&self.network.ext_pan_id_hex);
-                }
-                self.finish(
-                    ThreadDiagnosticsSource::OtbrRest,
-                    Some(error.partial_reason()),
-                );
-            }
+        match &result {
+            Ok(()) => log::info!(
+                "Thread network {}: {} node(s) collected over {:?} in {:?}",
+                self.network.ext_pan_id_hex,
+                self.collection.state.lock().unwrap().batch.nodes.len(),
+                source,
+                started.elapsed()
+            ),
+            Err(error) => log::warn!(
+                "Thread network {}: collection over {:?} failed after {:?}: {}",
+                self.network.ext_pan_id_hex,
+                source,
+                started.elapsed(),
+                error
+            ),
         }
+        result
     }
 
     /// Record nodes as they arrive, and announce each within `PROGRESS_INTERVAL`.
@@ -490,6 +545,7 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clients::meshcop::mock::{commissioner, node, Mesh, MockBorderAgent};
     use crate::clients::otbr_rest::mock::MockBorderRouter;
     use futures_lite::future::block_on;
     use serde_json::json;
@@ -572,7 +628,7 @@ mod tests {
         let cache = ThreadDiagnosticsCache::new();
         let events = Arc::new(EventBus::new());
         let received = events.subscribe();
-        let collection = cache.collection(&network(&[]), events, false);
+        let collection = cache.collection(&network(&[]), None, events, false);
 
         let batch = block_on(collection.first_batch(Duration::from_secs(5)));
         assert!(collection.is_finished());
@@ -590,13 +646,69 @@ mod tests {
         assert!(cache.fresh("1122334455667788").is_none());
     }
 
+    /// The network behind a border agent, which is on this machine.
+    fn network_of(agent: &MockBorderAgent) -> ThreadNetwork {
+        let mut network = network(&["fe80::1", "127.0.0.1"]);
+        network.border_routers[0].port = Some(agent.address.port());
+        network.border_routers[1].port = Some(agent.address.port());
+        network
+    }
+
+    #[test]
+    fn meshcop_is_used_before_rest() {
+        let agent = MockBorderAgent::start(Mesh {
+            nodes: vec![node(0x8c00, &[35], &[3]), node(0x8c03, &[], &[])],
+            ..Mesh::default()
+        });
+        let rest = legacy_router();
+        let cache = ThreadDiagnosticsCache::with_rest_port(rest.port);
+        let events = Arc::new(EventBus::new());
+        let received = events.subscribe();
+        let collection = cache.collection(&network_of(&agent), Some(commissioner()), events, false);
+
+        let batch = block_on(collection.first_batch(Duration::from_secs(10)));
+        assert!(collection.is_finished());
+        assert_eq!(batch.source, ThreadDiagnosticsSource::Meshcop);
+        assert_eq!(batch.partial_reason, None);
+        assert_eq!(batch.nodes.len(), 2);
+        assert_eq!(drain(&received).last().unwrap()["source"], json!("meshcop"));
+        assert!(cache.fresh("1122334455667788").is_some());
+        assert!(rest.requests().is_empty());
+    }
+
+    #[test]
+    fn rest_is_used_when_meshcop_fails_and_otherwise_the_failure_is_the_reason() {
+        let agent = MockBorderAgent::start(Mesh {
+            active: Some("someone else"),
+            ..Mesh::default()
+        });
+        let rest = legacy_router();
+        for (rest_port, source, reason) in [
+            (rest.port, ThreadDiagnosticsSource::OtbrRest, None),
+            (
+                9,
+                ThreadDiagnosticsSource::Meshcop,
+                Some(ThreadDiagnosticsPartial::PetitionRejected),
+            ),
+        ] {
+            let cache = ThreadDiagnosticsCache::with_rest_port(rest_port);
+            let events = Arc::new(EventBus::new());
+            let collection =
+                cache.collection(&network_of(&agent), Some(commissioner()), events, false);
+            let batch = block_on(collection.first_batch(Duration::from_secs(10)));
+            assert!(collection.is_finished());
+            assert_eq!(batch.source, source);
+            assert_eq!(batch.partial_reason, reason);
+        }
+    }
+
     #[test]
     fn a_rest_border_router_produces_a_complete_batch() {
         let router = legacy_router();
         let cache = ThreadDiagnosticsCache::with_rest_port(router.port);
         let events = Arc::new(EventBus::new());
         let received = events.subscribe();
-        let collection = cache.collection(&network(&["127.0.0.1"]), events, false);
+        let collection = cache.collection(&network(&["127.0.0.1"]), None, events, false);
 
         let batch = block_on(collection.first_batch(Duration::from_secs(10)));
         assert!(collection.is_finished(), "{:?}", batch);
@@ -620,7 +732,12 @@ mod tests {
             .iter()
             .filter(|r| r.path == "/node")
             .count();
-        let again = cache.collection(&network(&["127.0.0.1"]), Arc::new(EventBus::new()), false);
+        let again = cache.collection(
+            &network(&["127.0.0.1"]),
+            None,
+            Arc::new(EventBus::new()),
+            false,
+        );
         block_on(again.first_batch(Duration::from_secs(10)));
         let probes_after = router
             .requests()
@@ -666,7 +783,7 @@ mod tests {
         let cache = ThreadDiagnosticsCache::with_rest_port(router.port);
         let events = Arc::new(EventBus::new());
         let received = events.subscribe();
-        let collection = cache.collection(&network(&["127.0.0.1"]), events, false);
+        let collection = cache.collection(&network(&["127.0.0.1"]), None, events, false);
 
         block_on(collection.first_batch(PROGRESS_INTERVAL * 2));
         assert!(!collection.is_finished());
@@ -691,8 +808,12 @@ mod tests {
             .is_some());
         drop(router);
         // ...then collect once it is gone.
-        let collection =
-            cache.collection(&network(&["127.0.0.1"]), Arc::new(EventBus::new()), false);
+        let collection = cache.collection(
+            &network(&["127.0.0.1"]),
+            None,
+            Arc::new(EventBus::new()),
+            false,
+        );
         let batch = block_on(collection.first_batch(Duration::from_secs(10)));
         assert!(collection.is_finished());
         assert_eq!(batch.source, ThreadDiagnosticsSource::OtbrRest);
@@ -738,8 +859,8 @@ mod tests {
     fn concurrent_askers_share_one_collection() {
         let cache = ThreadDiagnosticsCache::new();
         let events = Arc::new(EventBus::new());
-        let first = cache.collection(&network(&[]), events.clone(), false);
-        let second = cache.collection(&network(&[]), events, true);
+        let first = cache.collection(&network(&[]), None, events.clone(), false);
+        let second = cache.collection(&network(&[]), None, events, true);
         // The same run, or the first already finished and the second is new;
         // either way there is never a second run alongside a live one.
         let same = Arc::ptr_eq(&first, &second);

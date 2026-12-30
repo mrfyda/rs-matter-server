@@ -60,8 +60,8 @@ values.
   images, and Thread diagnostics.
 - `server/src/matter/` — the controller actor, commissioning, the Interaction
   Model client, the TLV↔JSON codec, the cluster registry, the SPAKE2+ verifier.
-- `server/src/clients/`, `server/src/mdns/` — the update ledger, the border
-  routers' REST API, and finding devices and being found.
+- `server/src/clients/`, `server/src/mdns/` — the update ledger, Thread
+  border routers over MeshCoP and REST, and finding devices and being found.
 - `server/src/migrate/` — reading a matterjs-server storage directory into that
   state: `value` decodes matter.js's tagged JSON, `store` normalises its three
   storage drivers into one context/key map, `model` extracts the fabric,

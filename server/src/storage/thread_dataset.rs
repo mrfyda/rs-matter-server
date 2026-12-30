@@ -2,15 +2,15 @@
 //!
 //! A dataset is a flat MeshCoP TLV sequence: one type byte, one length byte,
 //! then the value. Only the fields the protocol surfaces are decoded — the
-//! network name and extended PAN id for credential summaries, and whether the
-//! PSKc and network key are present, which is what decides if MeshCoP
-//! diagnostics can be attempted for that network.
+//! network name and extended PAN id for credential summaries, and what it takes
+//! to become the network's commissioner.
 
 /// MeshCoP TLV types used here.
 const TLV_EXT_PAN_ID: u8 = 2;
 const TLV_NETWORK_NAME: u8 = 3;
 const TLV_PSKC: u8 = 4;
 const TLV_NETWORK_KEY: u8 = 5;
+const TLV_MESH_LOCAL_PREFIX: u8 = 7;
 
 /// A length byte of 0xFF introduces a 16-bit extended length.
 const EXTENDED_LENGTH_MARKER: u8 = 0xFF;
@@ -35,31 +35,32 @@ impl OperationalDataset {
     }
 }
 
+/// Split a Thread TLV sequence into types and values. `None` when the framing is
+/// malformed.
+pub fn tlvs(mut bytes: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut found = Vec::new();
+    while let [tlv_type, length, rest @ ..] = bytes {
+        let (length, rest) = match (*length, rest) {
+            (EXTENDED_LENGTH_MARKER, [high, low, rest @ ..]) => {
+                (usize::from(u16::from_be_bytes([*high, *low])), rest)
+            }
+            (EXTENDED_LENGTH_MARKER, _) => return None,
+            (length, rest) => (usize::from(length), rest),
+        };
+        let (value, rest) = rest.split_at_checked(length)?;
+        found.push((*tlv_type, value));
+        bytes = rest;
+    }
+    bytes.is_empty().then_some(found)
+}
+
 /// Parse a hex-encoded dataset. Returns `None` when the hex or the TLV framing
 /// is malformed; callers degrade to an id-only summary rather than failing the
 /// request, matching the reference.
 pub fn decode(hex_dataset: &str) -> Option<OperationalDataset> {
     let bytes = from_hex(hex_dataset)?;
     let mut dataset = OperationalDataset::default();
-    let mut cursor = 0usize;
-
-    while cursor < bytes.len() {
-        let tlv_type = bytes[cursor];
-        let length_byte = *bytes.get(cursor + 1)?;
-        let (length, header) = if length_byte == EXTENDED_LENGTH_MARKER {
-            let high = *bytes.get(cursor + 2)? as usize;
-            let low = *bytes.get(cursor + 3)? as usize;
-            ((high << 8) | low, 4)
-        } else {
-            (length_byte as usize, 2)
-        };
-        let start = cursor + header;
-        let end = start.checked_add(length)?;
-        if end > bytes.len() {
-            return None;
-        }
-        let value = &bytes[start..end];
-
+    for (tlv_type, value) in tlvs(&bytes)? {
         match tlv_type {
             TLV_NETWORK_NAME => {
                 dataset.network_name = std::str::from_utf8(value).ok().map(str::to_string)
@@ -69,10 +70,32 @@ pub fn decode(hex_dataset: &str) -> Option<OperationalDataset> {
             TLV_NETWORK_KEY => dataset.has_network_key = !value.iter().all(|&b| b == 0),
             _ => {}
         }
-        cursor = end;
     }
-
     Some(dataset)
+}
+
+/// What a dataset holds for becoming its network's commissioner. It has no
+/// `Debug`, so that the PSKc cannot end up in a log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CommissionerCredentials {
+    pub pskc: [u8; 16],
+    pub mesh_local_prefix: [u8; 8],
+}
+
+/// `None` for a dataset without a PSKc, or with one of zeroes, which stands for
+/// none.
+pub fn commissioner_credentials(hex_dataset: &str) -> Option<CommissionerCredentials> {
+    let bytes = from_hex(hex_dataset)?;
+    let tlvs = tlvs(&bytes)?;
+    let value = |wanted| {
+        let found = tlvs.iter().find(|(tlv_type, _)| *tlv_type == wanted);
+        found.map(|(_, value)| *value)
+    };
+    let pskc: [u8; 16] = value(TLV_PSKC)?.try_into().ok()?;
+    (pskc != [0; 16]).then_some(CommissionerCredentials {
+        pskc,
+        mesh_local_prefix: value(TLV_MESH_LOCAL_PREFIX)?.try_into().ok()?,
+    })
 }
 
 /// Decode a hex string. Public because commissioning needs the dataset as raw
@@ -116,6 +139,30 @@ mod tests {
                 .unwrap();
         assert!(!dataset.has_pskc);
         assert!(dataset.has_network_key);
+    }
+
+    #[test]
+    fn only_a_dataset_with_a_pskc_and_a_prefix_makes_a_commissioner() {
+        let prefix = "0708fd3a13edf8001b5f";
+        let credentials = commissioner_credentials(&(sample() + prefix)).unwrap();
+        assert_eq!(credentials.pskc[..4], [0, 1, 2, 3]);
+        assert_eq!(credentials.mesh_local_prefix[..3], [0xfd, 0x3a, 0x13]);
+
+        assert!(commissioner_credentials(&sample()).is_none());
+        assert!(commissioner_credentials(prefix).is_none());
+        let zeroes = format!("0410{}{}", "00".repeat(16), prefix);
+        assert!(commissioner_credentials(&zeroes).is_none());
+    }
+
+    #[test]
+    fn a_tlv_can_have_an_extended_length() {
+        let mut bytes = vec![48, 0xff, 1, 0];
+        bytes.extend([7; 256]);
+        bytes.extend([49, 1, 9]);
+        let found = tlvs(&bytes).unwrap();
+        assert_eq!(found, [(48, &[7u8; 256][..]), (49, &[9][..])]);
+        assert!(tlvs(&[48, 0xff, 1]).is_none());
+        assert!(tlvs(&[48]).is_none());
     }
 
     #[test]

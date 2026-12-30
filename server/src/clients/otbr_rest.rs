@@ -11,8 +11,10 @@
 //! keys are normalised before anything reads them.
 //!
 //! Plain HTTP over the infrastructure link, and no credentials: which is also
-//! the limit. Apple and Google border routers expose no REST API, so a mesh
-//! behind one of those cannot be collected this way.
+//! the limit. Apple and Google border routers expose no REST API; [`meshcop`]
+//! is the way into a mesh behind one of those.
+//!
+//! [`meshcop`]: super::meshcop
 //!
 //! Everything here blocks — it is `ureq` — and runs on the collection thread
 //! `state::thread_diagnostics` spawns, never on the Matter executor. The names

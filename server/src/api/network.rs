@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::clients::meshcop::Commissioner;
 use crate::mdns::browser::{self, ServiceInstance};
 use crate::protocol::error::ApiResult;
 use crate::protocol::events::Event;
@@ -216,6 +217,7 @@ pub async fn get_thread_diagnostics(args: &Args, context: CallContext<'_>) -> Ap
 
     let collection = context.server.thread_diagnostics.collection(
         &network,
+        commissioner(context.server, &network).await,
         context.server.events.clone(),
         force,
     );
@@ -261,7 +263,19 @@ async fn thread_networks(interfaces: Option<&[String]>) -> Vec<ThreadNetwork> {
     networks
 }
 
-/// Start a collection for every known network that needs one. Nothing is
+/// This server as a network's commissioner, if it has the network's dataset.
+async fn commissioner(context: &ServerContext, network: &ThreadNetwork) -> Option<Commissioner> {
+    let credentials = context
+        .config
+        .commissioner_credentials(&network.ext_pan_id_hex)?;
+    let fabric = context.fabric_info().await.ok()?;
+    Some(Commissioner {
+        credentials,
+        name: format!("rs-matter-server {:016X}", fabric.compressed_fabric_id),
+    })
+}
+
+/// Start a collection for every known network that needs one. No collection is
 /// awaited: each announces its batches as it produces them.
 async fn collect_all(context: &ServerContext, force: bool) {
     for network in thread_networks(context.runtime.mdns_interfaces.as_deref()).await {
@@ -273,9 +287,11 @@ async fn collect_all(context: &ServerContext, force: bool) {
         {
             continue;
         }
+        let commissioner = commissioner(context, &network).await;
+        let events = context.events.clone();
         let _ = context
             .thread_diagnostics
-            .collection(&network, context.events.clone(), force);
+            .collection(&network, commissioner, events, force);
     }
 }
 
@@ -1090,7 +1106,7 @@ mod tests {
         let collection =
             context
                 .thread_diagnostics
-                .collection(&network, context.events.clone(), false);
+                .collection(&network, None, context.events.clone(), false);
         let batch = block_on(collection.first_batch(FIRST_BATCH_WAIT));
         assert_eq!(batch.ext_pan_id_hex, "1122334455667788");
         assert_eq!(batch.network_name, "MyThreadNet");

@@ -27,41 +27,13 @@ starts with a change there.
 The camera commands are complete, and have only met virtual cameras. See
 [HARDWARE-TESTING.md](HARDWARE-TESTING.md).
 
+### Thread diagnostics on hardware
+
+Both ways to collect them, MeshCoP and REST, have only met a simulated border
+router. The open question is whether Apple and Google border routers accept
+MeshCoP. See [HARDWARE-TESTING.md](HARDWARE-TESTING.md).
+
 ## Deferred
-
-**MeshCoP as a second source for Thread diagnostics.** On hold until someone
-has checked that an Apple or Google border router accepts a commissioner
-holding the dataset's PSKc: reaching those is the point of the port, and
-nobody has shown that they do.
-
-Diagnostics are collected over a border router's OpenThread REST API: a
-network's border routers are probed on port 8081, the mesh is queried one
-node at a time through the task API (or in one read from an older build), and
-the batch streams — `in_progress` as nodes arrive, then complete. That covers
-an open border router: a Pi running `ot-br-posix`, or Home Assistant's OTBR
-add-on.
-
-It does not cover a mesh whose only border routers are Apple's or Google's,
-which expose no REST API. The reference reaches those over **MeshCoP** — CoAP
-over DTLS, authenticated with the `pskc` and `networkKey` of a Thread dataset
-`set_thread_dataset` already stores — and prefers it even where REST exists,
-because the border router's task API queries the mesh one node at a time.
-Nothing in this dependency tree speaks CoAP or DTLS, and the DTLS is not the
-ordinary kind: MeshCoP authenticates with `TLS_ECJPAKE_WITH_AES_128_CCM_8`,
-a password-authenticated key exchange over the PSKc. No general-purpose DTLS
-crate offers that cipher suite — `webrtc-dtls` does not, and neither does
-OpenSSL; mbedTLS does, behind a C binding that complicates the arm64
-cross-build. The reference took the other route and wrote its own: in
-`@matter/thread-br-client`, about 3,000 lines of TypeScript for the DTLS
-handshake, EC-JPAKE, the record layer and CoAP, on top of P-256, AES-CCM and
-SHA-256 primitives this tree already has through rs-matter's crypto. Porting
-that is the realistic path, and it is pure code; the collection state in
-`state::thread_diagnostics` already takes any source that hands over nodes one
-at a time. The protocol can be tested without hardware, against `otbr-agent`
-with a simulated radio.
-
-Verifying REST against a real border router is in
-[HARDWARE-TESTING.md](HARDWARE-TESTING.md).
 
 **Bluetooth commissioning needs a retest.** On rs-matter 0.3 it connected to
 nothing: the scan matched the device and the handshake was composed, but no

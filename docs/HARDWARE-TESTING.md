@@ -16,7 +16,8 @@ source — hours, once.
 | [connectedhomeip](https://github.com/project-chip/connectedhomeip) built for Linux | `all-clusters-app`, `lock-app`, `thermostat-app`, `ota-requestor-app`, `camera-app` |
 | Home Assistant | The client the contract exists for |
 | A second ecosystem controller — Apple Home or Google Home | A change made by another ecosystem, and the multi-admin paths |
-| An **open** border router: a Pi with an nRF52840 dongle running `ot-br-posix`, or HA's OTBR add-on | Thread diagnostics. Apple and Google border routers expose no REST API |
+| An **open** border router: a Pi with an nRF52840 dongle running `ot-br-posix`, or HA's OTBR add-on | Thread diagnostics over REST, and over MeshCoP |
+| An Apple or Google border router: a HomePod, an Apple TV 4K, a Nest Hub | Whether it accepts MeshCoP, which nobody has shown |
 | [matter.js](https://github.com/matter-js/matter.js) | Virtual devices on any host: a button (`switch`), a sleepy sensor (`icd-management`) and an OTA requestor (`ota-software-update-requestor`). What they have shown is in PARITY.md |
 | A battery Thread contact or motion sensor | A check-in over a radio, from a device that really sleeps |
 | A Matter button or switch | Real `Switch` cluster events |
@@ -298,9 +299,8 @@ so if it refuses.
 
 Hardware: an **open** border router — a Pi with an nRF52840 dongle running
 `ot-br-posix` with its REST server on, or Home Assistant's OTBR add-on —
-with a few Thread devices joined to it. Apple and Google border routers
-serve no REST API; a mesh behind one answers `no_credentials` here, which is
-correct and not what this proves.
+with a few Thread devices joined to it, and a server that does not have the
+network's dataset: with it, the server uses MeshCoP, which is the next check.
 
 ```bash
 tools/ws.py get_thread_border_routers
@@ -327,6 +327,37 @@ while the border router has not yet noticed that a router has gone.
 API was detected; a mesh where every task fails logs `none answered a
 diagnostic query`. The second ask within the hour must come back from the
 cache; `force=true` must probe and collect again.
+
+### Thread diagnostics over MeshCoP
+
+Hardware: any Thread border router with a few devices joined to it. An Apple or
+Google one is worth the most: nobody has shown that they accept this.
+
+The server needs the network's dataset, which has the key that lets it in. Home
+Assistant shows it under Settings > Devices & services > Thread, if it knows the
+network. Anyone who has the dataset can join the network, so keep it out of
+issues and logs.
+
+```bash
+tools/ws.py get_thread_border_routers
+tools/ws.py set_thread_dataset dataset=<hex>
+tools/ws.py --listen --for 60 get_thread_diagnostics ext_pan_id=<extendedPanIdHex> force=true
+```
+
+A pass is a final batch with `source: "meshcop"`, no `partialReason`, and one node
+per device. A device that is asleep or gone is asked for 15 s before the batch
+is complete. Otherwise `partialReason` says how far it got:
+
+| `partialReason` | What happened |
+|---|---|
+| `border_router_unreachable` | Nothing answered at the advertised address and port |
+| `dtls_failed` | The border router refused the key: the wrong dataset, or it takes no commissioner |
+| `petition_rejected` | Something else is the network's commissioner; the log names it |
+| `timeout` | The border router let the server in, and no device answered |
+
+When MeshCoP fails and a border router serves REST, the batch comes from there,
+and the reason is only in the log: `collection over Meshcop failed`. Whatever the
+result, the border router's model and its software version are worth noting down.
 
 ### The migration is real
 
